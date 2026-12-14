@@ -28,9 +28,11 @@ We aim to acknowledge reports within 7 days and release a fix as promptly as pos
 
 ## Code Signing Policy / コード署名ポリシー
 
-This policy describes how official binaries of **LiltSpace** are built and signed when code signing is enabled (including open-source code signing services such as SignPath Foundation or Microsoft Store signing):
+This policy describes how official binaries of **LiltSpace** are built and signed when code signing is enabled (including open-source code signing via **SignPath Foundation** / **SignPath.io**):
 
-- **Team Roles:** Repository maintenance, release approval, and signing approval are restricted to the project maintainer (`sasuke-pk10`).
-- **Automated Builds Only:** Only binaries built deterministically from tagged commits in the official public repository via GitHub Actions are eligible for release signing. Manually built binaries from local developer machines are never submitted for official signing.
+- **Signed Artifacts:** Official Windows x64 release binaries produced by `.github/workflows/release.yml` — specifically `LiltSpace.exe` and `LiltSpace-v<version>-win-x64.msi`.
+- **Team Roles:** Repository administration, code review, release tagging, and signing approval are restricted to the project maintainer (`sasuke-pk10`).
+- **Automated Builds Only:** Only binaries built transparently from tagged commits in this official public repository via GitHub Actions are submitted for release signing. Manually built binaries from local developer machines are never submitted for official signing.
 - **Privacy Guarantee:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it, except for the transparent, opt-out-capable GitHub Releases update check documented in [PRIVACY.md](PRIVACY.md).
-- **Open Source License:** All source code included in signed builds is open source under the [MIT License](LICENSE) with no proprietary components.
+- **Open Source License:** All source code included in signed builds is open source under the [MIT License](LICENSE) with no proprietary or commercially dual-licensed components.
+- **Attribution:** Once open-source code signing is enabled, official release notes and documentation will include: *"Free code signing provided by SignPath.io, certificate by SignPath Foundation."*
