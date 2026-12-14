@@ -56,7 +56,7 @@ jobs:
               throw "Invalid release tag format: '$tag' (expected vX.Y.Z or vX.Y.Z-prerelease)"
             }
             $ver = $Matches[1]
-            if ($Matches[2]) { $prerelease = "true" }
+            if ($Matches[2] -or $ver.StartsWith("0.")) { $prerelease = "true" }
           } else {
             $ver = $defaultVer
           }
