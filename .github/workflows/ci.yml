@@ -1,0 +1,213 @@
+name: CI (Build, Test, MSI Smoke Verification)
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-msi:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Resolve Version from Directory.Build.props
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [xml]$props = Get-Content Directory.Build.props
+          $ver = $props.Project.PropertyGroup.Version.Trim()
+          if (-not $ver) { $ver = "0.1.0" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version in Directory.Build.props: $ver" }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Resolved version=$ver"
+
+      - name: Run Unit Tests
+        run: dotnet test tests/Core.Tests/Core.Tests.csproj -c Release --verbosity normal
+
+      - name: Build Solution (Release)
+        run: dotnet build LiltSpace.slnx -c Release
+
+      - name: Publish Single-File Self-Contained win-x64 EXE
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet publish src/App/App.csproj -c Release -r win-x64 "-p:Version=$env:APP_VER" -o dist
+          if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+      - name: Build Per-User WiX v5 MSI Installer
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:APP_VER
+          $publishAbs = (Resolve-Path dist).Path
+          dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release "-p:ProductVersion=$ver" "-p:PublishDir=$publishAbs"
+          if ($LASTEXITCODE -ne 0) { throw "WiX MSI build failed with exit code $LASTEXITCODE" }
+          $builtMsi = Get-ChildItem -Path installer/LiltSpace.Installer/bin/Release -Filter *.msi -Recurse | Select-Object -First 1
+          if (-not $builtMsi) { throw "Built MSI not found" }
+          $msiName = "LiltSpace-v$ver-win-x64.msi"
+          $destMsi = Join-Path $publishAbs $msiName
+          Copy-Item $builtMsi.FullName $destMsi -Force
+          $hash = (Get-FileHash -Path $destMsi -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$destMsi.sha256" -Value "$hash  $msiName" -NoNewline -Encoding ascii
+          Get-Item $destMsi, "$destMsi.sha256", (Join-Path $publishAbs "LiltSpace.exe") | Format-List Name, Length
+
+      - name: Smoke Test Per-User MSI Install, MajorUpgrade Autostart Preservation, and Uninstall
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:APP_VER
+          $msiPath = (Resolve-Path "dist/LiltSpace-v$ver-win-x64.msi").Path
+          $distDir = (Resolve-Path dist).Path
+          $installLog = Join-Path $distDir "msi-install.log"
+          $upgradeLog = Join-Path $distDir "msi-upgrade.log"
+          $uninstallLog = Join-Path $distDir "msi-uninstall.log"
+
+          Write-Host "1) Installing MSI silently..."
+          $p1 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$msiPath`"", "/quiet", "/norestart", "/l*v", "`"$installLog`"") -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "MSI install failed with exit code $($p1.ExitCode)" }
+
+          $installedExe = Join-Path $env:LOCALAPPDATA "Programs\LiltSpace\LiltSpace.exe"
+          $startMenuLnk = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\LiltSpace.lnk"
+          if (-not (Test-Path $installedExe)) { throw "Installed exe missing: $installedExe" }
+          if ((Get-Item $installedExe).Length -lt 1000000) { throw "Installed exe unexpectedly small" }
+          if (-not (Test-Path $startMenuLnk)) { throw "Start Menu shortcut missing: $startMenuLnk" }
+          Write-Host "Install verified: $installedExe and $startMenuLnk"
+
+          Write-Host "2) Building separate-ProductCode upgrade test MSI (99.0.0) and testing MajorUpgrade autostart preservation..."
+          $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+          New-Item -Path $runKey -Force | Out-Null
+          Set-ItemProperty -Path $runKey -Name "LiltSpace" -Value "`"$installedExe`" --background"
+
+          $upgradeOutDir = Join-Path $env:RUNNER_TEMP "msi-upgrade-smoke"
+          New-Item -ItemType Directory -Path $upgradeOutDir -Force | Out-Null
+          dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release --no-incremental "-p:ProductVersion=99.0.0" "-p:OutputName=LiltSpace-v99.0.0-win-x64" "-p:PublishDir=$distDir" -o "$upgradeOutDir"
+          if ($LASTEXITCODE -ne 0) { throw "Upgrade test MSI build failed with exit code $LASTEXITCODE" }
+          $upgradeMsi = Get-ChildItem -Path $upgradeOutDir -Filter *.msi -Recurse | Select-Object -First 1
+          if (-not $upgradeMsi) { throw "Upgrade test MSI not found" }
+
+          $pUp = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/i", "`"$($upgradeMsi.FullName)`"", "/quiet", "/norestart", "/l*v", "`"$upgradeLog`"") -Wait -PassThru
+          if ($pUp.ExitCode -ne 0) { throw "MSI MajorUpgrade failed with exit code $($pUp.ExitCode)" }
+          if (-not (Select-String -Path $upgradeLog -Pattern "WIX_UPGRADE_DETECTED property\. Its value is|Property\(S\): WIX_UPGRADE_DETECTED =" -Quiet)) {
+            throw "WIX_UPGRADE_DETECTED property was not populated; MajorUpgrade did not actually execute!"
+          }
+          $runValAfterUpgrade = (Get-ItemProperty -Path $runKey -Name "LiltSpace" -ErrorAction SilentlyContinue).LiltSpace
+          if (-not $runValAfterUpgrade) { throw "Autostart registry value was unexpectedly deleted during MajorUpgrade!" }
+          Write-Host "MajorUpgrade (WIX_UPGRADE_DETECTED) preserved autostart entry cleanly."
+
+          Write-Host "3) Uninstalling upgraded MSI silently and verifying cleanup..."
+          $p2 = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/x", "`"$($upgradeMsi.FullName)`"", "/quiet", "/norestart", "/l*v", "`"$uninstallLog`"") -Wait -PassThru
+          if ($p2.ExitCode -ne 0) { throw "MSI uninstall failed with exit code $($p2.ExitCode)" }
+
+          if (Test-Path $installedExe) { throw "Installed exe still exists after uninstall: $installedExe" }
+          if (Test-Path $startMenuLnk) { throw "Start Menu shortcut still exists after uninstall: $startMenuLnk" }
+          $runValAfterUninstall = (Get-ItemProperty -Path $runKey -Name "LiltSpace" -ErrorAction SilentlyContinue).LiltSpace
+          if ($runValAfterUninstall) { throw "Autostart registry value still exists after uninstall: $runValAfterUninstall" }
+          Write-Host "Uninstall and autostart cleanup verified cleanly."
+
+      - name: Build and Smoke Test MSIX Package
+        env:
+          APP_VER: ${{ steps.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ver = $env:APP_VER
+          $distDir = (Resolve-Path dist).Path
+          $msixName = "LiltSpace-v$ver-win-x64.msix"
+          $msixPath = Join-Path $distDir $msixName
+          $cerPath = Join-Path $env:RUNNER_TEMP "liltspace-msix-test.cer"
+
+          Write-Host "1) Building test-signed MSIX package (MakePri + MakeAppx + SignTool)..."
+          & installer/LiltSpace.Msix/Build-Msix.ps1 `
+            -PublishDir $distDir `
+            -OutputMsixPath $msixPath `
+            -Version $ver `
+            -TestSign `
+            -ExportCertPath $cerPath
+
+          $hash = (Get-FileHash -Path $msixPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path "$msixPath.sha256" -Value "$hash  $msixName" -NoNewline -Encoding ascii
+
+          Write-Host "2) Enabling sideloading, importing temporary test cert, and installing MSIX..."
+          $unlockKey = "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+          New-Item -Path $unlockKey -Force | Out-Null
+          Set-ItemProperty -Path $unlockKey -Name "AllowAllTrustedApps" -Value 1 -Type DWord
+
+          $importedCert = Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPeople"
+          try {
+            Add-AppxPackage -Path $msixPath
+            $pkg = Get-AppxPackage -Name "sasuke-pk10.LiltSpace"
+            if (-not $pkg) { throw "MSIX package not found after Add-AppxPackage" }
+            Write-Host "Installed MSIX: $($pkg.PackageFullName) at $($pkg.InstallLocation)"
+
+            $requiredFiles = @(
+              "LiltSpace.exe",
+              "AppxManifest.xml",
+              "resources.pri",
+              "Assets\StoreLogo.png",
+              "Assets\Square44x44Logo.altform-unplated_targetsize-256.png",
+              "Assets\Square150x150Logo.scale-200.png"
+            )
+            foreach ($rel in $requiredFiles) {
+              $full = Join-Path $pkg.InstallLocation $rel
+              if (-not (Test-Path $full)) { throw "Expected file missing inside installed MSIX: $full" }
+            }
+
+            Write-Host "3) Removing installed MSIX package..."
+            Remove-AppxPackage -Package $pkg.PackageFullName
+            if (Get-AppxPackage -Name "sasuke-pk10.LiltSpace") {
+              throw "MSIX package still registered after Remove-AppxPackage"
+            }
+            Write-Host "MSIX build, install, asset layout, and uninstall verified cleanly."
+          } finally {
+            $stalePkg = Get-AppxPackage -Name "sasuke-pk10.LiltSpace" -ErrorAction SilentlyContinue
+            if ($stalePkg) { Remove-AppxPackage -Package $stalePkg.PackageFullName -ErrorAction SilentlyContinue }
+            if ($importedCert) {
+              Remove-Item -Path ("Cert:\LocalMachine\TrustedPeople\" + $importedCert.Thumbprint) -Force -ErrorAction SilentlyContinue
+            }
+            Remove-Item -Path $cerPath -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload MSI Logs on Failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msi-smoke-logs
+          path: dist/msi-*.log
+          if-no-files-found: ignore
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiltSpace-v${{ steps.meta.outputs.version }}-win-x64
+          path: |
+            dist/LiltSpace-v${{ steps.meta.outputs.version }}-win-x64.msi
+            dist/LiltSpace-v${{ steps.meta.outputs.version }}-win-x64.msi.sha256
+            dist/LiltSpace-v${{ steps.meta.outputs.version }}-win-x64.msix
+            dist/LiltSpace-v${{ steps.meta.outputs.version }}-win-x64.msix.sha256
+            dist/LiltSpace.exe

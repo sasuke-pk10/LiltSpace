@@ -1,0 +1,1314 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using LiltSpace.Core.Settings;
+using LiltSpace.Core.Spaces;
+
+namespace LiltSpace.Win32;
+
+/// <summary>
+/// 単一 UI スレッドの Win32 メッセージループ・ホットキー・トレイアイコン・タイマー・
+/// WinEventHook（前面化/最小化解除）・専用スレッド WH_MOUSE_LL（30ms 同期ゲート付きタスクバー押下監視）・
+/// オーバーレイ群（HUD / スライド遷移 / スペース一覧 / カスタムフライアウト / 設定ウィンドウ）を統合管理する。
+/// </summary>
+public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisposable
+{
+    public const string ControlWindowTitle = "LiltSpace.MessageHost.Control";
+    private const uint TrayIconId = 1;
+
+    private const int CmdOverview = 1001;
+    private const int CmdAddSpace = 1002;
+    private const int CmdRemoveSpace = 1003;
+    private const int CmdRestoreAll = 1004;
+    private const int CmdSettings = 1005;
+    private const int CmdApplyUpdate = 1006;
+    private const int CmdCheckUpdates = 1007;
+    private const int CmdQuit = 1009;
+
+    private const int TaskbarClickMaxMovePx = 8;
+    private const double TaskbarClickMaxSeconds = 1.5;
+    private const int PreCoverSyncGateMs = 30;
+    private const int MaxTaskbars = 16;
+    private const double TaskbarRectRetrySeconds = 0.5;
+
+    private static readonly HashSet<string> ShellNonTaskbarClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CabinetWClass",
+        "ExploreWClass",
+        "Progman",
+        "WorkerW",
+        "#32770",
+        "#32768",
+        "OperationStatusWindow",
+    };
+
+    private sealed record HookDownPoint(int X, int Y, long At);
+
+    /// <summary>
+    /// 破棄不要のマネージド同期ゲート（WaitHandle 未参照のため OS ハンドル非確保・ObjectDisposedException 根絶）。
+    /// </summary>
+    private sealed class PreCoverSyncGate
+    {
+        private readonly ManualResetEventSlim _done = new(false);
+        private int _released;
+
+        public bool IsReleased => Volatile.Read(ref _released) != 0;
+        public void MarkReleased() => Volatile.Write(ref _released, 1);
+        public void SignalDone() => _done.Set();
+        public void Wait(int timeoutMs) => _done.Wait(timeoutMs);
+    }
+
+    private sealed record TaskbarMouseEvent(
+        uint Message,
+        int X,
+        int Y,
+        long AtTicks,
+        PreCoverSyncGate? Gate = null);
+
+    private readonly Win32Monitors _monitors = new();
+    private readonly Win32ProcessAccess _processAccess = new();
+    private readonly Win32WindowEnumerator _enumerator;
+    private readonly Win32WindowControl _windowControl;
+    private readonly ShowWindowHider _hider;
+    private readonly SpaceSnapshotCache _snapshotCache = new();
+    private readonly Action<string>? _onLog;
+    private string _slideMonitorId = "";
+    private readonly NativeMethods.WndProc _wndProcDelegate;
+    private readonly string _className;
+
+    private nint _hwnd;
+    private bool _classRegistered;
+    private uint _taskbarCreatedMsg;
+    private nint _customHicon;
+    private string? _customHiconThemeId;
+    private bool _trayAdded;
+    private bool _disposed;
+    private bool _menuOpen;
+    private bool _quitRequested;
+    private Exception? _callbackException;
+
+    private readonly Dictionary<string, (nuint Id, bool Repeat, Action Callback)> _timersByName = [];
+    private readonly Dictionary<nuint, string> _timerNamesById = [];
+    private nuint _nextTimerId = 100;
+    private readonly HashSet<int> _registeredHotkeys = [];
+    private readonly ConcurrentQueue<Action> _uiActions = new();
+
+    // WinEventHook 関連
+    private NativeMethods.WinEventProc? _fgHookProc;
+    private nint _fgHook;
+    private nint _minHook;
+    private readonly List<Delegate> _retainedHookProcs = [];
+
+    // 専用スレッド WH_MOUSE_LL タスクバークリック監視
+    private Thread? _mouseHookThread;
+    private volatile uint _mouseHookThreadId;
+    private volatile bool _mouseHookStopRequested;
+    private NativeMethods.HookProc? _mouseHookProc;
+    private nint _mouseHookHandle;
+    private readonly ManualResetEventSlim _mouseHookReady = new(false);
+    private readonly ConcurrentQueue<TaskbarMouseEvent> _mouseEvents = new();
+    private volatile bool _preCoverArmed;
+    private volatile (PixelRect Bar, PixelRect? Notify)[] _taskbarRects = [];
+    private uint _trayPid;
+    private long _lastTaskbarRectRetryTicks;
+    private long _hookLastDownAt;
+    private HookDownPoint? _hookDown;
+    private HookDownPoint? _hookDownFromMain;
+    private HookDownPoint? _taskbarDown;
+    private PreCoverSyncGate? _pendingGate;
+
+    private readonly GdiplusHudOverlay _hud;
+    private readonly Win32SlideTransition _slide;
+    private readonly MultiMonitorOverview _overview;
+    private readonly Win32TrayFlyoutMenu _flyout;
+    private readonly Win32SettingsWindow _settingsWindow;
+    private long _lastTrayMenuTicks;
+
+    private string _themeId = ThemeCatalog.DefaultThemeId;
+    private string _overviewShortcut = "Ctrl+Alt+↑";
+    private string _addSpaceShortcut = "Ctrl+Alt+N";
+    private string _removeSpaceShortcut = "Ctrl+Alt+W";
+    private bool _startupEnabled;
+    private string? _updateReadyVersion;
+
+    public bool ShowUpdateMenuItems { get; set; } = true;
+
+    public int OwnPid => Environment.ProcessId;
+    public bool IsElevated => _processAccess.IsCurrentProcessElevated;
+    public ShowWindowHider Hider => _hider;
+    public Win32WindowEnumerator Enumerator => _enumerator;
+    public Win32Monitors Monitors => _monitors;
+    public Win32ProcessAccess ProcessAccess => _processAccess;
+    public bool IsOverviewVisible => _overview.IsVisible;
+    public bool IsOverviewInteracting => _overview.IsInteracting;
+    public OverviewCallbacks OverviewCallbacks => _overview.Callbacks;
+    public SettingsWindowCallbacks SettingsCallbacks => _settingsWindow.Callbacks;
+    public string LastTransitionBeginSource => _slide.LastBeginSource;
+    public bool IsPreCoverActive => _slide.IsPreCoverActive;
+
+    public Action<int>? OnHotkey { get; set; }
+    public Action? OnDisplayChange { get; set; }
+    public Action? OnEndSession { get; set; }
+    public Action<long, long>? OnForegroundChanged { get; set; }
+    public Action<long, long>? OnWindowMinimized { get; set; }
+    public Action<long, long>? OnWindowRestored { get; set; }
+    public Action<bool>? OnTaskbarMouseDown { get; set; }
+    public Action<bool>? OnTaskbarMouseUp { get; set; }
+    public Action? OnOtherMouseDown { get; set; }
+    public Action? OnOpenOverview { get; set; }
+    public Action? OnOverviewHidden { get; set; }
+    public Action? OnOpenSettings { get; set; }
+    public Action? OnAddSpace { get; set; }
+    public Action? OnRemoveSpace { get; set; }
+    public Action? OnRestoreAll { get; set; }
+    public Action? OnCheckUpdates { get; set; }
+    public Action? OnApplyUpdate { get; set; }
+    public Action? OnQuitRequested { get; set; }
+
+    public Win32ResidentHost(
+        string initialThemeId = ThemeCatalog.DefaultThemeId,
+        string initialHideMode = AppSettings.DefaultHideMode,
+        Action<string>? onLog = null)
+    {
+        _onLog = onLog;
+        _themeId = ThemeCatalog.Normalize(initialThemeId);
+        _enumerator = new Win32WindowEnumerator(_monitors, _processAccess);
+        _windowControl = new Win32WindowControl(_enumerator, _processAccess);
+        _hider = new ShowWindowHider(
+            _enumerator,
+            _processAccess,
+            _monitors.GetAll,
+            hideMode: initialHideMode,
+            parkOffscreen: true);
+        if (_onLog is not null) _hider.SetLog(_onLog);
+
+        _wndProcDelegate = WndProc;
+        _className = $"LiltSpace.Host.{GetHashCode():x}";
+        _taskbarCreatedMsg = NativeMethods.RegisterWindowMessageW("TaskbarCreated");
+
+        CreateMessageWindow();
+
+        _hud = new GdiplusHudOverlay(this, _themeId);
+        _slide = new Win32SlideTransition(this, _snapshotCache);
+        _overview = new MultiMonitorOverview(this, _snapshotCache, _themeId)
+        {
+            OnAllHidden = () =>
+            {
+                _windowControl.LockForeground(false);
+                OnOverviewHidden?.Invoke();
+            },
+        };
+        _flyout = new Win32TrayFlyoutMenu(this, DispatchMenuCommand, _ => { }, _themeId);
+        _settingsWindow = new Win32SettingsWindow();
+
+        AddOrUpdateTrayIcon(add: true);
+    }
+
+    private void CreateMessageWindow()
+    {
+        var hinst = NativeMethods.GetModuleHandleW(null);
+        var wc = new NativeMethods.WNDCLASSEXW
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.WNDCLASSEXW>(),
+            lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate),
+            hInstance = hinst,
+            lpszClassName = _className,
+        };
+        if (NativeMethods.RegisterClassExW(ref wc) == 0)
+        {
+            throw new InvalidOperationException("Win32 ホストウィンドウクラスの登録に失敗しました。");
+        }
+        _classRegistered = true;
+
+        _hwnd = NativeMethods.CreateWindowExW(
+            NativeMethods.WS_EX_TOOLWINDOW,
+            _className,
+            ControlWindowTitle,
+            NativeMethods.WS_POPUP,
+            0, 0, 0, 0, 0, 0, hinst, 0);
+        if (_hwnd == 0)
+        {
+            throw new InvalidOperationException("Win32 ホストウィンドウの作成に失敗しました。");
+        }
+    }
+
+    public int RunMessageLoop()
+    {
+        while (NativeMethods.GetMessageW(out var msg, 0, 0, 0) > 0)
+        {
+            NativeMethods.TranslateMessage(ref msg);
+            NativeMethods.DispatchMessageW(ref msg);
+        }
+        if (_callbackException is not null)
+        {
+            var ex = _callbackException;
+            _callbackException = null;
+            throw new InvalidOperationException("Win32 コールバック内で未処理例外が発生しました。", ex);
+        }
+        return 0;
+    }
+
+    private void RecordCallbackException(Exception ex)
+    {
+        _callbackException ??= ex;
+        try { _onLog?.Invoke($"未捕捉コールバック例外: {ex}"); } catch { }
+        NativeMethods.PostQuitMessage(1);
+    }
+
+    public void PostUiAction(Action action)
+    {
+        if (_disposed || _hwnd == 0) return;
+        _uiActions.Enqueue(action);
+        NativeMethods.PostMessageW(_hwnd, NativeMethods.WM_APP_INVOKE, 0, 0);
+    }
+
+    // --- WinEventHook（前面化・最小化開始/解除）---
+
+    public void StartForegroundWatch()
+    {
+        if (_fgHook != 0 || _minHook != 0) return;
+        _fgHookProc = OnWinEvent;
+        const uint flags = NativeMethods.WINEVENT_OUTOFCONTEXT | NativeMethods.WINEVENT_SKIPOWNPROCESS;
+        _fgHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_SYSTEM_FOREGROUND,
+            NativeMethods.EVENT_SYSTEM_FOREGROUND,
+            0,
+            _fgHookProc,
+            0,
+            0,
+            flags);
+        if (_fgHook == 0)
+        {
+            _onLog?.Invoke("前面ウィンドウの監視を開始できませんでした");
+        }
+        _minHook = NativeMethods.SetWinEventHook(
+            NativeMethods.EVENT_SYSTEM_MINIMIZESTART,
+            NativeMethods.EVENT_SYSTEM_MINIMIZEEND,
+            0,
+            _fgHookProc,
+            0,
+            0,
+            flags);
+        if (_minHook == 0)
+        {
+            _onLog?.Invoke("最小化イベントの監視を開始できませんでした");
+        }
+    }
+
+    private void StopForegroundWatch()
+    {
+        var unhookFailed = false;
+        if (_fgHook != 0)
+        {
+            if (!NativeMethods.UnhookWinEvent(_fgHook)) unhookFailed = true;
+            _fgHook = 0;
+        }
+        if (_minHook != 0)
+        {
+            if (!NativeMethods.UnhookWinEvent(_minHook)) unhookFailed = true;
+            _minHook = 0;
+        }
+        if (unhookFailed && _fgHookProc is not null)
+        {
+            _retainedHookProcs.Add(_fgHookProc);
+        }
+        _fgHookProc = null;
+    }
+
+    private void OnWinEvent(nint hHook, uint eventType, nint hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
+    {
+        if (hwnd == 0 || idObject != NativeMethods.OBJID_WINDOW || idChild != NativeMethods.CHILDID_SELF) return;
+        try
+        {
+            var rootOwner = (long)NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOTOWNER);
+            var h = (long)hwnd;
+            if (eventType == NativeMethods.EVENT_SYSTEM_FOREGROUND)
+            {
+                OnForegroundChanged?.Invoke(h, rootOwner);
+            }
+            else if (eventType == NativeMethods.EVENT_SYSTEM_MINIMIZESTART)
+            {
+                OnWindowMinimized?.Invoke(h, rootOwner);
+            }
+            else if (eventType == NativeMethods.EVENT_SYSTEM_MINIMIZEEND)
+            {
+                OnWindowRestored?.Invoke(h, rootOwner);
+            }
+        }
+        catch (Exception ex)
+        {
+            _onLog?.Invoke($"前面ウィンドウの変化を処理できませんでした: {ex.Message}");
+        }
+    }
+
+    // --- 専用スレッド WH_MOUSE_LL（タスクバー押下/押上・30ms 同期ゲート）---
+
+    public void StartMouseWatch()
+    {
+        if (_mouseHookThread is not null) return;
+        _mouseHookStopRequested = false;
+        RefreshTaskbarRects();
+        _mouseHookReady.Reset();
+        _mouseHookThread = new Thread(MouseHookThreadMain)
+        {
+            IsBackground = true,
+            Name = "LiltSpace.TaskbarMouseHook",
+        };
+        _mouseHookThread.Start();
+        _mouseHookReady.Wait(1000);
+    }
+
+    private void StopMouseWatch()
+    {
+        _mouseHookStopRequested = true;
+        Volatile.Read(ref _pendingGate)?.SignalDone();
+        var tid = _mouseHookThreadId;
+        var thread = _mouseHookThread;
+        _mouseHookThread = null;
+        _mouseHookThreadId = 0;
+        if (tid != 0)
+        {
+            NativeMethods.PostThreadMessageW(tid, NativeMethods.WM_QUIT, 0, 0);
+        }
+        if (thread is not null && !thread.Join(1000))
+        {
+            if (_mouseHookProc is not null) _retainedHookProcs.Add(_mouseHookProc);
+        }
+    }
+
+    private void MouseHookThreadMain()
+    {
+        NativeMethods.PeekMessageW(out _, 0, NativeMethods.WM_USER, NativeMethods.WM_USER, NativeMethods.PM_NOREMOVE);
+        _mouseHookThreadId = NativeMethods.GetCurrentThreadId();
+        if (_mouseHookStopRequested)
+        {
+            _mouseHookReady.Set();
+            return;
+        }
+        _mouseHookProc = OnLowLevelMouse;
+        _mouseHookHandle = NativeMethods.SetWindowsHookExW(NativeMethods.WH_MOUSE_LL, _mouseHookProc, 0, 0);
+        _mouseHookReady.Set();
+        if (_mouseHookHandle == 0)
+        {
+            _onLog?.Invoke("タスクバーのマウス監視フックを登録できませんでした");
+            return;
+        }
+        try
+        {
+            if (_mouseHookStopRequested) return;
+            while (NativeMethods.GetMessageW(out var msg, 0, 0, 0) > 0)
+            {
+                if (_mouseHookStopRequested) break;
+                NativeMethods.TranslateMessage(ref msg);
+                NativeMethods.DispatchMessageW(ref msg);
+            }
+        }
+        finally
+        {
+            var h = _mouseHookHandle;
+            _mouseHookHandle = 0;
+            if (h != 0 && !NativeMethods.UnhookWindowsHookEx(h) && _mouseHookProc is not null)
+            {
+                _retainedHookProcs.Add(_mouseHookProc);
+            }
+        }
+    }
+
+    private nint OnLowLevelMouse(int nCode, nuint wParam, nint lParam)
+    {
+        try
+        {
+            if (nCode == NativeMethods.HC_ACTION && lParam != 0)
+            {
+                var msg = (uint)wParam;
+                if (msg == NativeMethods.WM_LBUTTONDOWN || msg == NativeMethods.WM_LBUTTONUP)
+                {
+                    var info = Marshal.PtrToStructure<NativeMethods.MSLLHOOKSTRUCT>(lParam);
+                    var x = info.pt.X;
+                    var y = info.pt.Y;
+                    var now = Stopwatch.GetTimestamp();
+
+                    if (msg == NativeMethods.WM_LBUTTONDOWN)
+                    {
+                        Volatile.Write(ref _hookLastDownAt, now);
+                        if (_preCoverArmed && PointInTaskbarRects(_taskbarRects, x, y))
+                        {
+                            Volatile.Write(ref _hookDown, new HookDownPoint(x, y, now));
+                        }
+                        else
+                        {
+                            Volatile.Write(ref _hookDown, null);
+                        }
+                        Volatile.Write(ref _hookDownFromMain, null);
+                        _mouseEvents.Enqueue(new TaskbarMouseEvent(msg, x, y, now));
+                        if (_hwnd != 0) NativeMethods.PostMessageW(_hwnd, NativeMethods.WM_APP_TASKBAR_MOUSE, 0, 0);
+                    }
+                    else
+                    {
+                        var down = Volatile.Read(ref _hookDown) ?? Volatile.Read(ref _hookDownFromMain);
+                        Volatile.Write(ref _hookDown, null);
+                        Volatile.Write(ref _hookDownFromMain, null);
+
+                        if (_preCoverArmed && down is not null && IsShortClick(down.X, down.Y, down.At, x, y, now) && _hwnd != 0)
+                        {
+                            var gate = new PreCoverSyncGate();
+                            Volatile.Write(ref _pendingGate, gate);
+                            _mouseEvents.Enqueue(new TaskbarMouseEvent(msg, x, y, now, gate));
+                            if (NativeMethods.PostMessageW(_hwnd, NativeMethods.WM_APP_TASKBAR_MOUSE, 0, 0))
+                            {
+                                gate.Wait(PreCoverSyncGateMs);
+                            }
+                            gate.MarkReleased();
+                            Volatile.Write(ref _pendingGate, null);
+                        }
+                        else
+                        {
+                            _mouseEvents.Enqueue(new TaskbarMouseEvent(msg, x, y, now));
+                            if (_hwnd != 0) NativeMethods.PostMessageW(_hwnd, NativeMethods.WM_APP_TASKBAR_MOUSE, 0, 0);
+                        }
+                    }
+                }
+            }
+        }
+        catch { }
+        return NativeMethods.CallNextHookEx(_mouseHookHandle, nCode, wParam, lParam);
+    }
+
+    private void ProcessTaskbarMouseEvents()
+    {
+        var batch = new List<TaskbarMouseEvent>();
+        while (_mouseEvents.TryDequeue(out var ev))
+        {
+            batch.Add(ev);
+        }
+        if (batch.Count == 0) return;
+
+        var shouldRefreshTaskbarRects = false;
+        try
+        {
+            for (var i = 0; i < batch.Count; i++)
+            {
+                var ev = batch[i];
+                if (ev.Message == NativeMethods.WM_LBUTTONDOWN)
+                {
+                    var isLatestDown = Volatile.Read(ref _hookLastDownAt) == ev.AtTicks;
+                    if (IsTaskbarPoint(ev.X, ev.Y))
+                    {
+                        var pt = new HookDownPoint(ev.X, ev.Y, ev.AtTicks);
+                        _taskbarDown = pt;
+                        if (isLatestDown)
+                        {
+                            Volatile.Write(ref _hookDownFromMain, pt);
+                        }
+                        // 後続に未ゲート（Gate==null）または 30ms 切れ解放済みの押上がある場合は撮影汚染を防ぐ
+                        var laterUp = batch.Skip(i + 1).FirstOrDefault(e => e.Message == NativeMethods.WM_LBUTTONUP);
+                        if (laterUp is not null && (laterUp.Gate is null || laterUp.Gate.IsReleased))
+                        {
+                            CancelPreCover(keepCapture: false);
+                        }
+                        else
+                        {
+                            var cacheable = !IsTaskbarThumbnailVisible();
+                            OnTaskbarMouseDown?.Invoke(cacheable);
+                            if (laterUp is not null && (laterUp.Gate is null || laterUp.Gate.IsReleased))
+                            {
+                                CancelPreCover(keepCapture: false);
+                            }
+                        }
+                        shouldRefreshTaskbarRects = true;
+                    }
+                    else
+                    {
+                        _taskbarDown = null;
+                        if (isLatestDown) Volatile.Write(ref _hookDown, null);
+                        OnOtherMouseDown?.Invoke();
+                    }
+                }
+                else if (ev.Message == NativeMethods.WM_LBUTTONUP)
+                {
+                    var down = _taskbarDown;
+                    _taskbarDown = null;
+                    if (down is not null && IsShortClick(down.X, down.Y, down.At, ev.X, ev.Y, ev.AtTicks))
+                    {
+                        // ゲート待機中（30ms 以内）の押上のみ先行カバーを許可し、未ゲート/タイムアウト時はクリック時刻のみ記録する
+                        var showPreCover = ev.Gate is not null && !ev.Gate.IsReleased;
+                        OnTaskbarMouseUp?.Invoke(showPreCover);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            foreach (var ev in batch)
+            {
+                ev.Gate?.SignalDone();
+            }
+        }
+
+        // タスクバー矩形再調査は全同期ゲート解放後に実行し、フック待機時間を伸ばさない
+        if (shouldRefreshTaskbarRects)
+        {
+            RefreshTaskbarRects();
+        }
+    }
+
+    private static bool IsShortClick(int x0, int y0, long t0, int x1, int y1, long t1)
+    {
+        if (Math.Abs(x1 - x0) > TaskbarClickMaxMovePx || Math.Abs(y1 - y0) > TaskbarClickMaxMovePx) return false;
+        var dt = (t1 - t0) / (double)Stopwatch.Frequency;
+        return dt >= 0 && dt <= TaskbarClickMaxSeconds;
+    }
+
+    private static bool PointInRect(PixelRect r, int x, int y) =>
+        x >= r.Left && x < r.Right && y >= r.Top && y < r.Bottom;
+
+    private static bool PointInTaskbarRects((PixelRect Bar, PixelRect? Notify)[] rects, int x, int y)
+    {
+        for (var i = 0; i < rects.Length; i++)
+        {
+            var (bar, notify) = rects[i];
+            if (!PointInRect(bar, x, y)) continue;
+            if (notify is { } n && PointInRect(n, x, y)) return false;
+            return true;
+        }
+        return false;
+    }
+
+    public void RefreshTaskbarRects()
+    {
+        var list = new List<(PixelRect Bar, PixelRect? Notify)>();
+        uint primaryPid = 0;
+        foreach (var cls in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" })
+        {
+            nint cur = 0;
+            for (var n = 0; n < MaxTaskbars; n++)
+            {
+                cur = NativeMethods.FindWindowExW(0, cur, cls, null);
+                if (cur == 0) break;
+                if (cls == "Shell_TrayWnd" && primaryPid == 0)
+                {
+                    NativeMethods.GetWindowThreadProcessId(cur, out primaryPid);
+                }
+                if (!NativeMethods.IsWindowVisible(cur)) continue;
+                if (!NativeMethods.GetWindowRect(cur, out var r)) continue;
+                var barRect = new PixelRect(r.Left, r.Top, r.Right, r.Bottom);
+                if (barRect.Width <= 0 || barRect.Height <= 0) continue;
+
+                PixelRect? notifyRect = null;
+                var notifyHwnd = NativeMethods.FindWindowExW(cur, 0, "TrayNotifyWnd", null);
+                if (notifyHwnd != 0 && NativeMethods.GetWindowRect(notifyHwnd, out var nr))
+                {
+                    var nRect = new PixelRect(nr.Left, nr.Top, nr.Right, nr.Bottom);
+                    if (nRect.Width > 0 && nRect.Height > 0) notifyRect = nRect;
+                }
+                list.Add((barRect, notifyRect));
+            }
+        }
+        _taskbarRects = list.ToArray();
+        if (primaryPid != 0) _trayPid = primaryPid;
+    }
+
+    private void EnsureTaskbarInfo()
+    {
+        if (_taskbarRects.Length > 0 && _trayPid != 0) return;
+        var now = Stopwatch.GetTimestamp();
+        if ((now - _lastTaskbarRectRetryTicks) / (double)Stopwatch.Frequency < TaskbarRectRetrySeconds) return;
+        _lastTaskbarRectRetryTicks = now;
+        RefreshTaskbarRects();
+    }
+
+    private bool IsTaskbarPoint(int x, int y)
+    {
+        EnsureTaskbarInfo();
+        var hwnd = NativeMethods.WindowFromPoint(new NativeMethods.POINT(x, y));
+        if (hwnd == 0) return PointInTaskbarRects(_taskbarRects, x, y);
+
+        var root = NativeMethods.GetAncestor(hwnd, NativeMethods.GA_ROOT);
+        if (root == 0) root = hwnd;
+        var cls = Win32WindowEnumerator.GetClassName(root);
+        if (string.Equals(cls, "TaskListThumbnailWnd", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var (bar, notify) in _taskbarRects)
+            {
+                if (notify is { } n && PointInRect(n, x, y)) return false;
+            }
+            return true;
+        }
+        if (ShellNonTaskbarClasses.Contains(cls)) return false;
+        NativeMethods.GetWindowThreadProcessId(root, out var pid);
+        if (pid != 0 && pid == _trayPid && PointInTaskbarRects(_taskbarRects, x, y))
+        {
+            return true;
+        }
+        return false;
+    }
+
+    public bool IsTaskbarWindow(long hwnd)
+    {
+        if (hwnd <= 0) return false;
+        EnsureTaskbarInfo();
+        var root = NativeMethods.GetAncestor((nint)hwnd, NativeMethods.GA_ROOT);
+        if (root == 0) root = (nint)hwnd;
+        var cls = Win32WindowEnumerator.GetClassName(root);
+        if (string.Equals(cls, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(cls, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(cls, "TaskListThumbnailWnd", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+        if (ShellNonTaskbarClasses.Contains(cls)) return false;
+        NativeMethods.GetWindowThreadProcessId(root, out var pid);
+        return pid != 0 && pid == _trayPid;
+    }
+
+    private static bool IsTaskbarThumbnailVisible()
+    {
+        var thumb = NativeMethods.FindWindowW("TaskListThumbnailWnd", null);
+        return thumb != 0 && NativeMethods.IsWindowVisible(thumb);
+    }
+
+    public void SetPreCoverArmed(bool armed) => _preCoverArmed = armed;
+
+    public void PreCaptureSpaceTransition(IReadOnlyList<PreCaptureTarget> targets, bool cacheable = true) =>
+        _slide.PreCapture(targets, cacheable);
+
+    public void ShowPreCover(int timeoutMs = TransitionTimings.PreCoverTimeoutMs) =>
+        _slide.ShowPreCover(timeoutMs);
+
+    public void CancelPreCover(bool keepCapture = false) =>
+        _slide.CancelPreCover(keepCapture);
+
+    // --- ITimerScheduler ---
+
+    public void SetOnce(string name, int delayMs, Action callback)
+    {
+        Cancel(name);
+        if (_hwnd == 0) return;
+        var id = _nextTimerId++;
+        var ms = (uint)Math.Max(10, delayMs);
+        if (NativeMethods.SetTimer(_hwnd, id, ms, 0) != 0)
+        {
+            _timersByName[name] = (id, false, callback);
+            _timerNamesById[id] = name;
+        }
+    }
+
+    public void SetInterval(string name, int intervalMs, Action callback)
+    {
+        Cancel(name);
+        if (_hwnd == 0) return;
+        var id = _nextTimerId++;
+        var ms = (uint)Math.Max(10, intervalMs);
+        if (NativeMethods.SetTimer(_hwnd, id, ms, 0) != 0)
+        {
+            _timersByName[name] = (id, true, callback);
+            _timerNamesById[id] = name;
+        }
+    }
+
+    public void Cancel(string name)
+    {
+        if (!_timersByName.Remove(name, out var entry)) return;
+        _timerNamesById.Remove(entry.Id);
+        if (_hwnd != 0) NativeMethods.KillTimer(_hwnd, entry.Id);
+    }
+
+    public void CancelAll()
+    {
+        foreach (var entry in _timersByName.Values.ToList())
+        {
+            if (_hwnd != 0) NativeMethods.KillTimer(_hwnd, entry.Id);
+        }
+        _timersByName.Clear();
+        _timerNamesById.Clear();
+    }
+
+    // --- IPlatformAdapter ---
+
+    public IReadOnlyList<MonitorInfo> GetAllMonitors() => _monitors.GetAll();
+    public MonitorInfo? MonitorFromCursor() => _monitors.FromCursor();
+    public MonitorInfo? MonitorFromWindow(long hwnd) => _monitors.FromWindow(hwnd);
+
+    public IReadOnlyList<VisibleWindow> GetManageableWindows(int ownPid, List<WindowRef> skipped) =>
+        _enumerator.GetManageable(ownPid, skipped, _hider.IsParked);
+
+    public bool IsSameWindowAlive(WindowRef window) => _enumerator.IsSameWindowAlive(window);
+    public string GetWindowTitle(long hwnd) => _enumerator.GetTitle(hwnd);
+    public string GetProcessDisplayName(int processId) => _enumerator.GetProcessDisplayName(processId);
+
+    public PixelRect? GetWindowRect(long hwnd)
+    {
+        var rect = _windowControl.GetWindowRect(hwnd);
+        if (!_windowControl.IsMinimized(hwnd))
+        {
+            var home = _hider.ParkedHomeRect(hwnd, rect);
+            if (home is not null) return home;
+        }
+        return rect;
+    }
+
+    public PixelRect? GetWindowNormalRect(long hwnd)
+    {
+        var rect = _windowControl.GetWindowNormalRect(hwnd);
+        return _hider.ParkedHomeRect(hwnd, rect) ?? rect;
+    }
+
+    public bool IsWindowMinimized(long hwnd) => _windowControl.IsMinimized(hwnd);
+    public bool IsWindowZoomed(long hwnd) => _windowControl.IsZoomed(hwnd);
+
+    public bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode)
+    {
+        if (hideMode is null && _hider.IsParked(window))
+        {
+            PixelRect targetRect;
+            if (_hider.ParkedRestoresMaximized(window) || _windowControl.IsZoomed(window.Handle))
+            {
+                targetRect = targetMonitor.WorkArea;
+            }
+            else
+            {
+                var cur = GetWindowNormalRect(window.Handle);
+                var (x, y, w, h) = Win32WindowControl.FitRectToWorkArea(cur, targetMonitor.WorkArea, savedRect);
+                targetRect = new PixelRect(x, y, x + w, y + h);
+            }
+            if (_hider.RetargetParked(window, targetRect))
+            {
+                return true;
+            }
+            // パーク失敗後の最小化フォールバック（_parkFallback）時は最小化維持のまま移設する
+            return _windowControl.MoveWindowToMonitor(window, targetMonitor, savedRect, AppSettings.HideModeMinimize);
+        }
+        return _windowControl.MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode);
+    }
+
+    public long GetForegroundWindow() => _windowControl.Foreground();
+
+    public bool TryActivateWindow(long hwnd, bool restoreMinimized = true, bool behindOverlay = false)
+    {
+        _windowControl.LockForeground(false);
+        return _windowControl.TryActivate(hwnd, restoreMinimized, behindOverlay);
+    }
+
+    public bool LockForeground(bool locked) => _windowControl.LockForeground(locked);
+
+    public int RegisterHotkey(int hotkeyId, Hotkey hotkey)
+    {
+        if (_hwnd == 0) return -1;
+        var ok = NativeMethods.RegisterHotKey(_hwnd, hotkeyId, (uint)hotkey.Modifiers | NativeMethods.MOD_NOREPEAT, hotkey.VirtualKey);
+        if (ok)
+        {
+            _registeredHotkeys.Add(hotkeyId);
+            return 0;
+        }
+        return Marshal.GetLastWin32Error();
+    }
+
+    public void UnregisterHotkey(int hotkeyId)
+    {
+        if (_hwnd != 0 && _registeredHotkeys.Remove(hotkeyId))
+        {
+            NativeMethods.UnregisterHotKey(_hwnd, hotkeyId);
+        }
+    }
+
+    public void ShowOverlay(MonitorInfo monitor, SpaceStatus status, string? message = null) =>
+        _hud.Show(monitor, status, message);
+
+    public void BeginSpaceTransition(
+        MonitorInfo monitor,
+        int direction,
+        int sourceSpaceId = 0,
+        IEnumerable<long>? sourceWindowHandles = null,
+        bool cacheSourceSnapshot = true,
+        bool preferCachedSource = false)
+    {
+        _slideMonitorId = monitor.Id;
+        _slide.Begin(monitor, direction, sourceSpaceId, sourceWindowHandles?.ToList(), cacheSourceSnapshot, preferCachedSource);
+    }
+
+    public void AnimateSpaceTransition(
+        int targetSpaceId = 0,
+        IEnumerable<long>? targetWindowHandles = null,
+        Action? onPanStarted = null,
+        Action? onFinished = null,
+        int? settleMs = null) =>
+        _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, settleMs);
+
+    public void CancelSpaceTransition() => _slide.Cancel();
+
+    public void PruneSpaceSnapshots(HashSet<int> validSpaceIds, HashSet<long>? validWindowHandles = null) =>
+        _snapshotCache.Prune(validSpaceIds, validWindowHandles);
+
+    public void ClearFullSpaceSnapshots() => _snapshotCache.ClearFullSnapshots();
+
+    public void InvalidateSpaceSnapshot(int spaceId) => _snapshotCache.Invalidate(spaceId);
+
+    public void CaptureWindowPreview(long hwnd)
+    {
+        if (hwnd <= 0) return;
+        var rect = GetWindowRect(hwnd);
+        _snapshotCache.CaptureWindowThumbnail(hwnd, rect);
+    }
+
+    public void OpenOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null)
+    {
+        _windowControl.LockForeground(true);
+        _overview.Open(states, activeMonitorId);
+    }
+
+    public void UpdateOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null)
+    {
+        if (states.Count == 0) _windowControl.LockForeground(false);
+        _overview.Update(states, activeMonitorId);
+    }
+
+    public void CloseOverview(bool animate = false, long focusHwnd = 0, Action? onBeforeHide = null)
+    {
+        _overview.Close(animate, focusHwnd, () =>
+        {
+            _windowControl.LockForeground(false);
+            onBeforeHide?.Invoke();
+        });
+    }
+
+    public void RestoreOverviewFocus() => _overview.RestoreFocus();
+
+    public void CancelOverviewCloseAnimation()
+    {
+        _overview.CancelCloseAnimation();
+        _windowControl.LockForeground(false);
+    }
+
+    public void OpenSettingsWindow(AppSettings settings, bool startupEnabled)
+    {
+        var mon = _monitors.FromCursor() ?? _monitors.GetAll().FirstOrDefault();
+        _settingsWindow.Open(settings, startupEnabled, mon);
+    }
+
+    public void UpdateSettingsWindow(AppSettings settings, bool startupEnabled, string? statusMessage = null, bool statusIsError = false) =>
+        _settingsWindow.Update(settings, startupEnabled, statusMessage, statusIsError);
+
+    public void SetSettingsAppIdentity(string aumid, string relaunchCommand, string displayName, string? iconResource) =>
+        _settingsWindow.SetAppIdentity(aumid, relaunchCommand, displayName, iconResource);
+
+    public void SetSettingsIconResolver(Func<string, string?> resolver) =>
+        _settingsWindow.SetIconResourceResolver(resolver);
+
+    public void SetOverviewHotkeyLabel(string label) => _overviewShortcut = label;
+
+    public void SetSpaceHotkeyLabels(string addLabel, string removeLabel)
+    {
+        _addSpaceShortcut = addLabel;
+        _removeSpaceShortcut = removeLabel;
+    }
+
+    public void SetTheme(string themeId)
+    {
+        _themeId = ThemeCatalog.Normalize(themeId);
+        _hud.SetTheme(_themeId);
+        _overview.SetTheme(_themeId);
+        _flyout.SetTheme(_themeId);
+        _settingsWindow.SetTheme(_themeId);
+        AddOrUpdateTrayIcon(add: false);
+    }
+
+    public void SetStartupEnabled(bool enabled) => _startupEnabled = enabled;
+
+    public void SetUpdateReadyLabel(string? versionLabel) => _updateReadyVersion = versionLabel;
+
+    public void NotifyTray(string title, string text, bool warning = false)
+    {
+        if (!_trayAdded || _hwnd == 0) return;
+        var nid = new NativeMethods.NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATAW>(),
+            hWnd = _hwnd,
+            uID = TrayIconId,
+            uFlags = NativeMethods.NIF_INFO,
+            szInfoTitle = title.Length > 60 ? title[..60] : title,
+            szInfo = text.Length > 250 ? text[..250] : text,
+            dwInfoFlags = warning ? NativeMethods.NIIF_WARNING : NativeMethods.NIIF_INFO,
+        };
+        NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref nid);
+    }
+
+    public void ShowMessageBox(string title, string text, bool warning = false)
+    {
+        NativeMethods.MessageBoxW(0, text, title, NativeMethods.MB_OK | (warning ? NativeMethods.MB_ICONWARNING : NativeMethods.MB_ICONINFORMATION));
+    }
+
+    public void OpenFolder(string directory)
+    {
+        try { Win32WindowControl.OpenFolderInExplorer(directory); } catch { }
+    }
+
+    public void RevealInExplorer(string filePath)
+    {
+        try { Win32WindowControl.RevealInExplorer(filePath); } catch { }
+    }
+
+    public void RequestQuit()
+    {
+        _quitRequested = true;
+        if (_hwnd != 0)
+        {
+            NativeMethods.PostMessageW(_hwnd, NativeMethods.WM_CLOSE, 0, 0);
+        }
+    }
+
+    // --- トレイアイコン & フライアウトメニュー（Win11 純正コンパクト構成）---
+
+    private nint EnsureTrayHicon()
+    {
+        if (_customHicon != 0 && string.Equals(_customHiconThemeId, _themeId, StringComparison.OrdinalIgnoreCase))
+        {
+            return _customHicon;
+        }
+        var size = Math.Clamp(NativeMethods.GetSystemMetrics(NativeMethods.SM_CXSMICON), 16, 64);
+        var next = AppIconRenderer.CreateWin32HIcon(size, _themeId);
+        if (next != 0)
+        {
+            if (_customHicon != 0) NativeMethods.DestroyIcon(_customHicon);
+            _customHicon = next;
+            _customHiconThemeId = _themeId;
+            return _customHicon;
+        }
+        return _customHicon != 0 ? _customHicon : NativeMethods.LoadIconW(0, new nint(NativeMethods.IDI_APPLICATION));
+    }
+
+    private void AddOrUpdateTrayIcon(bool add)
+    {
+        if (_hwnd == 0) return;
+        var icon = EnsureTrayHicon();
+        var ver = typeof(Win32ResidentHost).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+        var nid = new NativeMethods.NOTIFYICONDATAW
+        {
+            cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATAW>(),
+            hWnd = _hwnd,
+            uID = TrayIconId,
+            uFlags = NativeMethods.NIF_MESSAGE | NativeMethods.NIF_ICON | NativeMethods.NIF_TIP,
+            uCallbackMessage = NativeMethods.WM_TRAYICON,
+            hIcon = icon,
+            szTip = $"LiltSpace v{ver}（左クリック: スペース一覧 / 右クリック: メニュー）",
+        };
+        if (add || !_trayAdded)
+        {
+            _trayAdded = NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_ADD, ref nid);
+        }
+        else
+        {
+            NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_MODIFY, ref nid);
+        }
+    }
+
+    private IReadOnlyList<TrayMenuItem> BuildMenuItems()
+    {
+        var list = new List<TrayMenuItem>
+        {
+            new("action", CmdOverview, _overview.IsVisible ? "スペース一覧を閉じる" : "スペース一覧", _overviewShortcut),
+            new("action", CmdAddSpace, "スペースを追加", _addSpaceShortcut),
+            new("action", CmdRemoveSpace, "このスペースを削除", _removeSpaceShortcut),
+            new("separator"),
+            new("action", CmdRestoreAll, "すべてのウィンドウを戻す"),
+            new("action", CmdSettings, "設定..."),
+            new("separator"),
+        };
+
+        if (ShowUpdateMenuItems)
+        {
+            if (!string.IsNullOrWhiteSpace(_updateReadyVersion))
+            {
+                list.Add(new("action", CmdApplyUpdate, $"更新して再起動（v{_updateReadyVersion}）"));
+            }
+            list.Add(new("action", CmdCheckUpdates, "更新を確認"));
+        }
+        list.Add(new("action", CmdQuit, "終了", Danger: true));
+        return list;
+    }
+
+    private void ShowTrayMenu()
+    {
+        if (_menuOpen) return;
+        var now = Stopwatch.GetTimestamp();
+        if ((now - _lastTrayMenuTicks) * 1000.0 / Stopwatch.Frequency < 220.0)
+        {
+            return;
+        }
+        _lastTrayMenuTicks = now;
+
+        if (_flyout.IsVisible)
+        {
+            _flyout.Hide();
+            return;
+        }
+
+        _overview.CancelCloseAnimation();
+        NativeMethods.GetCursorPos(out var pt);
+        var mon = _monitors.FromCursor() ?? _monitors.GetAll().FirstOrDefault();
+        var wa = mon?.WorkArea ?? new PixelRect(0, 0, 1920, 1080);
+        var dpi = mon?.DpiScale ?? 1.0;
+
+        var items = BuildMenuItems();
+        if (_flyout.Show(pt.X, pt.Y, wa, dpi, items, _themeId, onClosed: () =>
+        {
+            if (_overview.IsVisible) _overview.RestoreFocus();
+        }))
+        {
+            return;
+        }
+        ShowFallbackPopupMenu(pt.X, pt.Y);
+    }
+
+    private void ShowFallbackPopupMenu(int x, int y)
+    {
+        var menu = NativeMethods.CreatePopupMenu();
+        if (menu == 0) return;
+        _menuOpen = true;
+        int cmd = 0;
+        try
+        {
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdOverview, $"{(_overview.IsVisible ? "スペース一覧を閉じる" : "スペース一覧")}\t{_overviewShortcut}");
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdAddSpace, $"スペースを追加\t{_addSpaceShortcut}");
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdRemoveSpace, $"このスペースを削除\t{_removeSpaceShortcut}");
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_SEPARATOR, 0, null);
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdRestoreAll, "すべてのウィンドウを戻す");
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdSettings, "設定...");
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_SEPARATOR, 0, null);
+            if (ShowUpdateMenuItems)
+            {
+                if (!string.IsNullOrWhiteSpace(_updateReadyVersion))
+                {
+                    NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdApplyUpdate, $"更新して再起動（v{_updateReadyVersion}）");
+                }
+                NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdCheckUpdates, "更新を確認");
+            }
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdQuit, "終了");
+
+            NativeMethods.SetForegroundWindow(_hwnd);
+            cmd = NativeMethods.TrackPopupMenuEx(menu, NativeMethods.TPM_RIGHTBUTTON | NativeMethods.TPM_RETURNCMD | NativeMethods.TPM_NONOTIFY, x, y, _hwnd, 0);
+            NativeMethods.PostMessageW(_hwnd, NativeMethods.WM_NULL, 0, 0);
+        }
+        finally
+        {
+            NativeMethods.DestroyMenu(menu);
+            _menuOpen = false;
+        }
+
+        if (cmd > 0)
+        {
+            DispatchMenuCommand(cmd);
+        }
+        else if (_overview.IsVisible)
+        {
+            _overview.RestoreFocus();
+        }
+    }
+
+    private void DispatchMenuCommand(int cmd)
+    {
+        switch (cmd)
+        {
+            case CmdOverview: OnOpenOverview?.Invoke(); break;
+            case CmdSettings: OnOpenSettings?.Invoke(); break;
+            case CmdAddSpace: OnAddSpace?.Invoke(); break;
+            case CmdRemoveSpace: OnRemoveSpace?.Invoke(); break;
+            case CmdRestoreAll: OnRestoreAll?.Invoke(); break;
+            case CmdApplyUpdate: OnApplyUpdate?.Invoke(); break;
+            case CmdCheckUpdates: OnCheckUpdates?.Invoke(); break;
+            case CmdQuit: OnQuitRequested?.Invoke(); break;
+        }
+    }
+
+    private nint WndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
+    {
+        try
+        {
+            if (_taskbarCreatedMsg != 0 && msg == _taskbarCreatedMsg)
+            {
+                _trayAdded = false;
+                _trayPid = 0;
+                AddOrUpdateTrayIcon(add: true);
+                RefreshTaskbarRects();
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_APP_TASKBAR_MOUSE)
+            {
+                ProcessTaskbarMouseEvents();
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_APP_INVOKE)
+            {
+                while (_uiActions.TryDequeue(out var act))
+                {
+                    act();
+                }
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_HOTKEY)
+            {
+                if (_menuOpen) return 0;
+                if (_flyout.IsVisible) _flyout.Hide();
+                OnHotkey?.Invoke((int)wParam);
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_TIMER)
+            {
+                if (_timerNamesById.TryGetValue(wParam, out var name) && _timersByName.TryGetValue(name, out var entry))
+                {
+                    if (!entry.Repeat)
+                    {
+                        _timersByName.Remove(name);
+                        _timerNamesById.Remove(wParam);
+                        NativeMethods.KillTimer(_hwnd, wParam);
+                    }
+                    entry.Callback();
+                }
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_TRAYICON)
+            {
+                if (_menuOpen) return 0;
+                var ev = (uint)((long)lParam & 0xFFFF);
+                if (ev == NativeMethods.WM_RBUTTONUP || ev == NativeMethods.WM_CONTEXTMENU)
+                {
+                    ShowTrayMenu();
+                }
+                else if (ev == NativeMethods.WM_LBUTTONUP)
+                {
+                    if (_flyout.IsVisible) _flyout.Hide();
+                    OnOpenOverview?.Invoke();
+                }
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_DISPLAYCHANGE)
+            {
+                RefreshTaskbarRects();
+                OnDisplayChange?.Invoke();
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_QUERYENDSESSION)
+            {
+                try { OnEndSession?.Invoke(); } catch { }
+                NativeMethods.PostQuitMessage(0);
+                return 1;
+            }
+
+            if (msg == NativeMethods.WM_ENDSESSION)
+            {
+                if (wParam != 0)
+                {
+                    try { OnEndSession?.Invoke(); } catch { }
+                    NativeMethods.PostQuitMessage(0);
+                }
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_SHUTDOWN_SIGNAL)
+            {
+                OnQuitRequested?.Invoke();
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_SHOW_SETTINGS_SIGNAL)
+            {
+                OnOpenSettings?.Invoke();
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_CLOSE)
+            {
+                // MSI の util:CloseApplication 等から外部 WM_CLOSE が届いた場合も安全終了（全ウィンドウ復元＆レイアウト保存）を確実に実行
+                if (!_quitRequested)
+                {
+                    _quitRequested = true;
+                    try { OnQuitRequested?.Invoke(); } catch { }
+                }
+                CleanupWindowResources();
+                NativeMethods.DestroyWindow(hwnd);
+                return 0;
+            }
+
+            if (msg == NativeMethods.WM_DESTROY)
+            {
+                CleanupWindowResources();
+                _hwnd = 0;
+                NativeMethods.PostQuitMessage(0);
+                return 0;
+            }
+
+            return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        catch (Exception ex)
+        {
+            RecordCallbackException(ex);
+            return msg == NativeMethods.WM_QUERYENDSESSION ? 1 : 0;
+        }
+    }
+
+    private void CleanupWindowResources()
+    {
+        StopMouseWatch();
+        StopForegroundWatch();
+        _windowControl.LockForeground(false);
+        CancelAll();
+        foreach (var id in _registeredHotkeys.ToList())
+        {
+            UnregisterHotkey(id);
+        }
+        if (_trayAdded && _hwnd != 0)
+        {
+            var nid = new NativeMethods.NOTIFYICONDATAW
+            {
+                cbSize = (uint)Marshal.SizeOf<NativeMethods.NOTIFYICONDATAW>(),
+                hWnd = _hwnd,
+                uID = TrayIconId,
+            };
+            NativeMethods.Shell_NotifyIconW(NativeMethods.NIM_DELETE, ref nid);
+            _trayAdded = false;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+
+        try { CleanupWindowResources(); } catch { }
+        try { _settingsWindow.Dispose(); } catch { }
+        try { _flyout.Dispose(); } catch { }
+        try { _overview.Dispose(); } catch { }
+        try { _slide.Dispose(); } catch { }
+        try { _hud.Dispose(); } catch { }
+        try { _snapshotCache.Dispose(); } catch { }
+
+        if (_customHicon != 0)
+        {
+            NativeMethods.DestroyIcon(_customHicon);
+            _customHicon = 0;
+        }
+
+        if (_hwnd != 0)
+        {
+            NativeMethods.DestroyWindow(_hwnd);
+            _hwnd = 0;
+        }
+
+        if (_classRegistered)
+        {
+            NativeMethods.UnregisterClassW(_className, NativeMethods.GetModuleHandleW(null));
+            _classRegistered = false;
+        }
+    }
+}

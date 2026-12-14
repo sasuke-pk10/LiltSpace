@@ -1,0 +1,18 @@
+name: Feature Request / 機能要望
+description: Suggest an enhancement or new feature for LiltSpace / 新機能や改善を提案する
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Proposal / 提案内容
+      description: Describe the feature or improvement you would like to see. / 希望する機能や改善内容を記入してください。
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: Use Case / ユースケース・背景
+      description: Explain how this would help your workflow. / どのような場面で役立つか教えてください。
+    validations:
+      required: false

@@ -1,0 +1,41 @@
+name: Bug Report / 不具合報告
+description: Report a bug or unexpected behavior in LiltSpace / LiltSpace の不具合を報告する
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: LiltSpace Version / バージョン
+      placeholder: e.g. v0.1.0 (MSI / Portable)
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Display Setup / Windows バージョン・モニター構成
+      placeholder: e.g. Windows 11 24H2, Dual 1080p (150% + 100%)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 発生した現象
+      description: Describe the issue clearly. / 発生した問題を具体的に記入してください。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce / 再現手順
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Log Excerpt (Optional) / ログ抜粋（任意）
+      description: "From %LOCALAPPDATA%\\LiltSpace\\log.txt (please remove any personal information before posting)."
+      render: text

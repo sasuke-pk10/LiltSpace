@@ -1,0 +1,114 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="LiltSpace"
+           Manufacturer="LiltSpace"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="A9E4B7C2-8F3D-4D1A-9E62-5C2F18B3E041"
+           Scope="perUser"
+           Language="1041"
+           Codepage="65001"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <!-- トランザクション内で旧版を入れ替え、失敗・キャンセル時は旧バージョンへ安全にロールバックする -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="より新しいバージョンの LiltSpace がすでにインストールされています。"
+                  AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="..\..\src\App\Assets\app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/sasuke-pk10/LiltSpace/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/sasuke-pk10/LiltSpace" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/sasuke-pk10/LiltSpace/releases" />
+
+    <!-- 昇格コンテキスト経由の自動更新でもプロパティが維持されるよう Secure="yes" を付与 -->
+    <Property Id="LAUNCHAPP" Value="0" Secure="yes" />
+    <Property Id="LAUNCHARGS" Value="--settings" Secure="yes" />
+
+    <!-- 上書き更新・アンインストール前に稼働中 LiltSpace へ WM_CLOSE を送り（全ウィンドウ復元・レイアウト保存・Watchdog 終了）、
+         15 秒以内に終了しない残留プロセスのみ強制終了してファイルロックを防ぐ -->
+    <util:CloseApplication Id="CloseLiltSpace"
+                           Target="LiltSpace.exe"
+                           CloseMessage="yes"
+                           TerminateProcess="1"
+                           Timeout="15"
+                           RebootPrompt="no" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="LiltSpace" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="MainFeature" Title="LiltSpace" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="ShortcutComponents" />
+    </Feature>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExeComponent" Guid="C2B8D410-3E79-4E5F-8A1B-6D2C94F5E102">
+        <RegistryValue Root="HKCU"
+                       Key="Software\LiltSpace"
+                       Name="Installed"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <File Id="LiltSpaceExe"
+              Source="$(var.PublishDir)\LiltSpace.exe" />
+        <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsDir" Directory="ProgramsDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="ShortcutComponents" Directory="ProgramMenuFolder">
+      <Component Id="StartMenuShortcutComponent"
+                 Guid="7F53A902-1C4B-4B88-A2D6-9E10C8F4B321">
+        <RegistryValue Root="HKCU"
+                       Key="Software\LiltSpace"
+                       Name="StartMenuShortcut"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <Shortcut Id="StartMenuShortcut"
+                  Name="LiltSpace"
+                  Description="LiltSpace - モニター独立仮想スペース"
+                  Target="[INSTALLFOLDER]LiltSpace.exe"
+                  Arguments="--settings"
+                  WorkingDirectory="INSTALLFOLDER"
+                  Icon="AppIcon.ico">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="LiltSpace.App" />
+          <ShortcutProperty Key="System.AppUserModel.RelaunchCommand" Value="&quot;[INSTALLFOLDER]LiltSpace.exe&quot; --settings" />
+          <ShortcutProperty Key="System.AppUserModel.RelaunchDisplayNameResource" Value="LiltSpace" />
+        </Shortcut>
+      </Component>
+    </ComponentGroup>
+
+    <!-- 純粋なアンインストール時（MajorUpgrade を除く）の deferred フェーズで自動起動レジストリ値と更新キャッシュを削除 -->
+    <CustomAction Id="CleanupUninstallStartup"
+                  FileRef="LiltSpaceExe"
+                  ExeCommand="--cleanup-uninstall"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+
+    <CustomAction Id="LaunchLiltSpace"
+                  FileRef="LiltSpaceExe"
+                  ExeCommand="[LAUNCHARGS]"
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+
+    <InstallExecuteSequence>
+      <Custom Action="override Wix4CloseApplications_X64"
+              Before="CleanupUninstallStartup" />
+      <Custom Action="CleanupUninstallStartup"
+              Before="RemoveFiles"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="LaunchLiltSpace"
+              After="InstallFinalize"
+              Condition="(LAUNCHAPP=&quot;1&quot; OR UILevel &gt;= 4) AND NOT REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

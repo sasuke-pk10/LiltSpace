@@ -1,0 +1,1975 @@
+using LiltSpace.Core.Recovery;
+using LiltSpace.Core.Settings;
+using LiltSpace.Core.Spaces;
+using LiltSpace.Win32;
+
+namespace LiltSpace.App;
+
+/// <summary>
+/// LiltSpace の中核コントローラー（Python v1.4.1 完全準拠 + MSI/GitHub Releases 自動更新対応）。
+/// ホットキー・モニター独立スペース切替・画面外退避(Parking)確認・前面/最小化解除追従・タスクバー先行カバー・
+/// VSync スライド遷移・スペース一覧 GUI・5 層リカバリ・再起動時レイアウト復元・テーマ＆ピン留めアイコン連動を統括する。
+/// </summary>
+public sealed class SpacesController
+{
+    private const int ReconcileIntervalMs = 2000;
+    private const int PendingRetryIntervalMs = 3000;
+    private const int DisplayDebounceMs = 1000;
+    private const int DeferredJournalMs = 220;
+    private const int PreFocusDelayMs = 30;
+    private const int DelayedFocusRetryMs = 120;
+    private const int ParkCheckDelayMs = 1200;
+    private const int McRefocusDelayMs = 180;
+    private const int McThumbRefreshDelayMs = 120;
+    private const double TaskbarClickFollowSeconds = 0.5;
+    private const int FollowCandidateLimit = 32;
+    private const int RecentForegroundLimit = 8;
+
+    private const string TimerReconcile = "ctrl_reconcile";
+    private const string TimerPendingRetry = "ctrl_pending_retry";
+    private const string TimerDisplay = "ctrl_display_debounce";
+    private const string TimerPostJournal = "ctrl_post_journal";
+    private const string TimerPreFocus = "ctrl_pre_focus";
+    private const string TimerDelayedFocus = "ctrl_delayed_focus";
+    private const string TimerParkCheck = "ctrl_park_check";
+    private const string TimerFollowForeground = "ctrl_follow_foreground";
+    private const string TimerMcRefocus = "ctrl_mc_refocus";
+    private const string TimerMcThumbRefresh = "ctrl_mc_thumb_refresh";
+    private const string TimerUpdateStartup = "ctrl_update_startup";
+    private const string TimerUpdatePeriodic = "ctrl_update_periodic";
+
+    private static readonly Dictionary<HotkeyAction, int> HotkeyIds = new()
+    {
+        [HotkeyAction.SwitchLeft] = 1,
+        [HotkeyAction.SwitchRight] = 2,
+        [HotkeyAction.MoveWindowLeft] = 3,
+        [HotkeyAction.MoveWindowRight] = 4,
+        [HotkeyAction.AddSpace] = 5,
+        [HotkeyAction.RemoveSpace] = 6,
+        [HotkeyAction.ToggleMissionControl] = 7,
+    };
+
+    private static readonly Dictionary<int, HotkeyAction> ActionsById =
+        HotkeyIds.ToDictionary(kv => kv.Value, kv => kv.Key);
+
+    private readonly SpaceManager _manager;
+    private readonly IPlatformAdapter _platform;
+    private readonly IWindowHider _hider;
+    private readonly ITimerScheduler _timers;
+    private readonly RecoveryJournal _journal;
+    private readonly SessionLayoutStore? _sessionLayout;
+    private readonly int _sessionId;
+    private readonly string? _logonLuid;
+    private readonly string _settingsPath;
+    private readonly string? _currentExePath;
+    private readonly FileLog? _log;
+    private readonly Func<bool>? _isStartupEnabledQuery;
+    private readonly Func<bool, bool>? _setStartupHandler;
+    private readonly Action<string>? _applyThemeIconsHandler;
+    private readonly Func<(bool Ok, string Message)>? _revealShortcutHandler;
+    private readonly Action<bool>? _checkUpdatesHandler;
+    private readonly Func<(bool Ok, string? InstallerPath, string? Error)>? _prepareApplyUpdateHandler;
+    private readonly bool _allowBackgroundAutoUpdate;
+
+    private AppSettings _settings;
+    private readonly Dictionary<(long Hwnd, string MonitorId), PixelRect> _savedWindowRects = [];
+    private readonly HashSet<WindowRef> _pendingShow = [];
+    private readonly List<(long Hwnd, long RootOwner)> _followCandidates = [];
+    private readonly List<long> _recentForegroundHwnds = [];
+
+    private bool _started;
+    private bool _shuttingDown;
+    private bool _elevatedNoticeShown;
+    private bool _displaySettling;
+    private long? _lastTaskbarClickAt;
+    private string? _overviewWarningMessage;
+    private string? _readyUpdateVersion;
+
+    public SpaceManager Manager => _manager;
+    public AppSettings Settings => _settings;
+    public IReadOnlyCollection<WindowRef> PendingShow => _pendingShow;
+    public string? PendingLaunchExeAfterExit { get; private set; }
+    public IReadOnlyList<string>? PendingLaunchArgsAfterExit { get; private set; }
+    public string? PendingUpdateMsiPathAfterExit { get; private set; }
+
+    public SpacesController(
+        SpaceManager manager,
+        IPlatformAdapter platform,
+        IWindowHider hider,
+        ITimerScheduler timers,
+        RecoveryJournal journal,
+        AppSettings settings,
+        string settingsPath,
+        SessionLayoutStore? sessionLayout = null,
+        int sessionId = 0,
+        FileLog? log = null,
+        Func<bool>? isStartupEnabledQuery = null,
+        Func<bool, bool>? setStartupHandler = null,
+        string? logonLuid = null,
+        string? currentExePath = null,
+        Action<string>? applyThemeIconsHandler = null,
+        Func<(bool Ok, string Message)>? revealShortcutHandler = null,
+        Action<bool>? checkUpdatesHandler = null,
+        Func<(bool Ok, string? InstallerPath, string? Error)>? prepareApplyUpdateHandler = null,
+        IEnumerable<WindowRef>? initialPendingShow = null,
+        bool allowBackgroundAutoUpdate = true)
+    {
+        _manager = manager;
+        _platform = platform;
+        _hider = hider;
+        _timers = timers;
+        _journal = journal;
+        _settings = settings;
+        _settingsPath = settingsPath;
+        _sessionLayout = sessionLayout;
+        _sessionId = sessionId;
+        _logonLuid = logonLuid;
+        _currentExePath = currentExePath;
+        _log = log;
+        _isStartupEnabledQuery = isStartupEnabledQuery;
+        _setStartupHandler = setStartupHandler;
+        _applyThemeIconsHandler = applyThemeIconsHandler;
+        _revealShortcutHandler = revealShortcutHandler;
+        _checkUpdatesHandler = checkUpdatesHandler;
+        _prepareApplyUpdateHandler = prepareApplyUpdateHandler;
+        _allowBackgroundAutoUpdate = allowBackgroundAutoUpdate;
+        if (initialPendingShow is not null)
+        {
+            foreach (var w in initialPendingShow) _pendingShow.Add(w);
+        }
+    }
+
+    public void Start(IReadOnlyList<string>? settingsProblems = null)
+    {
+        if (_started) return;
+        _started = true;
+
+        _hider.SetHideMode(_settings.HideMode);
+        if (_log is not null) _hider.SetLog(msg => _log.Info(msg));
+
+        _platform.SetTheme(_settings.Theme);
+        UpdateTrayHotkeyLabels();
+        if (_isStartupEnabledQuery is not null) _platform.SetStartupEnabled(_isStartupEnabledQuery());
+
+        var failedHotkeys = new List<string>();
+        foreach (var (action, id) in HotkeyIds)
+        {
+            if (_settings.Hotkeys.TryGetValue(action, out var hk))
+            {
+                var err = _platform.RegisterHotkey(id, hk);
+                if (err != 0)
+                {
+                    failedHotkeys.Add($"{action} ({hk.DisplayText}, err={err})");
+                    _log?.Warn($"ホットキー登録失敗: {action} ({hk.DisplayText}) err={err}");
+                }
+            }
+        }
+
+        var restoredLayout = TryRestorePreviousSessionLayout();
+        if (!restoredLayout)
+        {
+            Reconcile(showNotice: false);
+        }
+
+        _timers.SetInterval(TimerReconcile, ReconcileIntervalMs, OnReconcileTick);
+        _timers.SetInterval(TimerPendingRetry, PendingRetryIntervalMs, RetryPendingShowAndParkCheck);
+        ScheduleAutoUpdates();
+        SyncPreCoverArmed();
+
+        if (settingsProblems is { Count: > 0 })
+        {
+            _platform.NotifyTray("LiltSpace 設定警告", string.Join("\n", settingsProblems.Take(2)), warning: true);
+        }
+        else if (failedHotkeys.Count > 0)
+        {
+            _platform.NotifyTray("ホットキー競合", $"一部ホットキーを登録できませんでした: {failedHotkeys[0]}", warning: true);
+        }
+        else if (restoredLayout)
+        {
+            _platform.NotifyTray("LiltSpace", "前回のスペース構成を自動復元しました");
+        }
+    }
+
+    private void ScheduleAutoUpdates()
+    {
+        if (!_allowBackgroundAutoUpdate || _checkUpdatesHandler is null) return;
+        var au = _settings.EffectiveAutoUpdate;
+        if (!au.Enabled) return;
+
+        // 起動 15 秒後に初回確認、以降は interval_hours ごとに定期確認
+        _timers.SetOnce(TimerUpdateStartup, 15_000, () => _checkUpdatesHandler(false));
+        var intervalMs = Math.Clamp(au.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours) * 3_600_000;
+        _timers.SetInterval(TimerUpdatePeriodic, intervalMs, () => _checkUpdatesHandler(false));
+    }
+
+    public void CheckForUpdates(bool manual) => _checkUpdatesHandler?.Invoke(manual);
+
+    public void OnUpdateAvailable(string version, bool manual)
+    {
+        var alreadyNotified = string.Equals(_readyUpdateVersion, version, StringComparison.OrdinalIgnoreCase);
+        _readyUpdateVersion = version;
+        _platform.SetUpdateReadyLabel(version);
+        if (manual || !alreadyNotified)
+        {
+            _platform.NotifyTray(
+                "LiltSpace の新しいバージョン",
+                $"v{version} が利用可能です。トレイメニューの「更新して再起動（v{version}）」から適用できます。");
+        }
+    }
+
+    public void OnUpdateUpToDate(string currentVersion, bool manual)
+    {
+        if (manual)
+        {
+            _platform.NotifyTray("LiltSpace", $"最新バージョンです (v{currentVersion})");
+        }
+    }
+
+    public void OnUpdateFailed(string error, bool manual)
+    {
+        _log?.Warn($"自動更新確認に失敗しました: {error}");
+        if (manual)
+        {
+            _platform.NotifyTray("LiltSpace 更新確認エラー", error, warning: true);
+        }
+    }
+
+    public void ApplyUpdateAndRestart()
+    {
+        if (_prepareApplyUpdateHandler is null) return;
+        var (ok, msiPath, error) = _prepareApplyUpdateHandler();
+        if (!ok || string.IsNullOrWhiteSpace(msiPath))
+        {
+            _platform.NotifyTray("LiltSpace 更新エラー", error ?? "更新インストーラの準備に失敗しました", warning: true);
+            return;
+        }
+        PendingUpdateMsiPathAfterExit = msiPath;
+        Shutdown(saveSessionLayout: true);
+        _platform.RequestQuit();
+    }
+
+    private bool TryRestorePreviousSessionLayout()
+    {
+        if (!_settings.RestoreLayoutOnRestart || _sessionLayout is null) return false;
+        var dto = _sessionLayout.Load(_sessionId, _logonLuid);
+        if (dto is null) return false;
+        _sessionLayout.Clear();
+
+        var monitors = _platform.GetAllMonitors();
+        if (monitors.Count == 0) return false;
+
+        var connectedIds = monitors.Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
+        var hasConnectedMultiOrActive = dto.Monitors.Any(m =>
+            connectedIds.Contains(m.MonitorId) && (m.Spaces.Count > 1 || m.ActiveIndex > 0));
+        if (!hasConnectedMultiOrActive)
+        {
+            return false;
+        }
+
+        var skipped = new List<WindowRef>();
+        var visible = _platform.GetManageableWindows(_platform.OwnPid, skipped);
+        var before = _manager.SnapshotState();
+
+        var plan = _manager.ImportSessionLayout(dto, monitors.Select(m => m.Id).ToList(), visible);
+        if (!ApplyPlan(plan, before, monitors, deferPostJournal: false))
+        {
+            return false;
+        }
+
+        if (plan.Focus is long fh && fh > 0 && !IsLeftMinimized(fh))
+        {
+            _platform.TryActivateWindow(fh, restoreMinimized: false);
+        }
+
+        _log?.Info($"前回セッションのスペース構成を自動復元しました (hidden={plan.Hide.Count})");
+        return true;
+    }
+
+    public void Shutdown(bool saveSessionLayout = true)
+    {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
+
+        CancelPendingFollow();
+        _timers.CancelAll();
+        _platform.SetPreCoverArmed(false);
+        _platform.CancelPreCover(keepCapture: false);
+        _platform.CancelSpaceTransition();
+        if (_platform.IsOverviewVisible)
+        {
+            _platform.CloseOverview(animate: false);
+        }
+
+        if (saveSessionLayout && _settings.RestoreLayoutOnRestart && _sessionLayout is not null)
+        {
+            try
+            {
+                var exported = _manager.ExportSessionLayout(_sessionId, _logonLuid);
+                if (exported.Monitors.Any(m => m.Spaces.Count > 1 || m.ActiveIndex > 0))
+                {
+                    _sessionLayout.Save(exported);
+                    _log?.Info("終了前のスペース構成を保存しました（次回再起動時に自動復元）");
+                }
+                else
+                {
+                    _sessionLayout.Clear();
+                }
+            }
+            catch (Exception ex)
+            {
+                _log?.Warn($"セッションレイアウトの保存に失敗しました: {ex.Message}");
+            }
+        }
+
+        var plan = _manager.RestoreAll();
+        var toRestore = plan.Show.Concat(_pendingShow).Distinct().ToList();
+        _pendingShow.Clear();
+        RestoreWindowsAndUpdateJournal(toRestore);
+
+        foreach (var id in HotkeyIds.Values)
+        {
+            _platform.UnregisterHotkey(id);
+        }
+    }
+
+    /// <summary>
+    /// クラッシュ復旧済み（EmergencyRestore 後）の後始末のみを行い、ウィンドウの二重 Show やジャーナル消去を避ける。
+    /// </summary>
+    public void CleanupAfterCrash()
+    {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
+        try { CancelPendingFollow(); } catch { }
+        try { _timers.CancelAll(); } catch { }
+        try { _platform.SetPreCoverArmed(false); } catch { }
+        try { _platform.CancelPreCover(keepCapture: false); } catch { }
+        try { _platform.CancelSpaceTransition(); } catch { }
+        try
+        {
+            if (_platform.IsOverviewVisible) _platform.CloseOverview(animate: false);
+        }
+        catch { }
+        foreach (var id in HotkeyIds.Values)
+        {
+            try { _platform.UnregisterHotkey(id); } catch { }
+        }
+    }
+
+    public void HandleHotkey(int hotkeyId)
+    {
+        if (_shuttingDown || !ActionsById.TryGetValue(hotkeyId, out var action)) return;
+
+        switch (action)
+        {
+            case HotkeyAction.ToggleMissionControl:
+                ToggleOverview();
+                break;
+            case HotkeyAction.SwitchLeft:
+                SwitchSpaceOnTargetMonitor(-1);
+                break;
+            case HotkeyAction.SwitchRight:
+                SwitchSpaceOnTargetMonitor(1);
+                break;
+            case HotkeyAction.MoveWindowLeft:
+                MoveForegroundWindow(-1);
+                break;
+            case HotkeyAction.MoveWindowRight:
+                MoveForegroundWindow(1);
+                break;
+            case HotkeyAction.AddSpace:
+                AddSpaceOnTargetMonitor();
+                break;
+            case HotkeyAction.RemoveSpace:
+                RemoveSpaceOnTargetMonitor();
+                break;
+        }
+    }
+
+    public void HandleDisplayChange()
+    {
+        if (_shuttingDown) return;
+        _displaySettling = true;
+        CancelPendingFollow();
+        _timers.Cancel(TimerMcThumbRefresh);
+        _timers.Cancel(TimerMcRefocus);
+        _timers.Cancel(TimerDelayedFocus);
+        _platform.SetPreCoverArmed(false);
+        _platform.CancelPreCover(keepCapture: false);
+        _platform.CancelSpaceTransition();
+        _platform.ClearFullSpaceSnapshots();
+        _timers.SetOnce(TimerDisplay, DisplayDebounceMs, () =>
+        {
+            _displaySettling = false;
+            _platform.RefreshTaskbarRects();
+            Reconcile(showNotice: true);
+            RefreshOverviewIfVisible();
+            SyncPreCoverArmed();
+        });
+    }
+
+    public void HandleEndSession()
+    {
+        _sessionLayout?.Clear();
+        Shutdown(saveSessionLayout: false);
+    }
+
+    private void OnReconcileTick()
+    {
+        if (_shuttingDown || _displaySettling || _platform.IsOverviewInteracting) return;
+        Reconcile(showNotice: true);
+    }
+
+    private void RetryPendingShowAndParkCheck()
+    {
+        if (_shuttingDown || _displaySettling) return;
+        try { _hider.CheckParked(); } catch { }
+        SyncPreCoverArmed();
+
+        if (_pendingShow.Count == 0) return;
+        var stillFailed = new List<WindowRef>();
+        foreach (var w in _pendingShow.ToList())
+        {
+            if (!_platform.IsSameWindowAlive(w)) continue;
+            if (!_hider.Show(w))
+            {
+                stillFailed.Add(w);
+            }
+        }
+        _pendingShow.Clear();
+        foreach (var w in stillFailed) _pendingShow.Add(w);
+        FlushJournal();
+    }
+
+    // --- 前面化追従・最小化解除 0ms 追従・タスクバー先行カバー ---
+
+    private bool HidesByMinimizing() =>
+        _settings.HideMode == AppSettings.HideModeMinimize && !_hider.ParksWindows();
+
+    private bool TaskbarClickMayRestore() =>
+        HidesByMinimizing() || (_settings.HideMode == AppSettings.HideModeMinimize && _hider.HasMinimizedHidden());
+
+    private void SyncPreCoverArmed()
+    {
+        var armed = !_shuttingDown &&
+                    !_displaySettling &&
+                    TaskbarClickMayRestore() &&
+                    _manager.HiddenWindows().Count > 0 &&
+                    !_platform.IsOverviewVisible;
+        _platform.SetPreCoverArmed(armed);
+    }
+
+    private void CancelPendingFollow()
+    {
+        _timers.Cancel(TimerFollowForeground);
+        _followCandidates.Clear();
+    }
+
+    public void OnTaskbarMouseDown(bool cacheable = true)
+    {
+        if (_shuttingDown || _displaySettling || _platform.IsOverviewVisible) return;
+        if (!TaskbarClickMayRestore()) return;
+
+        var monitors = _platform.GetAllMonitors();
+        var targets = new List<PreCaptureTarget>();
+        foreach (var mon in monitors)
+        {
+            var snap = _manager.GetMonitorSnapshot(mon.Id);
+            var hasHidden = snap.Spaces.Any(s => !s.IsActive && s.Windows.Count > 0);
+            if (!hasHidden) continue;
+            var activeSpace = snap.Spaces.FirstOrDefault(s => s.IsActive);
+            if (activeSpace is null) continue;
+            targets.Add(new PreCaptureTarget(mon, activeSpace.SpaceId, activeSpace.Windows.Select(w => w.Handle).ToList()));
+        }
+        if (targets.Count > 0)
+        {
+            _platform.PreCaptureSpaceTransition(targets, cacheable);
+        }
+    }
+
+    public void OnTaskbarMouseUp(bool showPreCover = true)
+    {
+        if (_shuttingDown || _displaySettling || _platform.IsOverviewVisible) return;
+        _lastTaskbarClickAt = _manager.CurrentTimestamp;
+        if (showPreCover && TaskbarClickMayRestore() && _manager.HiddenWindows().Count > 0)
+        {
+            _platform.ShowPreCover(TransitionTimings.PreCoverTimeoutMs);
+        }
+    }
+
+    public void OnNonTaskbarMouseDown()
+    {
+        _platform.CancelPreCover(keepCapture: false);
+    }
+
+    public void OnWindowMinimized(long hwnd, long rootOwner)
+    {
+        if (_platform.IsPreCoverActive)
+        {
+            _platform.CancelPreCover(keepCapture: false);
+        }
+    }
+
+    public void OnWindowRestored(long hwnd, long rootOwner)
+    {
+        try
+        {
+            FollowRestoredWindow(hwnd, rootOwner);
+        }
+        finally
+        {
+            if (_platform.IsPreCoverActive)
+            {
+                _platform.CancelPreCover(keepCapture: false);
+            }
+        }
+    }
+
+    private void FollowRestoredWindow(long hwnd, long rootOwner)
+    {
+        if (_shuttingDown || _displaySettling || _platform.IsOverviewVisible) return;
+        if ((hwnd > 0 && _manager.ConsumeRecentShowEvent(hwnd)) ||
+            (rootOwner > 0 && rootOwner != hwnd && _manager.ConsumeRecentShowEvent(rootOwner)))
+        {
+            return;
+        }
+
+        var before = LocateHiddenForeground(hwnd, rootOwner);
+        if (before is null) return;
+
+        var (beforeHandle, beforeMonId, beforeIndex) = before.Value;
+        CancelPendingFollow();
+        _platform.CancelOverviewCloseAnimation();
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+
+        var monitors = _platform.GetAllMonitors();
+        var monBefore = monitors.FirstOrDefault(m => m.Id == beforeMonId);
+        if (monBefore is null) return;
+
+        var statusBefore = _manager.GetStatus(beforeMonId);
+        var dirBefore = beforeIndex > (statusBefore.Current - 1) ? 1 : -1;
+        var srcSpaceIdBefore = _manager.ActiveSpaceId(beforeMonId);
+        var srcHandlesBefore = _manager.ActiveWindows(beforeMonId).Select(w => w.Handle).ToList();
+        var hadPreCover = _platform.IsPreCoverActive;
+
+        // 0ms 最優先でスライドオーバーレイを被せ、先行カバーから継ぎ目なく引き継ぐ
+        var transitionBegun = false;
+        try
+        {
+            _platform.BeginSpaceTransition(
+                monBefore,
+                dirBefore,
+                srcSpaceIdBefore,
+                srcHandlesBefore,
+                cacheSourceSnapshot: false,
+                preferCachedSource: true);
+            transitionBegun = true;
+            var oldSrc = _platform.LastTransitionBeginSource;
+
+            var keep = new List<long> { beforeHandle };
+            foreach (var hw in _manager.HiddenWindows())
+            {
+                if (hw.Handle != beforeHandle) keep.Add(hw.Handle);
+            }
+            Reconcile(showNotice: false, keepInPlace: keep);
+
+            var after = LocateHiddenForeground(hwnd, rootOwner);
+            if (after is null)
+            {
+                _platform.CancelSpaceTransition();
+                FlushJournal();
+                return;
+            }
+
+            var (handle, monId, index) = after.Value;
+            _hider.ClearUserMinimized(handle);
+            NoteLastUsedInActiveSpace(monId, excludeA: handle, excludeB: hwnd);
+            _manager.SetSpaceFocus(monId, index, handle);
+            _log?.Info($"復元された hwnd=0x{handle:X} を追ってスペース {index + 1} へ切り替えます（{monId}; pre_cover={hadPreCover}, old_src={oldSrc}）");
+
+            var monAfter = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monId);
+            if (monAfter is null)
+            {
+                _platform.CancelSpaceTransition();
+                FlushJournal();
+                return;
+            }
+
+            var statusAfterCheck = _manager.GetStatus(monId);
+            var dirAfter = index > (statusAfterCheck.Current - 1) ? 1 : -1;
+            var reuseBegun = string.Equals(monId, beforeMonId, StringComparison.Ordinal) && dirAfter == dirBefore;
+            if (!reuseBegun)
+            {
+                _platform.CancelSpaceTransition();
+                transitionBegun = false;
+            }
+
+            SwitchToIndex(
+                monAfter,
+                index,
+                useSlide: true,
+                cacheSourceSnapshot: false,
+                preferCachedSource: true,
+                transitionAlreadyBegun: reuseBegun);
+            transitionBegun = false;
+            _manager.ConsumeRecentShowEvent(handle);
+        }
+        catch
+        {
+            if (transitionBegun)
+            {
+                _platform.CancelSpaceTransition();
+                FlushJournal();
+            }
+            throw;
+        }
+    }
+
+    public void OnForegroundChanged(long hwnd, long rootOwner)
+    {
+        if (_shuttingDown) return;
+
+        if (_platform.IsPreCoverActive && !_platform.IsTaskbarWindow(hwnd) && LocateHiddenForeground(hwnd, rootOwner) is null)
+        {
+            _platform.CancelPreCover(keepCapture: false);
+        }
+
+        NoteRecentForeground(hwnd, rootOwner);
+        if (_displaySettling || _platform.IsOverviewVisible) return;
+
+        _followCandidates.Add((hwnd, rootOwner));
+        if (_followCandidates.Count > FollowCandidateLimit)
+        {
+            _followCandidates.RemoveRange(0, _followCandidates.Count - FollowCandidateLimit);
+        }
+
+        var activatedAt = _manager.CurrentTimestamp;
+        _timers.SetOnce(TimerFollowForeground, TransitionTimings.FollowForegroundDelayMs, () => FollowForeground(hwnd, rootOwner, activatedAt));
+    }
+
+    private void FollowForeground(long hwnd, long rootOwner, long activatedAt)
+    {
+        var candidates = _followCandidates.ToList();
+        _followCandidates.Clear();
+
+        if (_shuttingDown || _displaySettling || _platform.IsOverviewVisible) return;
+        if (_platform.GetForegroundWindow() != hwnd) return;
+
+        var before = LocateHiddenForeground(hwnd, rootOwner);
+        if (before is null) return;
+        if (HiddenJustNow(before.Value.Handle, activatedAt)) return;
+
+        var (beforeHandle, beforeMonId, beforeIndex) = before.Value;
+        var keep = new HashSet<long> { beforeHandle };
+        foreach (var (cHwnd, cRoot) in candidates)
+        {
+            var loc = LocateHiddenForeground(cHwnd, cRoot);
+            if (loc is not null && string.Equals(loc.Value.MonitorId, beforeMonId, StringComparison.Ordinal) && loc.Value.SpaceIndex == beforeIndex)
+            {
+                keep.Add(loc.Value.Handle);
+            }
+        }
+
+        var visibleOnScreen = Reconcile(showNotice: false, keepInPlace: keep);
+
+        var after = LocateHiddenForeground(hwnd, rootOwner);
+        if (after is null) return;
+        var (handle, monId, index) = after.Value;
+        if (HiddenJustNow(handle, activatedAt)) return;
+
+        var mon = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monId);
+        if (mon is null) return;
+
+        NoteLastUsedInActiveSpace(monId, excludeA: handle, excludeB: hwnd);
+        _manager.SetSpaceFocus(monId, index, handle);
+        _log?.Info($"前面化された hwnd=0x{handle:X} を追ってスペース {index + 1} へ切り替えます（{monId}）");
+
+        var contaminated = keep.Any(visibleOnScreen.Contains) || hwnd != handle;
+        SwitchToIndex(
+            mon,
+            index,
+            useSlide: true,
+            cacheSourceSnapshot: !contaminated,
+            preferCachedSource: contaminated);
+
+        foreach (var h in keep)
+        {
+            if (visibleOnScreen.Contains(h))
+            {
+                _manager.ConsumeRecentShowEvent(h);
+            }
+        }
+    }
+
+    private (long Handle, string MonitorId, int SpaceIndex)? LocateHiddenForeground(long hwnd, long rootOwner)
+    {
+        foreach (var candidate in new[] { hwnd, rootOwner })
+        {
+            if (candidate <= 0) continue;
+            var loc = _manager.LocateWindow(candidate);
+            if (loc is null) continue;
+            var status = _manager.GetStatus(loc.Value.MonitorId);
+            if (loc.Value.SpaceIndex == status.Current - 1)
+            {
+                // 管理対象ウィンドウがすでにアクティブスペース上にある場合は所有元へフォールバックしない
+                return null;
+            }
+            return (candidate, loc.Value.MonitorId, loc.Value.SpaceIndex);
+        }
+        return null;
+    }
+
+    private bool HiddenJustNow(long handle, long activatedAt)
+    {
+        if (!_manager.HasRecentHideRequest(handle)) return false;
+
+        // v1.4.1: 隠した直後（2秒以内）でも、隠した後にタスクバーが押され 0.5 秒以内に前面化した退避窓なら追従する
+        if (_lastTaskbarClickAt is long clicked &&
+            _manager.HideRequestAt(handle) is long hiddenAt &&
+            clicked > hiddenAt)
+        {
+            var dt = _manager.ElapsedBetween(clicked, activatedAt).TotalSeconds;
+            if (dt >= 0 && dt <= TaskbarClickFollowSeconds)
+            {
+                var wref = FindTrackedWindow(handle);
+                if (wref.HasValue && _hider.IsParked(wref.Value))
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private void NoteRecentForeground(long hwnd, long rootOwner)
+    {
+        foreach (var h in new[] { rootOwner, hwnd })
+        {
+            if (h <= 0) continue;
+            _recentForegroundHwnds.Remove(h);
+            _recentForegroundHwnds.Add(h);
+        }
+        if (_recentForegroundHwnds.Count > RecentForegroundLimit)
+        {
+            _recentForegroundHwnds.RemoveRange(0, _recentForegroundHwnds.Count - RecentForegroundLimit);
+        }
+    }
+
+    private void NoteLastUsedInActiveSpace(string monitorId, long excludeA = 0, long excludeB = 0)
+    {
+        var activeHandles = _manager.ActiveWindows(monitorId).Select(w => w.Handle).ToHashSet();
+        for (var i = _recentForegroundHwnds.Count - 1; i >= 0; i--)
+        {
+            var h = _recentForegroundHwnds[i];
+            if (h == excludeA || h == excludeB) continue;
+            if (activeHandles.Contains(h))
+            {
+                _manager.NoteFocus(monitorId, h);
+                return;
+            }
+        }
+    }
+
+    private bool IsLeftMinimized(long handle)
+    {
+        var wref = FindTrackedWindow(handle);
+        if (wref.HasValue && _hider.IsKeptMinimized(wref.Value)) return true;
+        return _platform.IsWindowMinimized(handle) && !_manager.HasRecentShowRequest(handle);
+    }
+
+    private long? ChooseUsableFocus(string monitorId, long? preferred = null)
+    {
+        if (preferred is long pf && pf > 0 && !IsLeftMinimized(pf))
+        {
+            return pf;
+        }
+        var snap = _manager.GetMonitorSnapshot(monitorId);
+        var activeSpace = snap.Spaces.FirstOrDefault(s => s.IsActive);
+        if (activeSpace is null) return null;
+        if (activeSpace.LastFocusedHandle is long lf && lf > 0 && !IsLeftMinimized(lf) &&
+            activeSpace.Windows.Any(w => w.Handle == lf))
+        {
+            return lf;
+        }
+        foreach (var w in activeSpace.Windows)
+        {
+            if (!IsLeftMinimized(w.Handle)) return w.Handle;
+        }
+        return null;
+    }
+
+    public HashSet<long> Reconcile(bool showNotice = true, IEnumerable<long>? keepInPlace = null)
+    {
+        var visibleOnScreen = new HashSet<long>();
+        var monitors = _platform.GetAllMonitors();
+        if (monitors.Count == 0) return visibleOnScreen;
+
+        try { _hider.CheckParked(); } catch { }
+
+        var skipped = new List<WindowRef>();
+        var visible = _platform.GetManageableWindows(_platform.OwnPid, skipped);
+
+        if (skipped.Count > 0 && !_elevatedNoticeShown && !_platform.IsElevated)
+        {
+            _elevatedNoticeShown = true;
+            _log?.Info($"管理者権限ウィンドウ {skipped.Count} 件を UIPI 保護のためスキップしました。");
+        }
+
+        foreach (var v in visible)
+        {
+            if (!v.IsMinimized && !v.IsParked)
+            {
+                visibleOnScreen.Add(v.Window.Handle);
+                var r = _platform.GetWindowRect(v.Window.Handle);
+                if (r is { Width: > 0, Height: > 0 } && r.Value.Left > -20000 && r.Value.Top > -20000)
+                {
+                    _savedWindowRects[(v.Window.Handle, v.MonitorId)] = r.Value;
+                }
+            }
+        }
+
+        var fg = _platform.GetForegroundWindow();
+        if (fg > 0)
+        {
+            var fgMon = _platform.MonitorFromWindow(fg);
+            if (fgMon is not null) _manager.NoteFocus(fgMon.Id, fg);
+        }
+
+        var primaryId = monitors.FirstOrDefault(m => m.IsPrimary)?.Id ?? monitors[0].Id;
+        var before = _manager.SnapshotState();
+        var minimizeHiding = _settings.HideMode == AppSettings.HideModeMinimize;
+        var plan = _manager.Reconcile(
+            monitors.Select(m => m.Id).ToList(),
+            visible,
+            _platform.IsSameWindowAlive,
+            primaryId,
+            keepInPlace,
+            minimizeHiding);
+
+        if (plan.Hide.Count > 0 || plan.Show.Count > 0 || plan.EffectiveRelocate.Count > 0)
+        {
+            ApplyPlan(plan, before, monitors, deferPostJournal: false);
+        }
+
+        var notice = _manager.PopTopologyNotice();
+        if (showNotice && notice is { } n && !string.IsNullOrEmpty(n.Message))
+        {
+            var mon = monitors.FirstOrDefault(m => m.Id == n.MonitorId) ?? monitors[0];
+            _platform.ShowOverlay(mon, _manager.GetStatus(mon.Id), n.Message);
+        }
+
+        var tracked = _manager.TrackedHandles();
+        foreach (var stale in _savedWindowRects.Keys.Where(k => !tracked.Contains(k.Hwnd)).ToList())
+        {
+            _savedWindowRects.Remove(stale);
+        }
+        _platform.PruneSpaceSnapshots(_manager.AllSpaceIds(), tracked);
+        SyncPreCoverArmed();
+        return visibleOnScreen;
+    }
+
+    // --- スペース操作 ---
+
+    private MonitorInfo? ResolveTargetMonitor()
+    {
+        var activeFirst = string.Equals(_settings.TargetMonitorMode, AppSettings.MonitorModeActiveWindow, StringComparison.OrdinalIgnoreCase);
+        if (activeFirst)
+        {
+            var fg = _platform.GetForegroundWindow();
+            if (fg > 0)
+            {
+                var m = _platform.MonitorFromWindow(fg);
+                if (m is not null) return m;
+            }
+            return _platform.MonitorFromCursor() ?? _platform.GetAllMonitors().FirstOrDefault();
+        }
+
+        var cursorMon = _platform.MonitorFromCursor();
+        if (cursorMon is not null) return cursorMon;
+
+        var fgFallback = _platform.GetForegroundWindow();
+        if (fgFallback > 0)
+        {
+            var m = _platform.MonitorFromWindow(fgFallback);
+            if (m is not null) return m;
+        }
+        return _platform.GetAllMonitors().FirstOrDefault();
+    }
+
+    public void SwitchSpaceOnTargetMonitor(int delta)
+    {
+        CancelPendingFollow();
+        var mon = ResolveTargetMonitor();
+        if (mon is null) return;
+        SwitchSpace(mon, delta, useSlide: !_platform.IsOverviewVisible);
+    }
+
+    public void SwitchSpace(MonitorInfo monitor, int delta, bool useSlide = true)
+    {
+        CancelPendingFollow();
+        Reconcile(showNotice: false);
+        var statusBefore = _manager.GetStatus(monitor.Id);
+        var targetIdx = statusBefore.Current - 1 + delta;
+        if (targetIdx < 0 || targetIdx >= statusBefore.Total)
+        {
+            _platform.ShowOverlay(monitor, statusBefore);
+            return;
+        }
+        SwitchToIndex(monitor, targetIdx, useSlide);
+    }
+
+    private bool SwitchToIndex(
+        MonitorInfo monitor,
+        int targetIndex,
+        bool useSlide,
+        bool cacheSourceSnapshot = true,
+        bool preferCachedSource = false,
+        bool transitionAlreadyBegun = false)
+    {
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+        var srcSpaceId = _manager.ActiveSpaceId(monitor.Id);
+        var srcHandles = _manager.ActiveWindows(monitor.Id).Select(w => w.Handle).ToList();
+        var statusBefore = _manager.GetStatus(monitor.Id);
+        var direction = targetIndex > (statusBefore.Current - 1) ? 1 : -1;
+
+        var fg = _platform.GetForegroundWindow();
+        if (fg > 0) _manager.NoteFocus(monitor.Id, fg);
+
+        var before = _manager.SnapshotState();
+        var plan = _manager.SwitchTo(monitor.Id, targetIndex);
+        if (plan is null) return false;
+
+        if (useSlide && !transitionAlreadyBegun)
+        {
+            _platform.BeginSpaceTransition(
+                monitor,
+                direction,
+                srcSpaceId,
+                srcHandles,
+                cacheSourceSnapshot,
+                preferCachedSource);
+        }
+
+        if (!ApplyPlan(plan, before, _platform.GetAllMonitors(), deferPostJournal: useSlide))
+        {
+            if (useSlide) _platform.CancelSpaceTransition();
+            return false;
+        }
+
+        var statusAfter = _manager.GetStatus(monitor.Id);
+        var focusTarget = ChooseUsableFocus(monitor.Id, plan.Focus);
+
+        if (useSlide)
+        {
+            var targetSpaceId = _manager.ActiveSpaceId(monitor.Id);
+            var targetHandles = _manager.ActiveWindows(monitor.Id).Select(w => w.Handle).ToList();
+            int? settleMs = HidesByMinimizing() && targetHandles.Count > 0
+                ? TransitionTimings.SlideMinimizeCaptureSettleMs
+                : null;
+
+            _platform.ShowOverlay(monitor, statusAfter);
+
+            if (focusTarget is long fh && fh > 0)
+            {
+                _timers.SetOnce(TimerPreFocus, PreFocusDelayMs, () => _platform.TryActivateWindow(fh, restoreMinimized: false, behindOverlay: true));
+            }
+
+            _platform.AnimateSpaceTransition(
+                targetSpaceId,
+                targetHandles,
+                onPanStarted: () => _platform.ShowOverlay(monitor, statusAfter),
+                onFinished: () =>
+                {
+                    _platform.ShowOverlay(monitor, statusAfter);
+                    if (focusTarget is long f && f > 0)
+                    {
+                        _platform.TryActivateWindow(f, restoreMinimized: false, behindOverlay: false);
+                    }
+                },
+                settleMs: settleMs);
+        }
+        else
+        {
+            if (_platform.IsOverviewVisible)
+            {
+                RefreshOverviewIfVisible(monitor.Id);
+                ScheduleOverviewSyncTimers();
+            }
+            else
+            {
+                if (focusTarget is long fh && fh > 0)
+                {
+                    _platform.TryActivateWindow(fh, restoreMinimized: false, behindOverlay: false);
+                    ScheduleDelayedFocus(fh);
+                }
+                _platform.ShowOverlay(monitor, statusAfter);
+            }
+        }
+        return true;
+    }
+
+    public void AddSpaceOnTargetMonitor(string? monitorId = null)
+    {
+        CancelPendingFollow();
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+        Reconcile(showNotice: false);
+        var monitors = _platform.GetAllMonitors();
+        var mon = monitorId is not null
+            ? monitors.FirstOrDefault(m => m.Id == monitorId)
+            : ResolveTargetMonitor();
+        if (mon is null) return;
+
+        var useSlide = !_platform.IsOverviewVisible;
+        var srcSpaceId = _manager.ActiveSpaceId(mon.Id);
+        var srcHandles = _manager.ActiveWindows(mon.Id).Select(w => w.Handle).ToList();
+
+        var before = _manager.SnapshotState();
+        var plan = _manager.AddSpace(mon.Id);
+        if (plan is null) return;
+
+        if (useSlide)
+        {
+            _platform.BeginSpaceTransition(mon, +1, srcSpaceId, srcHandles);
+        }
+
+        if (!ApplyPlan(plan, before, monitors, deferPostJournal: useSlide))
+        {
+            if (useSlide) _platform.CancelSpaceTransition();
+            return;
+        }
+
+        var after = _manager.GetStatus(mon.Id);
+        var msg = $"スペース {after.Current} を追加";
+        if (useSlide)
+        {
+            _platform.ShowOverlay(mon, after, msg);
+            _platform.AnimateSpaceTransition(
+                _manager.ActiveSpaceId(mon.Id),
+                [],
+                onPanStarted: () => _platform.ShowOverlay(mon, after, msg),
+                onFinished: () => _platform.ShowOverlay(mon, after, msg));
+        }
+        else
+        {
+            RefreshOverviewIfVisible(mon.Id);
+            ScheduleOverviewSyncTimers();
+        }
+    }
+
+    public void RemoveSpaceOnTargetMonitor(string? monitorId = null, int? spaceId = null)
+    {
+        CancelPendingFollow();
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+        if (!_platform.IsOverviewVisible)
+        {
+            _platform.CancelSpaceTransition();
+        }
+        Reconcile(showNotice: false);
+        var monitors = _platform.GetAllMonitors();
+        var mon = monitorId is not null
+            ? monitors.FirstOrDefault(m => m.Id == monitorId)
+            : ResolveTargetMonitor();
+        if (mon is null) return;
+
+        var st = _manager.GetStatus(mon.Id);
+        if (st.Total <= 1)
+        {
+            _platform.ShowOverlay(mon, st, "最後のスペースは削除できません");
+            return;
+        }
+
+        var before = _manager.SnapshotState();
+        WindowPlan? plan;
+        if (spaceId.HasValue)
+        {
+            var snap = _manager.GetMonitorSnapshot(mon.Id);
+            var target = snap.Spaces.FirstOrDefault(s => s.SpaceId == spaceId.Value);
+            if (target is null) return;
+            plan = _manager.RemoveSpaceAt(mon.Id, target.Index);
+        }
+        else
+        {
+            plan = _manager.RemoveSpace(mon.Id);
+        }
+
+        if (plan is null) return;
+        if (!ApplyPlan(plan, before, monitors, deferPostJournal: false)) return;
+
+        _platform.PruneSpaceSnapshots(_manager.AllSpaceIds(), _manager.TrackedHandles());
+        if (!_platform.IsOverviewVisible)
+        {
+            var focusTarget = ChooseUsableFocus(mon.Id, plan.Focus);
+            if (focusTarget is long fh && fh > 0)
+            {
+                _platform.TryActivateWindow(fh, restoreMinimized: false, behindOverlay: false);
+                ScheduleDelayedFocus(fh);
+            }
+            var after = _manager.GetStatus(mon.Id);
+            _platform.ShowOverlay(mon, after, $"削除しました（スペース {after.Current} / {after.Total}）");
+        }
+        else
+        {
+            RefreshOverviewIfVisible(mon.Id);
+            ScheduleOverviewSyncTimers();
+        }
+    }
+
+    public void MoveForegroundWindow(int delta)
+    {
+        CancelPendingFollow();
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+        if (!_platform.IsOverviewVisible)
+        {
+            _platform.CancelSpaceTransition();
+        }
+        Reconcile(showNotice: false);
+        var fg = _platform.GetForegroundWindow();
+        if (fg <= 0) return;
+
+        var monId = _manager.MonitorOfWindow(fg);
+        if (monId is null) return;
+
+        var monitors = _platform.GetAllMonitors();
+        var mon = monitors.FirstOrDefault(m => m.Id == monId);
+        if (mon is null) return;
+
+        var before = _manager.SnapshotState();
+        var move = _manager.MoveWindow(monId, fg, delta);
+        if (move is null)
+        {
+            _platform.ShowOverlay(mon, _manager.GetStatus(monId), "移動できません");
+            return;
+        }
+
+        _platform.CaptureWindowPreview(fg);
+        if (!ApplyPlan(move.Plan, before, monitors, deferPostJournal: false)) return;
+
+        var focusTarget = ChooseUsableFocus(monId, move.Plan.Focus);
+        if (focusTarget is long fh && fh > 0)
+        {
+            _platform.TryActivateWindow(fh, restoreMinimized: false, behindOverlay: false);
+            ScheduleDelayedFocus(fh);
+        }
+        _platform.ShowOverlay(mon, _manager.GetStatus(monId), $"ウィンドウをスペース {move.TargetSpaceIndex + 1} へ移動");
+    }
+
+    public void RestoreEverything()
+    {
+        CancelPendingFollow();
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+        _timers.Cancel(TimerMcThumbRefresh);
+        _timers.Cancel(TimerMcRefocus);
+        _platform.CancelPreCover(keepCapture: false);
+        _platform.CancelSpaceTransition();
+        if (_platform.IsOverviewVisible)
+        {
+            _platform.CloseOverview(animate: false);
+        }
+
+        var plan = _manager.RestoreAll();
+        var toRestore = plan.Show.Concat(_pendingShow).Distinct().ToList();
+        _pendingShow.Clear();
+        var failedAlive = RestoreWindowsAndUpdateJournal(toRestore);
+        foreach (var w in failedAlive)
+        {
+            _pendingShow.Add(w);
+        }
+        _sessionLayout?.Clear();
+        SyncPreCoverArmed();
+
+        var mon = ResolveTargetMonitor();
+        if (mon is not null)
+        {
+            _platform.ShowOverlay(mon, _manager.GetStatus(mon.Id), "すべてのウィンドウを戻しました");
+        }
+    }
+
+    // --- スペース一覧（Spaces Overview）連携 ---
+
+    public void ToggleOverview()
+    {
+        CancelPendingFollow();
+        if (_platform.IsOverviewVisible)
+        {
+            CloseOverview(animate: true);
+            return;
+        }
+        OpenOverview();
+    }
+
+    public void OpenOverview()
+    {
+        CancelPendingFollow();
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+        _timers.Cancel(TimerMcThumbRefresh);
+        _timers.Cancel(TimerMcRefocus);
+        _platform.CancelPreCover(keepCapture: false);
+        _platform.CancelSpaceTransition();
+        _overviewWarningMessage = null;
+        Reconcile(showNotice: false);
+        var states = BuildOverviewStates();
+        if (states.Count == 0) return;
+        var activeMon = ResolveTargetMonitor()?.Id ?? states[0].Monitor.Id;
+        _platform.OpenOverview(states, activeMon);
+        SyncPreCoverArmed();
+    }
+
+    public void OnOverviewHidden()
+    {
+        if (_shuttingDown) return;
+        SyncPreCoverArmed();
+    }
+
+    public void CloseOverview(bool animate = true, long focusHwnd = 0, bool explicitWindowClick = false, string? focusMonitorId = null)
+    {
+        CancelPendingFollow();
+        _timers.Cancel(TimerMcThumbRefresh);
+        _timers.Cancel(TimerMcRefocus);
+        if (!_platform.IsOverviewVisible) return;
+
+        var targetHwnd = focusHwnd;
+        if (targetHwnd <= 0)
+        {
+            var monId = focusMonitorId ?? ResolveTargetMonitor()?.Id;
+            if (monId is not null)
+            {
+                targetHwnd = ChooseUsableFocus(monId) ?? 0;
+            }
+        }
+
+        _platform.CloseOverview(animate, targetHwnd, onBeforeHide: () =>
+        {
+            if (targetHwnd > 0)
+            {
+                _platform.TryActivateWindow(targetHwnd, restoreMinimized: explicitWindowClick);
+            }
+        });
+        _overviewWarningMessage = null;
+        SyncPreCoverArmed();
+    }
+
+    public void OnOverviewSelectSpace(string monitorId, int spaceId)
+    {
+        CancelPendingFollow();
+        var mon = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monitorId);
+        if (mon is null) return;
+        var snap = _manager.GetMonitorSnapshot(monitorId);
+        var target = snap.Spaces.FirstOrDefault(s => s.SpaceId == spaceId);
+        if (target is null) return;
+        if (target.Index == snap.ActiveIndex) return;
+        SwitchToIndex(mon, target.Index, useSlide: false);
+    }
+
+    /// <summary>
+    /// v1.3+ スペースカードクリック: そのスペースへ切り替え、一覧状態を更新してから閉じて最終使用ウィンドウを前面化する。
+    /// </summary>
+    public void OnOverviewOpenSpace(string monitorId, int spaceId)
+    {
+        CancelPendingFollow();
+        var mon = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monitorId);
+        if (mon is null) return;
+        var snap = _manager.GetMonitorSnapshot(monitorId);
+        var target = snap.Spaces.FirstOrDefault(s => s.SpaceId == spaceId);
+        if (target is null) return;
+
+        if (target.Index == snap.ActiveIndex)
+        {
+            CloseOverview(animate: true, focusMonitorId: monitorId);
+            return;
+        }
+
+        if (!SwitchToIndex(mon, target.Index, useSlide: false))
+        {
+            return;
+        }
+        CloseOverview(animate: true, focusMonitorId: monitorId);
+    }
+
+    public void OnOverviewReorderSpace(string monitorId, int spaceId, int targetIndex)
+    {
+        var snap = _manager.GetMonitorSnapshot(monitorId);
+        var from = snap.Spaces.FirstOrDefault(s => s.SpaceId == spaceId);
+        if (from is null) return;
+        if (_manager.ReorderSpace(monitorId, from.Index, targetIndex))
+        {
+            _overviewWarningMessage = null;
+            RefreshOverviewIfVisible(monitorId);
+        }
+    }
+
+    public void OnOverviewMoveSpaceToMonitor(string sourceMonitorId, int fromIndex, string targetMonitorId, int? toIndex)
+    {
+        CancelPendingFollow();
+        var monitors = _platform.GetAllMonitors();
+        var srcMon = monitors.FirstOrDefault(m => m.Id == sourceMonitorId);
+        var dstMon = monitors.FirstOrDefault(m => m.Id == targetMonitorId);
+        if (srcMon is null || dstMon is null) return;
+
+        var srcSnap = _manager.GetMonitorSnapshot(sourceMonitorId);
+        if (fromIndex < 0 || fromIndex >= srcSnap.Spaces.Count) return;
+
+        var movedSpace = srcSnap.Spaces[fromIndex];
+        var isEmptyLastSpace = !string.Equals(sourceMonitorId, targetMonitorId, StringComparison.Ordinal)
+                               && srcSnap.Spaces.Count == 1
+                               && movedSpace.Windows.Count == 0;
+
+        var before = _manager.SnapshotState();
+        var plan = _manager.MoveSpaceToMonitor(sourceMonitorId, fromIndex, targetMonitorId, toIndex);
+        if (plan is null)
+        {
+            if (isEmptyLastSpace)
+            {
+                _overviewWarningMessage = "空のスペースは移動できません";
+                RefreshOverviewIfVisible(sourceMonitorId);
+            }
+            return;
+        }
+
+        _overviewWarningMessage = null;
+        if (plan.Hide.Count > 0 || plan.Show.Count > 0 || plan.EffectiveRelocate.Count > 0)
+        {
+            if (!ApplyPlan(plan, before, monitors, deferPostJournal: false)) return;
+        }
+
+        if (!string.Equals(sourceMonitorId, targetMonitorId, StringComparison.Ordinal))
+        {
+            _platform.InvalidateSpaceSnapshot(movedSpace.SpaceId);
+        }
+
+        RefreshOverviewIfVisible(targetMonitorId);
+        ScheduleOverviewSyncTimers();
+    }
+
+    public void OnOverviewFocusWindow(long hwnd)
+    {
+        var wref = FindTrackedWindow(hwnd);
+        if (wref is null || !_platform.IsSameWindowAlive(wref.Value)) return;
+        var monId = _manager.MonitorOfWindow(hwnd);
+        if (monId is not null) _manager.NoteFocus(monId, hwnd);
+        CloseOverview(animate: true, focusHwnd: hwnd, explicitWindowClick: true, focusMonitorId: monId);
+    }
+
+    public bool OnOverviewMoveWindowToSpace(long hwnd, string targetMonitorId, int targetSpaceId)
+    {
+        CancelPendingFollow();
+        var wref = FindTrackedWindow(hwnd);
+        if (wref is null) return false;
+
+        var snap = _manager.GetMonitorSnapshot(targetMonitorId);
+        var targetSpace = snap.Spaces.FirstOrDefault(s => s.SpaceId == targetSpaceId);
+        if (targetSpace is null) return false;
+
+        _platform.CaptureWindowPreview(hwnd);
+
+        var monitors = _platform.GetAllMonitors();
+        var before = _manager.SnapshotState();
+        var move = _manager.MoveWindowToMonitorSpace(wref.Value, targetMonitorId, targetSpace.Index);
+        if (move is null) return false;
+
+        if (!ApplyPlan(move.Plan, before, monitors, deferPostJournal: false)) return false;
+        _overviewWarningMessage = null;
+        RefreshOverviewIfVisible(targetMonitorId);
+        ScheduleOverviewSyncTimers();
+        return true;
+    }
+
+    public bool OnOverviewMoveWindowToNewSpace(long hwnd, string targetMonitorId)
+    {
+        CancelPendingFollow();
+        var wref = FindTrackedWindow(hwnd);
+        if (wref is null) return false;
+
+        _platform.CaptureWindowPreview(hwnd);
+
+        var monitors = _platform.GetAllMonitors();
+        var before = _manager.SnapshotState();
+        var move = _manager.AddSpaceWithWindowOnMonitor(wref.Value, targetMonitorId);
+        if (move is null) return false;
+
+        if (!ApplyPlan(move.Plan, before, monitors, deferPostJournal: false)) return false;
+        _overviewWarningMessage = null;
+        RefreshOverviewIfVisible(targetMonitorId);
+        ScheduleOverviewSyncTimers();
+        return true;
+    }
+
+    public void OnOverviewMoveWindowToAdjacentMonitor(long hwnd, int direction)
+    {
+        CancelPendingFollow();
+        var wref = FindTrackedWindow(hwnd);
+        if (wref is null) return;
+        var srcMonId = _manager.MonitorOfWindow(hwnd);
+        if (srcMonId is null) return;
+
+        var ordered = _platform.GetAllMonitors().OrderBy(m => m.Bounds.Left).ThenBy(m => m.Bounds.Top).ToList();
+        var idx = ordered.FindIndex(m => m.Id == srcMonId);
+        var dstIdx = idx + direction;
+        if (idx < 0 || dstIdx < 0 || dstIdx >= ordered.Count) return;
+
+        var dstMon = ordered[dstIdx];
+        var dstSnap = _manager.GetMonitorSnapshot(dstMon.Id);
+        var before = _manager.SnapshotState();
+        var move = _manager.MoveWindowToMonitorSpace(wref.Value, dstMon.Id, dstSnap.ActiveIndex);
+        if (move is null) return;
+
+        if (!ApplyPlan(move.Plan, before, ordered, deferPostJournal: false)) return;
+        RefreshOverviewIfVisible(dstMon.Id);
+        ScheduleOverviewSyncTimers();
+    }
+
+    public void OnOverviewNavigateSpace(string monitorId, int delta)
+    {
+        CancelPendingFollow();
+        var mon = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monitorId);
+        if (mon is null) return;
+        SwitchSpace(mon, delta, useSlide: false);
+    }
+
+    private void ScheduleOverviewSyncTimers()
+    {
+        if (!_platform.IsOverviewVisible) return;
+        _timers.SetOnce(TimerMcRefocus, McRefocusDelayMs, () =>
+        {
+            if (_platform.IsOverviewVisible) _platform.RestoreOverviewFocus();
+        });
+        _timers.SetOnce(TimerMcThumbRefresh, McThumbRefreshDelayMs, () =>
+        {
+            if (_platform.IsOverviewVisible && !_platform.IsOverviewInteracting)
+            {
+                RefreshOverviewIfVisible();
+            }
+        });
+    }
+
+    private void RefreshOverviewIfVisible(string? activeMonitorId = null)
+    {
+        if (!_platform.IsOverviewVisible) return;
+        var states = BuildOverviewStates();
+        if (states.Count == 0)
+        {
+            _platform.CloseOverview(animate: false);
+            return;
+        }
+        _platform.UpdateOverview(states, activeMonitorId);
+    }
+
+    private PixelRect? ResolveOverviewWindowRect(long hwnd, string monitorId)
+    {
+        var rect = _platform.GetWindowRect(hwnd);
+        if (rect is { Width: > 0, Height: > 0 } && rect.Value.Left > -20000 && rect.Value.Top > -20000)
+        {
+            return rect;
+        }
+        if (_savedWindowRects.TryGetValue((hwnd, monitorId), out var saved) && saved.Width > 0 && saved.Height > 0)
+        {
+            return saved;
+        }
+        return _platform.GetWindowNormalRect(hwnd);
+    }
+
+    private List<OverviewState> BuildOverviewStates()
+    {
+        var ordered = _platform.GetAllMonitors().OrderBy(m => m.Bounds.Left).ThenBy(m => m.Bounds.Top).ToList();
+        var result = new List<OverviewState>(ordered.Count);
+
+        for (var i = 0; i < ordered.Count; i++)
+        {
+            var mon = ordered[i];
+            var snap = _manager.GetMonitorSnapshot(mon.Id);
+            var spaces = snap.Spaces
+                .Select(s =>
+                {
+                    var front = s.LastFocusedHandle is long lf && s.Windows.Any(w => w.Handle == lf)
+                        ? lf
+                        : (s.Windows.Count > 0 ? s.Windows[0].Handle : 0L);
+                    var winRects = new List<(long Hwnd, PixelRect Rect)>();
+                    foreach (var w in s.Windows)
+                    {
+                        var r = ResolveOverviewWindowRect(w.Handle, mon.Id);
+                        if (r.HasValue) winRects.Add((w.Handle, r.Value));
+                    }
+                    return new SpaceCardInfo(
+                        s.SpaceId,
+                        s.Index,
+                        s.Windows.Count,
+                        s.IsActive,
+                        front,
+                        s.Windows.Select(w => w.Handle).ToList(),
+                        winRects);
+                })
+                .ToList();
+
+            var activeSpace = snap.Spaces.FirstOrDefault(s => s.IsActive);
+            var activeFocus = activeSpace?.LastFocusedHandle;
+            var activeWindows = _manager.ActiveWindows(mon.Id);
+            var cards = new List<WindowCardInfo>(activeWindows.Count);
+            foreach (var w in activeWindows)
+            {
+                if (!_platform.IsSameWindowAlive(w)) continue;
+                var rect = ResolveOverviewWindowRect(w.Handle, mon.Id);
+                var title = _platform.GetWindowTitle(w.Handle);
+                var proc = _platform.GetProcessDisplayName(w.ProcessId);
+                var isMinimized = _platform.IsWindowMinimized(w.Handle);
+                cards.Add(new WindowCardInfo(
+                    w.Handle,
+                    title,
+                    proc,
+                    rect?.Width ?? 900,
+                    rect?.Height ?? 600,
+                    rect,
+                    IsFocused: activeFocus.HasValue && activeFocus.Value == w.Handle,
+                    IsMinimized: isMinimized));
+            }
+
+            result.Add(new OverviewState(
+                mon,
+                spaces,
+                cards,
+                CanAddSpace: true,
+                CanRemoveActiveSpace: snap.Spaces.Count > 1,
+                HasLeftMonitor: i > 0,
+                HasRightMonitor: i < ordered.Count - 1,
+                MonitorNumber: i + 1,
+                TotalMonitors: ordered.Count,
+                WarningMessage: _overviewWarningMessage,
+                OverviewShortcut: _settings.Hotkeys.TryGetValue(HotkeyAction.ToggleMissionControl, out var ovHk) ? ovHk.DisplayText : "Ctrl+Alt+↑"));
+        }
+        return result;
+    }
+
+    // --- テーマ・設定ウィンドウ・自動起動・隠し方・ピン留め ---
+
+    public void OpenSettings()
+    {
+        var startup = _isStartupEnabledQuery?.Invoke() ?? false;
+        _platform.OpenSettingsWindow(_settings, startup);
+    }
+
+    public void ChangeTheme(string themeId)
+    {
+        var normalized = AppSettings.NormalizeTheme(themeId);
+        var recent = AppSettings.PushRecentTheme(_settings.EffectiveRecentThemes, normalized);
+        _settings = _settings with { Theme = normalized, RecentThemes = recent };
+
+        // v1.3.1: ホスト反映より先にテーマ別 .ico と .lnk アイコンを更新する
+        try { _applyThemeIconsHandler?.Invoke(normalized); }
+        catch (Exception ex) { _log?.Warn($"テーマアイコンの更新に失敗しました: {ex.Message}"); }
+
+        _platform.SetTheme(normalized);
+        var saved = SettingsStore.SaveTheme(_settingsPath, normalized, recent);
+        var themeSpec = ThemeCatalog.Get(normalized);
+        _platform.UpdateSettingsWindow(
+            _settings,
+            _isStartupEnabledQuery?.Invoke() ?? false,
+            statusMessage: saved ? $"テーマを「{themeSpec.DisplayName}」へ変更しました" : "設定の保存に失敗しました",
+            statusIsError: !saved);
+
+        var mon = ResolveTargetMonitor();
+        if (mon is not null && !_platform.IsOverviewVisible)
+        {
+            _platform.ShowOverlay(mon, _manager.GetStatus(mon.Id), $"テーマ: {themeSpec.DisplayName}");
+        }
+    }
+
+    public void SetRestoreLayoutOnRestart(bool enabled)
+    {
+        _settings = _settings with { RestoreLayoutOnRestart = enabled };
+        var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        if (!enabled)
+        {
+            _sessionLayout?.Clear();
+        }
+        _platform.UpdateSettingsWindow(
+            _settings,
+            _isStartupEnabledQuery?.Invoke() ?? false,
+            statusMessage: saved ? (enabled ? "再起動時の自動復元をオンにしました" : "再起動時の自動復元をオフにしました") : "設定の保存に失敗しました",
+            statusIsError: !saved);
+    }
+
+    public void SetTargetMonitorMode(string mode)
+    {
+        var norm = AppSettings.NormalizeTargetMonitorMode(mode);
+        _settings = _settings with { TargetMonitorMode = norm };
+        var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        _platform.UpdateSettingsWindow(
+            _settings,
+            _isStartupEnabledQuery?.Invoke() ?? false,
+            statusMessage: saved ? "切り替えの対象モニターを変更しました" : "設定の保存に失敗しました",
+            statusIsError: !saved);
+    }
+
+    public void SetHideMode(string mode)
+    {
+        var normalized = AppSettings.NormalizeHideMode(mode);
+        if (string.Equals(_settings.HideMode, normalized, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        CancelPendingFollow();
+        Reconcile(showNotice: false);
+
+        _settings = _settings with { HideMode = normalized };
+        _hider.SetHideMode(normalized);
+
+        var hidden = _manager.HiddenWindows();
+        var aliveHidden = hidden.Where(_platform.IsSameWindowAlive).ToList();
+        var failed = 0;
+        if (aliveHidden.Count > 0)
+        {
+            _manager.NoteHidden(aliveHidden);
+            foreach (var w in aliveHidden)
+            {
+                if (!_hider.Hide(w)) failed++;
+            }
+        }
+
+        var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        SyncPreCoverArmed();
+
+        var modeLabel = normalized == AppSettings.HideModeMinimize ? "タスクバーに残す" : "タスクバーからも隠す";
+        string status;
+        var isErr = false;
+        if (!saved)
+        {
+            status = "隠し方は変更しましたが、設定ファイルの保存に失敗しました";
+            isErr = true;
+        }
+        else if (failed > 0)
+        {
+            status = $"「{modeLabel}」へ変更しましたが、{failed} 個のウィンドウの隠し直しに失敗しました";
+            isErr = true;
+        }
+        else
+        {
+            status = $"他スペースのウィンドウの隠し方を「{modeLabel}」へ変更しました";
+        }
+        _log?.Info(status);
+        _platform.UpdateSettingsWindow(_settings, _isStartupEnabledQuery?.Invoke() ?? false, status, isErr);
+    }
+
+    public void RevealStartMenuShortcut()
+    {
+        if (_revealShortcutHandler is null) return;
+        var (ok, msg) = _revealShortcutHandler();
+        _platform.UpdateSettingsWindow(_settings, _isStartupEnabledQuery?.Invoke() ?? false, msg, !ok);
+    }
+
+    public (bool Ok, string? Error) UpdateHotkey(HotkeyAction action, Hotkey newHotkey)
+    {
+        foreach (var (otherAction, otherHk) in _settings.Hotkeys)
+        {
+            if (otherAction != action && otherHk.Modifiers == newHotkey.Modifiers && otherHk.VirtualKey == newHotkey.VirtualKey)
+            {
+                return (false, $"{newHotkey.DisplayText} はすでに別の操作に割り当てられています");
+            }
+        }
+
+        if (!HotkeyIds.TryGetValue(action, out var id))
+        {
+            return (false, "不明なショートカット項目です");
+        }
+
+        _settings.Hotkeys.TryGetValue(action, out var prevHotkey);
+        _platform.UnregisterHotkey(id);
+        var err = _platform.RegisterHotkey(id, newHotkey);
+        if (err != 0)
+        {
+            if (prevHotkey is not null) _platform.RegisterHotkey(id, prevHotkey);
+            return (false, $"{newHotkey.DisplayText} は他のアプリと競合しているため登録できません (err={err})");
+        }
+
+        var nextMap = new Dictionary<HotkeyAction, Hotkey>(_settings.Hotkeys)
+        {
+            [action] = newHotkey,
+        };
+        _settings = _settings with { Hotkeys = nextMap };
+        var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        UpdateTrayHotkeyLabels();
+        _platform.UpdateSettingsWindow(
+            _settings,
+            _isStartupEnabledQuery?.Invoke() ?? false,
+            saved ? $"ショートカットを {newHotkey.DisplayText} へ変更しました" : "ショートカットは変更しましたが、設定ファイルの保存に失敗しました",
+            statusIsError: !saved);
+        return (true, null);
+    }
+
+    public void ResetHotkeysToDefault()
+    {
+        var defaults = AppSettings.Defaults().Hotkeys;
+        var failedCount = 0;
+        foreach (var (action, id) in HotkeyIds)
+        {
+            _platform.UnregisterHotkey(id);
+            if (defaults.TryGetValue(action, out var hk))
+            {
+                if (_platform.RegisterHotkey(id, hk) != 0) failedCount++;
+            }
+        }
+        _settings = _settings with { Hotkeys = defaults };
+        var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        UpdateTrayHotkeyLabels();
+        string status;
+        var isErr = false;
+        if (!saved)
+        {
+            status = "ショートカットを初期化しましたが、設定ファイルの保存に失敗しました";
+            isErr = true;
+        }
+        else if (failedCount > 0)
+        {
+            status = $"ショートカットを初期化しましたが、{failedCount} 件の登録が他アプリと競合しました";
+            isErr = true;
+        }
+        else
+        {
+            status = "ショートカットキーを既定値へ戻しました";
+        }
+        _platform.UpdateSettingsWindow(_settings, _isStartupEnabledQuery?.Invoke() ?? false, status, statusIsError: isErr);
+    }
+
+    public void SetStartupEnabled(bool enabled, bool notifyTray = true)
+    {
+        if (_setStartupHandler is null) return;
+        if (_setStartupHandler(enabled))
+        {
+            _platform.SetStartupEnabled(enabled);
+            _platform.UpdateSettingsWindow(
+                _settings,
+                enabled,
+                statusMessage: enabled ? "Windows 起動時に自動で開始するよう設定しました" : "自動起動をオフにしました");
+            if (notifyTray)
+            {
+                _platform.NotifyTray("LiltSpace 自動起動", enabled ? "Windows 起動時に自動で開始するよう設定しました" : "自動起動をオフにしました");
+            }
+        }
+        else
+        {
+            _platform.UpdateSettingsWindow(_settings, _isStartupEnabledQuery?.Invoke() ?? false, "自動起動の設定変更に失敗しました", statusIsError: true);
+            if (notifyTray)
+            {
+                _platform.NotifyTray("LiltSpace", "自動起動の設定変更に失敗しました", warning: true);
+            }
+        }
+    }
+
+    public void ToggleStartup()
+    {
+        if (_isStartupEnabledQuery is null) return;
+        SetStartupEnabled(!_isStartupEnabledQuery(), notifyTray: true);
+    }
+
+    public void RestartApp()
+    {
+        if (!string.IsNullOrWhiteSpace(_currentExePath))
+        {
+            PendingLaunchExeAfterExit = _currentExePath;
+            PendingLaunchArgsAfterExit = ["--settings"];
+        }
+        Shutdown(saveSessionLayout: true);
+        _platform.RequestQuit();
+    }
+
+    // --- 計画実行（先書きジャーナル + Python v1.4.1 順序一致）---
+
+    private void ScheduleDelayedFocus(long hwnd)
+    {
+        if (hwnd <= 0) return;
+        _timers.SetOnce(TimerDelayedFocus, DelayedFocusRetryMs, () =>
+        {
+            if (_shuttingDown || _platform.IsOverviewVisible) return;
+            var loc = _manager.LocateWindow(hwnd);
+            if (loc is null) return;
+            var status = _manager.GetStatus(loc.Value.MonitorId);
+            if (loc.Value.SpaceIndex != status.Current - 1) return;
+            var tracked = FindTrackedWindow(hwnd);
+            if (tracked is null || !_platform.IsSameWindowAlive(tracked.Value)) return;
+            if (IsLeftMinimized(hwnd)) return;
+            _platform.TryActivateWindow(hwnd, restoreMinimized: false, behindOverlay: false);
+        });
+    }
+
+    private List<WindowRef> RestoreWindowsAndUpdateJournal(IReadOnlyList<WindowRef> toShow)
+    {
+        var failedAlive = new List<WindowRef>();
+        foreach (var w in toShow)
+        {
+            if (!_platform.IsSameWindowAlive(w)) continue;
+            if (!_hider.Show(w))
+            {
+                failedAlive.Add(w);
+            }
+        }
+        try
+        {
+            if (failedAlive.Count == 0)
+            {
+                _journal.Clear();
+            }
+            else
+            {
+                _journal.Write(failedAlive);
+                _log?.Warn($"一部ウィンドウの復元に失敗したためジャーナルへ残しました (failed={failedAlive.Count})");
+            }
+        }
+        catch { }
+        return failedAlive;
+    }
+
+    private bool ApplyPlan(WindowPlan plan, SpaceManager.StateMemento beforeSnapshot, IReadOnlyList<MonitorInfo> monitors, bool deferPostJournal)
+    {
+        var hiddenAfter = _manager.HiddenWindows();
+        if (plan.Hide.Count > 0)
+        {
+            var planned = hiddenAfter.Concat(plan.Show).Concat(plan.Hide).Concat(_pendingShow).Distinct().ToList();
+            try
+            {
+                _journal.Write(planned);
+            }
+            catch (Exception ex)
+            {
+                _manager.RestoreState(beforeSnapshot);
+                _log?.Error("ジャーナル先書きに失敗したため操作を中止しロールバックしました。", ex);
+                _platform.NotifyTray("LiltSpace 安全保護", "リカバリ記録を書き込めなかったためスペース操作を中止しました", warning: true);
+                return false;
+            }
+        }
+
+        var monById = monitors.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var relocMap = new Dictionary<long, string>();
+        foreach (var rel in plan.EffectiveRelocate)
+        {
+            relocMap[rel.Window.Handle] = rel.TargetMonitorId;
+        }
+        var hideSet = plan.Hide.Select(w => w.Handle).ToHashSet();
+
+        // 1. Hide（別モニターへ移しながら隠すウィンドウは HideWhileMoving で移動先へ映さずに隠蔽）
+        var hideFailed = new List<WindowRef>();
+        foreach (var w in plan.Hide)
+        {
+            _pendingShow.Remove(w);
+            bool ok;
+            if (relocMap.TryGetValue(w.Handle, out var targetMonId) && monById.TryGetValue(targetMonId, out var targetMon))
+            {
+                _savedWindowRects.TryGetValue((w.Handle, targetMonId), out var savedRect);
+                var saved = savedRect == default ? (PixelRect?)null : savedRect;
+                ok = _hider.HideWhileMoving(w, hm => _platform.MoveWindowToMonitor(w, targetMon, saved, hm));
+            }
+            else
+            {
+                ok = _hider.Hide(w);
+            }
+            if (!ok) hideFailed.Add(w);
+        }
+        if (hideFailed.Count > 0)
+        {
+            _log?.Warn($"一部ウィンドウの非表示に失敗しました (count={hideFailed.Count})");
+        }
+
+        // 2. Relocate（Hide 対象外のウィンドウのみ。パーク中窓のリターゲットやフォールバックはプラットフォームへ一本化）
+        foreach (var rel in plan.EffectiveRelocate)
+        {
+            if (hideSet.Contains(rel.Window.Handle)) continue;
+            if (!monById.TryGetValue(rel.TargetMonitorId, out var targetMon)) continue;
+            _savedWindowRects.TryGetValue((rel.Window.Handle, rel.TargetMonitorId), out var savedRect);
+            var saved = savedRect == default ? (PixelRect?)null : savedRect;
+            _platform.MoveWindowToMonitor(rel.Window, targetMon, saved, hideMode: null);
+        }
+
+        // 3. Show（plan.Focus のウィンドウを最後に Show して Z 順の自然さを保つ）
+        var showOrdered = plan.Focus is long focusH
+            ? plan.Show.Where(w => w.Handle != focusH).Concat(plan.Show.Where(w => w.Handle == focusH)).ToList()
+            : plan.Show.ToList();
+
+        foreach (var w in showOrdered)
+        {
+            var shown = _hider.Show(w);
+            if (!shown)
+            {
+                if (_platform.IsSameWindowAlive(w)) _pendingShow.Add(w);
+            }
+            else
+            {
+                _pendingShow.Remove(w);
+            }
+            // 実際に最小化解除が発生しないケースは自己復元カウンタを 1 件戻す
+            if (!shown || _hider.IsKeptMinimized(w) || _hider.WasShownInPlace(w) || _settings.HideMode != AppSettings.HideModeMinimize)
+            {
+                _manager.ConsumeRecentShowEvent(w.Handle);
+            }
+        }
+
+        // 4. Parking 退避確認タイマー予約（1.2 秒後に画面に出てしまったアプリを検出して正規化/最小化フォールバック）
+        if (plan.Hide.Count > 0 && _settings.HideMode == AppSettings.HideModeMinimize)
+        {
+            _timers.SetOnce(TimerParkCheck, ParkCheckDelayMs, () =>
+            {
+                if (_shuttingDown) return;
+                try { _hider.CheckParked(); } catch { }
+                SyncPreCoverArmed();
+            });
+        }
+
+        if (deferPostJournal)
+        {
+            _timers.SetOnce(TimerPostJournal, DeferredJournalMs, FlushJournal);
+        }
+        else
+        {
+            FlushJournal();
+        }
+        SyncPreCoverArmed();
+        return true;
+    }
+
+    private void FlushJournal()
+    {
+        try
+        {
+            var hidden = _manager.HiddenWindows().Concat(_pendingShow).Distinct().ToList();
+            if (hidden.Count == 0)
+            {
+                _journal.Clear();
+            }
+            else
+            {
+                _journal.Write(hidden);
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Warn($"ジャーナル更新に失敗しました: {ex.Message}");
+        }
+    }
+
+    private WindowRef? FindTrackedWindow(long hwnd)
+    {
+        foreach (var mon in _platform.GetAllMonitors())
+        {
+            var snap = _manager.GetMonitorSnapshot(mon.Id);
+            foreach (var sp in snap.Spaces)
+            {
+                var found = sp.Windows.FirstOrDefault(w => w.Handle == hwnd);
+                if (found.Handle != 0) return found;
+            }
+        }
+        return null;
+    }
+
+    private void UpdateTrayHotkeyLabels()
+    {
+        if (_settings.Hotkeys.TryGetValue(HotkeyAction.ToggleMissionControl, out var ov))
+        {
+            _platform.SetOverviewHotkeyLabel(ov.DisplayText);
+        }
+        var addTxt = _settings.Hotkeys.TryGetValue(HotkeyAction.AddSpace, out var add) ? add.DisplayText : "Ctrl+Alt+N";
+        var remTxt = _settings.Hotkeys.TryGetValue(HotkeyAction.RemoveSpace, out var rem) ? rem.DisplayText : "Ctrl+Alt+W";
+        _platform.SetSpaceHotkeyLabels(addTxt, remTxt);
+    }
+}

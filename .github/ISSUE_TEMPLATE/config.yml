@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Support & Troubleshooting / サポート・トラブル対処
+    url: https://github.com/sasuke-pk10/LiltSpace/blob/main/SUPPORT.md
+    about: Check common solutions (emergency window restore, uninstall, SmartScreen, etc.)
+  - name: Security Policy / セキュリティ報告
+    url: https://github.com/sasuke-pk10/LiltSpace/blob/main/SECURITY.md
+    about: How to privately report security vulnerabilities
