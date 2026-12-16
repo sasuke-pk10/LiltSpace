@@ -427,6 +427,66 @@ public sealed class SpacesControllerTests
     }
 
     [Fact]
+    public void Resolution_Change_On_The_Same_Monitors_Leaves_Windows_Where_Windows_Put_Them()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var (ctrl, platform, _, timers, _) = NewTwoMonitorController(dir);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            platform.WindowRects[w1.Handle] = new PixelRect(200, 100, 1400, 900);
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M2");
+
+            platform.Monitors[0] = platform.Monitors[0] with { Bounds = new PixelRect(0, 0, 1600, 900), WorkArea = new PixelRect(0, 0, 1600, 860) };
+            platform.WindowRects[w1.Handle] = new PixelRect(100, 50, 1300, 850);
+            platform.Moves.Clear();
+            platform.OverlayMessages.Clear();
+            SettleDisplayChange(ctrl, timers);
+
+            Assert.Empty(platform.Moves);
+            Assert.DoesNotContain("モニター構成に合わせてスペースを復元しました", platform.OverlayMessages);
+            Assert.Equal([[10L]], SpaceWindows(ctrl, "M1"));
+            Assert.Equal([[20L], []], SpaceWindows(ctrl, "M2"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Space_Added_Just_Before_Unplugging_Comes_Back_With_The_Monitor()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var (ctrl, platform, _, timers, _) = NewTwoMonitorController(dir);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M2");
+
+            var external = Unplug(platform, "M2");
+            SettleDisplayChange(ctrl, timers);
+            platform.Monitors.Add(external with { Id = "M5" });
+            SettleDisplayChange(ctrl, timers);
+
+            Assert.Equal([[20L], []], SpaceWindows(ctrl, "M5"));
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M5"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public void Layout_Remembered_Before_A_Display_Change_Is_Not_Overwritten_While_It_Settles()
     {
         var dir = NewTempDir();

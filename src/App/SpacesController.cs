@@ -77,6 +77,7 @@ public sealed class SpacesController
     private readonly TopologyLayoutMemory _topologyMemory = new();
     private readonly Dictionary<long, WindowPlacement> _windowPlacements = [];
     private string? _currentTopologyKey;
+    private IReadOnlyList<MonitorInfo>? _currentTopologyMonitors;
     private bool _displayChangedSinceRestore;
     private bool _layoutDirty;
     private bool _layoutWriteScheduled;
@@ -275,7 +276,11 @@ public sealed class SpacesController
     /// <summary>モニター構成が変わったとき、その構成で最後に使っていたスペースとウィンドウ配置を戻す。</summary>
     /// <returns>窓を隠す・表示する・移すのいずれかを行ったか。</returns>
     /// <param name="justMoved">この整合で既に動かした窓。記憶どおりに見えても置き直す。</param>
-    private bool TryRestoreTopology(string key, IReadOnlyList<MonitorInfo> monitors, TopologyApplyMode mode, IReadOnlySet<WindowRef> justMoved)
+    /// <param name="sameSetup">
+    /// 構成は変わらず表示だけが変わった（解像度変更や抜き差しの瞬断）。記憶したモニターに残っている窓は
+    /// Windows が整えた位置のままにし、別モニターへ寄せられた窓だけを戻す。
+    /// </param>
+    private bool TryRestoreTopology(string key, IReadOnlyList<MonitorInfo> monitors, TopologyApplyMode mode, IReadOnlySet<WindowRef> justMoved, bool sameSetup)
     {
         var saved = _topologyMemory.Get(key);
         if (saved is null) return false;
@@ -311,9 +316,16 @@ public sealed class SpacesController
         var placements = new Dictionary<WindowRef, WindowPlacement>();
         var hidden = plan.Hide.ToHashSet();
         var onScreen = visible.Where(v => !v.IsMinimized && !v.IsParked).ToDictionary(v => v.Window, v => v.MonitorId);
+        var monitorOf = visible.ToDictionary(v => v.Window, v => v.MonitorId);
         var alreadyPlaced = new HashSet<WindowRef>();
         foreach (var rel in plan.EffectiveRelocate)
         {
+            if (sameSetup && !justMoved.Contains(rel.Window) &&
+                monitorOf.TryGetValue(rel.Window, out var stayedOn) && stayedOn == rel.TargetMonitorId)
+            {
+                alreadyPlaced.Add(rel.Window);
+                continue;
+            }
             if (!remembered.TryGetValue(rel.Window, out var p) || !monById.TryGetValue(rel.TargetMonitorId, out var target) || p.MonitorKey != target.StableKey) continue;
             if (p.Rect is null && !p.Maximized) continue;
             placements[rel.Window] = p;
@@ -415,6 +427,7 @@ public sealed class SpacesController
 
     private void RememberTopology(string key, IReadOnlyList<MonitorInfo> monitors, bool writeNow)
     {
+        _currentTopologyMonitors = monitors.ToList();
         if (_topologyMemory.Put(CaptureTopology(key, monitors)))
         {
             _layoutDirty = true;
@@ -567,6 +580,11 @@ public sealed class SpacesController
     public void HandleDisplayChange()
     {
         if (_shuttingDown) return;
+        if (!_displaySettling && _currentTopologyKey is { } key && _currentTopologyMonitors is { } before)
+        {
+            // 定期整合を待たずに、直前のスペース操作まで含めた変更前の状態を記憶しておく
+            RememberTopology(key, before, writeNow: false);
+        }
         _displaySettling = true;
         CancelPendingFollow();
         _timers.Cancel(TimerMcThumbRefresh);
@@ -1045,12 +1063,13 @@ public sealed class SpacesController
         {
             // 構成が変わったときに加え、同じ構成へ戻った表示変更（抜き差しの瞬断など）でも、
             // Windows が寄せた窓を安定待ちの間守った記憶へ戻す
-            if (!string.Equals(key, _currentTopologyKey, StringComparison.Ordinal) || _displayChangedSinceRestore)
+            var sameSetup = string.Equals(key, _currentTopologyKey, StringComparison.Ordinal);
+            if (!sameSetup || _displayChangedSinceRestore)
             {
                 var mode = _currentTopologyKey is null ? TopologyApplyMode.Startup : TopologyApplyMode.DisplayChange;
                 _currentTopologyKey = key;
                 _displayChangedSinceRestore = false;
-                restoredTopology = TryRestoreTopology(key, monitors, mode, plan.EffectiveRelocate.Select(r => r.Window).ToHashSet());
+                restoredTopology = TryRestoreTopology(key, monitors, mode, plan.EffectiveRelocate.Select(r => r.Window).ToHashSet(), sameSetup);
                 RememberTopology(key, monitors, writeNow: true);
             }
             else
