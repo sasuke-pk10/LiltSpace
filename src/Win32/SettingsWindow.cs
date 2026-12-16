@@ -388,7 +388,8 @@ public sealed class Win32SettingsWindow : IDisposable
         _appIdentity = (cur.Aumid, cur.RelaunchCommand, cur.DisplayName, icon);
         if (apply && _hwnd != 0)
         {
-            ApplyAppIdentity();
+            // AUMID まで書き直してすぐボタンを作り直すと、タスクバーが古いアイコンのまま残る（実機で確認）。
+            if (!_identityApplied || !ShellLinkHelper.UpdateWindowRelaunchIcon(_hwnd, icon)) ApplyAppIdentity();
             ShellLinkHelper.RecreateTaskbarButton(_hwnd);
         }
     }
