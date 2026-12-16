@@ -74,6 +74,7 @@ public static unsafe class NativeMethods
     public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
     public const uint MONITOR_DEFAULTTONULL = 0;
+    public const int FlushIntentionSync = 1;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
     public const uint MOD_NOREPEAT = 0x4000;
 
@@ -587,6 +588,7 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashArray(nint pen, float* dashArray, int count);
     [DllImport("gdiplus.dll")] public static extern int GdipFillPath(nint graphics, nint brush, nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawPath(nint graphics, nint pen, nint path);
+    [DllImport("gdiplus.dll")] public static extern int GdipFlush(nint graphics, int intention);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawLine(nint graphics, nint pen, float x1, float y1, float x2, float y2);
     [DllImport("gdiplus.dll", CharSet = CharSet.Unicode)] public static extern int GdipCreateFontFamilyFromName(string name, nint fontCollection, out nint fontFamily);
     [DllImport("gdiplus.dll")] public static extern int GdipGetGenericFontFamilySansSerif(out nint fontFamily);

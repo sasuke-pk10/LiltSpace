@@ -33,6 +33,7 @@
     <Compile Include="../../src/Win32/AppIconRenderer.cs" Link="Win32/AppIconRenderer.cs" />
     <Compile Include="../../src/Win32/GdiPlusHelper.cs" Link="Win32/GdiPlusHelper.cs" />
     <Compile Include="../../src/Win32/OverviewLayout.cs" Link="Win32/OverviewLayout.cs" />
+    <Compile Include="../../src/Win32/OverviewAnimations.cs" Link="Win32/OverviewAnimations.cs" />
     <Compile Include="../../src/Win32/TrayFlyoutMenu.cs" Link="Win32/TrayFlyoutMenu.cs" />
     <Compile Include="../../src/Win32/SettingsWindow.cs" Link="Win32/SettingsWindow.cs" />
     <Compile Include="../../src/App/AppPaths.cs" Link="App/AppPaths.cs" />
