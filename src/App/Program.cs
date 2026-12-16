@@ -215,7 +215,6 @@ public static class Program
                 logonLuid: logonLuid,
                 currentExePath: AppPaths.GetCurrentExePath(),
                 applyThemeIconsHandler: themeId => WindowsInstaller.ApplyThemeIcons(themeId, log),
-                revealShortcutHandler: () => WindowsInstaller.RevealStartMenuShortcut(controller!.Settings.Theme, log),
                 checkUpdatesHandler: isPackaged ? null : manual =>
                 {
                     // ポータブル実行時は無断 MSI 導入を避け、手動確認時のみ案内する
@@ -288,7 +287,6 @@ public static class Program
             host.SettingsCallbacks.OnResetHotkeys = controller.ResetHotkeysToDefault;
             host.SettingsCallbacks.OnOpenSettingsFolder = () => host.OpenFolder(AppPaths.DataDir);
             host.SettingsCallbacks.OnRestartApp = controller.RestartApp;
-            host.SettingsCallbacks.OnRevealStartMenuShortcut = controller.RevealStartMenuShortcut;
 
             host.OverviewCallbacks.OnSelectSpace = controller.OnOverviewSelectSpace;
             host.OverviewCallbacks.OnOpenSpace = controller.OnOverviewOpenSpace;

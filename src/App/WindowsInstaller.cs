@@ -288,43 +288,6 @@ public static class WindowsInstaller
             onLog: msg => log?.Warn(msg));
     }
 
-    public static (bool Ok, string Message) RevealStartMenuShortcut(string themeId, FileLog? log = null)
-    {
-        if (PackageIdentity.IsPackaged)
-        {
-            try
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "explorer.exe",
-                    Arguments = "shell:AppsFolder",
-                    UseShellExecute = true,
-                });
-                return (true, "アプリ一覧を開きました（LiltSpace を右クリック → タスクバーにピン留め）");
-            }
-            catch (Exception ex)
-            {
-                log?.Warn($"アプリ一覧の表示に失敗しました: {ex.Message}");
-                return (false, "アプリ一覧を開けませんでした");
-            }
-        }
-
-        if (!EnsureStartMenuShortcut(themeId, log, forceCreate: true) || !File.Exists(AppPaths.StartMenuShortcutPath))
-        {
-            return (false, "スタートメニューショートカットを作成できませんでした");
-        }
-        try
-        {
-            Win32WindowControl.RevealInExplorer(AppPaths.StartMenuShortcutPath);
-            return (true, "エクスプローラーでショートカットを表示しました（右クリック → タスクバーにピン留め）");
-        }
-        catch (Exception ex)
-        {
-            log?.Warn($"ショートカット表示に失敗しました: {ex.Message}");
-            return (false, "エクスプローラーを開けませんでした");
-        }
-    }
-
     /// <summary>稼働中の LiltSpace へ設定画面を前面表示するようシグナルを送る（タスクバーアイコン再クリック用）。</summary>
     public static bool SignalRunningInstanceShowSettings()
     {

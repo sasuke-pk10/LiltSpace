@@ -131,7 +131,6 @@ public interface IPlatformAdapter
     void NotifyTray(string title, string text, bool warning = false);
     void ShowMessageBox(string title, string text, bool warning = false);
     void OpenFolder(string directory);
-    void RevealInExplorer(string filePath) => OpenFolder(Path.GetDirectoryName(filePath) ?? filePath);
     void PostUiAction(Action action) => action();
     void RequestQuit();
 }

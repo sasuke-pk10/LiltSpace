@@ -252,11 +252,12 @@ public sealed class UiAndIconTests
     }
 
     [Fact]
-    public void SettingsWindowCalculator_Computes_Six_Themes_Five_Cards_All_Controls_And_AutoDownscale()
+    public void SettingsWindowCalculator_Computes_Six_Themes_Four_Cards_All_Controls_And_AutoDownscale()
     {
         var layout = SettingsWindowCalculator.Compute(dpiScale: 1.25);
         Assert.Equal(6, layout.ThemeCards.Count);
-        Assert.Equal(5, layout.GeneralCards.Count);
+        Assert.Equal(4, layout.GeneralCards.Count);
+        Assert.True(layout.GeneralCards[^1].Bottom < layout.HotkeyTitleRect.Y);
         Assert.Equal(7, layout.HotkeyRows.Count);
 
         var matcha = layout.ThemeCards.First(c => c.ThemeId == "matcha");
@@ -267,7 +268,6 @@ public sealed class UiAndIconTests
         Assert.Equal(new SettingsHit("monitor_mode", AppSettings.MonitorModeActiveWindow), SettingsWindowCalculator.HitTest(layout, layout.MonitorActivePillRect.CenterX, layout.MonitorActivePillRect.CenterY));
         Assert.Equal(new SettingsHit("hide_mode", AppSettings.HideModeMinimize), SettingsWindowCalculator.HitTest(layout, layout.HideModeMinimizePillRect.CenterX, layout.HideModeMinimizePillRect.CenterY));
         Assert.Equal(new SettingsHit("hide_mode", AppSettings.HideModeHide), SettingsWindowCalculator.HitTest(layout, layout.HideModeHidePillRect.CenterX, layout.HideModeHidePillRect.CenterY));
-        Assert.Equal(new SettingsHit("pin_shortcut"), SettingsWindowCalculator.HitTest(layout, layout.PinShortcutBtnRect.CenterX, layout.PinShortcutBtnRect.CenterY));
 
         var hk0 = layout.HotkeyRows[0];
         Assert.Equal(new SettingsHit("hotkey", "", hk0.Action), SettingsWindowCalculator.HitTest(layout, hk0.PillRect.CenterX, hk0.PillRect.CenterY));

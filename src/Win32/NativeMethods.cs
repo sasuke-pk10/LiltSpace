@@ -68,7 +68,6 @@ public static unsafe class NativeMethods
     public const uint SHCNE_ASSOCCHANGED = 0x08000000;
     public const uint SHCNF_IDLIST = 0x0000;
     public const uint SHCNF_PATHW = 0x0005;
-    public const int DashStyleDash = 1;
     public const uint DWM_TNP_RECTDESTINATION = 0x00000001;
     public const uint DWM_TNP_OPACITY = 0x00000004;
     public const uint DWM_TNP_VISIBLE = 0x00000008;
@@ -578,8 +577,7 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipDeleteBrush(nint brush);
     [DllImport("gdiplus.dll")] public static extern int GdipCreatePen1(uint color, float width, int unit, out nint pen);
     [DllImport("gdiplus.dll")] public static extern int GdipDeletePen(nint pen);
-    [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashStyle(nint pen, int dashStyle);
-    [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashPattern(nint pen, float* dashArray, int count);
+    [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashArray(nint pen, float* dashArray, int count);
     [DllImport("gdiplus.dll")] public static extern int GdipFillPath(nint graphics, nint brush, nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawPath(nint graphics, nint pen, nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawLine(nint graphics, nint pen, float x1, float y1, float x2, float y2);

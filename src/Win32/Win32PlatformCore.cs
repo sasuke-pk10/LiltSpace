@@ -512,19 +512,6 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
         psi.ArgumentList.Add(Path.GetFullPath(directory));
         using var _ = Process.Start(psi);
     }
-
-    public static void RevealInExplorer(string filePath)
-    {
-        var explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
-        if (!File.Exists(explorer)) explorer = "explorer.exe";
-        var psi = new ProcessStartInfo
-        {
-            FileName = explorer,
-            Arguments = $"/select,\"{filePath}\"",
-            UseShellExecute = false,
-        };
-        using var _ = Process.Start(psi);
-    }
 }
 
 /// <summary>

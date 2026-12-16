@@ -66,7 +66,6 @@ public sealed class SpacesController
     private readonly Func<bool>? _isStartupEnabledQuery;
     private readonly Func<bool, bool>? _setStartupHandler;
     private readonly Action<string>? _applyThemeIconsHandler;
-    private readonly Func<(bool Ok, string Message)>? _revealShortcutHandler;
     private readonly Action<bool>? _checkUpdatesHandler;
     private readonly Func<(bool Ok, string? InstallerPath, string? Error)>? _prepareApplyUpdateHandler;
     private readonly bool _allowBackgroundAutoUpdate;
@@ -108,7 +107,6 @@ public sealed class SpacesController
         string? logonLuid = null,
         string? currentExePath = null,
         Action<string>? applyThemeIconsHandler = null,
-        Func<(bool Ok, string Message)>? revealShortcutHandler = null,
         Action<bool>? checkUpdatesHandler = null,
         Func<(bool Ok, string? InstallerPath, string? Error)>? prepareApplyUpdateHandler = null,
         IEnumerable<WindowRef>? initialPendingShow = null,
@@ -129,7 +127,6 @@ public sealed class SpacesController
         _isStartupEnabledQuery = isStartupEnabledQuery;
         _setStartupHandler = setStartupHandler;
         _applyThemeIconsHandler = applyThemeIconsHandler;
-        _revealShortcutHandler = revealShortcutHandler;
         _checkUpdatesHandler = checkUpdatesHandler;
         _prepareApplyUpdateHandler = prepareApplyUpdateHandler;
         _allowBackgroundAutoUpdate = allowBackgroundAutoUpdate;
@@ -1652,13 +1649,6 @@ public sealed class SpacesController
         }
         _log?.Info(status);
         _platform.UpdateSettingsWindow(_settings, _isStartupEnabledQuery?.Invoke() ?? false, status, isErr);
-    }
-
-    public void RevealStartMenuShortcut()
-    {
-        if (_revealShortcutHandler is null) return;
-        var (ok, msg) = _revealShortcutHandler();
-        _platform.UpdateSettingsWindow(_settings, _isStartupEnabledQuery?.Invoke() ?? false, msg, !ok);
     }
 
     public (bool Ok, string? Error) UpdateHotkey(HotkeyAction action, Hotkey newHotkey)

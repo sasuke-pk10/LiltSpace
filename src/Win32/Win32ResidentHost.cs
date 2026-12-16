@@ -947,11 +947,6 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         try { Win32WindowControl.OpenFolderInExplorer(directory); } catch { }
     }
 
-    public void RevealInExplorer(string filePath)
-    {
-        try { Win32WindowControl.RevealInExplorer(filePath); } catch { }
-    }
-
     public void RequestQuit()
     {
         _quitRequested = true;
