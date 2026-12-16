@@ -1,10 +1,10 @@
-# LiltSpace (v0.1.0 / MSI 版) 実機テスト手順書
+# LiltSpace (v0.1.1 / MSI 版) 実機テスト手順書
 
-Windows 10 / 11 実機で `LiltSpace-v0.1.0-win-x64.msi` および `LiltSpace.exe` を検証するためのチェックリストです。
+Windows 10 / 11 実機で `LiltSpace-v0.1.1-win-x64.msi` および `LiltSpace.exe` を検証するためのチェックリストです。
 
 ## 1. Per-User MSI インストール・ピン留め・アンインストール
 
-- [ ] `LiltSpace-v0.1.0-win-x64.msi` をダブルクリックし、UAC プロンプトなしでインストール完了すること。
+- [ ] `LiltSpace-v0.1.1-win-x64.msi` をダブルクリックし、UAC プロンプトなしでインストール完了すること。
 - [ ] `%LOCALAPPDATA%\Programs\LiltSpace\LiltSpace.exe` とスタートメニューの `LiltSpace.lnk` が作成され、完了後に自動で設定画面が開くこと。
 - [ ] タスクトレイと設定画面のタスクバーにマット 3 本ウェーブ（`cobalt`）アイコンが表示されること。
 - [ ] 設定画面のタスクバーアイコン右クリックからタスクバーへピン留めできること。
