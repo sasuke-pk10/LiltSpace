@@ -115,8 +115,13 @@ public sealed unsafe class Win32ProcessAccess
     }
 }
 
-public sealed class Win32Monitors
+public sealed unsafe class Win32Monitors
 {
+    private Dictionary<string, string>? _stableIds;
+
+    /// <summary>モニター構成が変わったら安定 ID の対応表を作り直す。</summary>
+    public void InvalidateStableIds() => _stableIds = null;
+
     public IReadOnlyList<MonitorInfo> GetAll()
     {
         var list = new List<MonitorInfo>();
@@ -143,7 +148,7 @@ public sealed class Win32Monitors
         return hMon == 0 ? null : Describe(hMon);
     }
 
-    private static MonitorInfo? Describe(nint hMonitor)
+    private MonitorInfo? Describe(nint hMonitor)
     {
         var info = new NativeMethods.MONITORINFOEXW { cbSize = (uint)Marshal.SizeOf<NativeMethods.MONITORINFOEXW>() };
         if (!NativeMethods.GetMonitorInfoW(hMonitor, ref info)) return null;
@@ -157,12 +162,97 @@ public sealed class Win32Monitors
         }
         catch { }
 
+        var device = info.szDevice ?? "";
         return new MonitorInfo(
-            info.szDevice ?? "",
+            device,
             new PixelRect(info.rcMonitor.Left, info.rcMonitor.Top, info.rcMonitor.Right, info.rcMonitor.Bottom),
             new PixelRect(info.rcWork.Left, info.rcWork.Top, info.rcWork.Right, info.rcWork.Bottom),
             IsPrimary: (info.dwFlags & 1) != 0,
-            DpiScale: dpiScale);
+            DpiScale: dpiScale,
+            StableId: ResolveStableId(device));
+    }
+
+    private string? ResolveStableId(string device)
+    {
+        if (string.IsNullOrEmpty(device)) return null;
+        _stableIds ??= QueryStableIds();
+        if (_stableIds.TryGetValue(device, out var id)) return id.Length == 0 ? null : id;
+        var fallback = QueryInterfaceName(device);
+        _stableIds[device] = fallback ?? "";
+        return fallback;
+    }
+
+    /// <summary>QueryDisplayConfig で GDI デバイス名（\\.\DISPLAYn）→ モニターのデバイスパスの対応を作る。</summary>
+    private static Dictionary<string, string> QueryStableIds()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            if (NativeMethods.GetDisplayConfigBufferSizes(NativeMethods.QDC_ONLY_ACTIVE_PATHS, out var pathCount, out var modeCount) != 0 || pathCount == 0)
+            {
+                return map;
+            }
+            var paths = new NativeMethods.DISPLAYCONFIG_PATH_INFO[pathCount];
+            var modes = new NativeMethods.DISPLAYCONFIG_MODE_INFO[Math.Max(1u, modeCount)];
+            fixed (NativeMethods.DISPLAYCONFIG_PATH_INFO* pPaths = paths)
+            fixed (NativeMethods.DISPLAYCONFIG_MODE_INFO* pModes = modes)
+            {
+                if (NativeMethods.QueryDisplayConfig(NativeMethods.QDC_ONLY_ACTIVE_PATHS, ref pathCount, pPaths, ref modeCount, pModes, 0) != 0)
+                {
+                    return map;
+                }
+            }
+            for (var i = 0; i < pathCount; i++)
+            {
+                var path = paths[i];
+                var source = new NativeMethods.DISPLAYCONFIG_SOURCE_DEVICE_NAME();
+                source.header.type = NativeMethods.DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                source.header.size = (uint)sizeof(NativeMethods.DISPLAYCONFIG_SOURCE_DEVICE_NAME);
+                source.header.adapterId = path.sourceInfo.adapterId;
+                source.header.id = path.sourceInfo.id;
+                if (NativeMethods.DisplayConfigGetDeviceInfo(&source.header) != 0) continue;
+
+                var target = new NativeMethods.DISPLAYCONFIG_TARGET_DEVICE_NAME();
+                target.header.type = NativeMethods.DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+                target.header.size = (uint)sizeof(NativeMethods.DISPLAYCONFIG_TARGET_DEVICE_NAME);
+                target.header.adapterId = path.targetInfo.adapterId;
+                target.header.id = path.targetInfo.id;
+                if (NativeMethods.DisplayConfigGetDeviceInfo(&target.header) != 0) continue;
+
+                var gdiName = new string(source.viewGdiDeviceName);
+                var devicePath = new string(target.monitorDevicePath);
+                if (!string.IsNullOrEmpty(gdiName) && !string.IsNullOrEmpty(devicePath))
+                {
+                    map.TryAdd(gdiName, devicePath.ToLowerInvariant());
+                }
+            }
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+        }
+        return map;
+    }
+
+    /// <summary>QueryDisplayConfig で取れないときの予備: 接続中モニターのデバイスインターフェイス名。</summary>
+    private static string? QueryInterfaceName(string device)
+    {
+        try
+        {
+            var dd = new NativeMethods.DISPLAY_DEVICEW { cb = (uint)sizeof(NativeMethods.DISPLAY_DEVICEW) };
+            for (uint i = 0; NativeMethods.EnumDisplayDevicesW(device, i, &dd, NativeMethods.EDD_GET_DEVICE_INTERFACE_NAME); i++)
+            {
+                var id = new string(dd.DeviceID);
+                if ((dd.StateFlags & NativeMethods.DISPLAY_DEVICE_ACTIVE) != 0 && !string.IsNullOrEmpty(id))
+                {
+                    return id.ToLowerInvariant();
+                }
+                dd = new NativeMethods.DISPLAY_DEVICEW { cb = (uint)sizeof(NativeMethods.DISPLAY_DEVICEW) };
+            }
+        }
+        catch (Exception ex) when (ex is EntryPointNotFoundException or DllNotFoundException)
+        {
+        }
+        return null;
     }
 }
 
@@ -405,7 +495,8 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
         WindowRef window,
         MonitorInfo targetMonitor,
         PixelRect? savedRect = null,
-        string? hideMode = null)
+        string? hideMode = null,
+        bool? maximized = null)
     {
         if (!enumerator.IsSameWindowAlive(window)) return false;
         var hwnd = (nint)window.Handle;
@@ -415,6 +506,7 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
         var isIconic = NativeMethods.IsIconic(hwnd);
         var isZoomed = NativeMethods.IsZoomed(hwnd);
         var hiding = hideMode is not null;
+        var restoreNormal = maximized == false && isZoomed && !hiding && !isIconic && NativeMethods.IsWindowVisible(hwnd);
         var usePlacement = isIconic || isZoomed || hiding;
 
         var wp = new NativeMethods.WINDOWPLACEMENT { length = (uint)Marshal.SizeOf<NativeMethods.WINDOWPLACEMENT>() };
@@ -445,10 +537,18 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
             if (hiding)
             {
                 wp.showCmd = (uint)(hideBySwHide ? NativeMethods.SW_HIDE : NativeMethods.SW_SHOWMINNOACTIVE);
-                if (isZoomed && !hideBySwHide)
+                if ((maximized ?? isZoomed) && !hideBySwHide)
                 {
                     wp.flags |= NativeMethods.WPF_RESTORETOMAXIMIZED;
                 }
+                else
+                {
+                    wp.flags &= ~NativeMethods.WPF_RESTORETOMAXIMIZED;
+                }
+            }
+            else if (restoreNormal)
+            {
+                wp.showCmd = NativeMethods.SW_SHOWNOACTIVATE;
             }
             else if (!NativeMethods.IsWindowVisible(hwnd))
             {
@@ -457,6 +557,8 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
             else if (isIconic)
             {
                 wp.showCmd = NativeMethods.SW_SHOWMINNOACTIVE;
+                if (maximized == true) wp.flags |= NativeMethods.WPF_RESTORETOMAXIMIZED;
+                else if (maximized == false) wp.flags &= ~NativeMethods.WPF_RESTORETOMAXIMIZED;
             }
 
             var placed = NativeMethods.SetWindowPlacement(hwnd, ref wp);
@@ -468,7 +570,7 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
                 return NativeMethods.SetWindowPos(
                     hwnd, 0, wa.Left, wa.Top, Math.Max(1, wa.Width), Math.Max(1, wa.Height), hideFlags);
             }
-            if (isIconic || hiding)
+            if (isIconic || hiding || restoreNormal)
             {
                 return placed;
             }
@@ -480,9 +582,15 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
         var (x, y, w, h) = isZoomed
             ? (wa.Left, wa.Top, Math.Max(1, wa.Width), Math.Max(1, wa.Height))
             : (nx, ny, nw, nh);
-        return NativeMethods.SetWindowPos(
+        var moved = NativeMethods.SetWindowPos(
             hwnd, 0, x, y, w, h,
             NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_ASYNCWINDOWPOS);
+        if (moved && maximized == true && !isZoomed && NativeMethods.IsWindowVisible(hwnd))
+        {
+            // 最大化には非アクティブ化の表示コマンドがないため、移動後に最大化だけを依頼する
+            NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_SHOWMAXIMIZED);
+        }
+        return moved;
     }
 
     public int RegisterHotkey(nint hostHwnd, int hotkeyId, Hotkey hotkey)

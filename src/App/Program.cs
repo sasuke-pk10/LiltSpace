@@ -314,6 +314,7 @@ public static class Program
                         defaultJournalPath,
                         log,
                         hiderOverride: onUiThread ? host.Hider : null);
+                    try { sessionLayout.Clear(); } catch { }
 
                     if (!onUiThread) return;
 

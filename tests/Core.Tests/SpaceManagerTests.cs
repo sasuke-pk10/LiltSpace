@@ -96,49 +96,6 @@ public sealed class SpaceManagerTests
     }
 
     [Fact]
-    public void SessionLayout_Export_And_Import_Restores_Spaces_And_Windows_On_Restart()
-    {
-        var sm1 = new SpaceManager();
-        var w1 = W(1001, 50, "Editor");
-        var w2 = W(1002, 51, "Browser");
-        var w3 = W(1003, 52, "Terminal");
-        var wDead = W(1004, 53, "ClosedApp");
-        var wNew = W(1005, 54, "NewApp");
-        var alive1 = new HashSet<WindowRef> { w1, w2, w3, wDead };
-
-        sm1.Reconcile(["M1", "M2"], [new(w1, "M1"), new(w3, "M2")], alive1.Contains, "M1");
-        sm1.AddSpace("M1");
-        sm1.Reconcile(["M1", "M2"], [new(w2, "M1"), new(wDead, "M1"), new(w3, "M2")], alive1.Contains, "M1");
-        sm1.NoteFocus("M1", w2.Handle);
-
-        var exported = sm1.ExportSessionLayout(sessionId: 7);
-
-        // 再起動後の新しい SpaceManager: 全ウィンドウが表示復元された状態（wDead は閉じて wNew が新規登場）
-        var sm2 = new SpaceManager();
-        var visibleAfterRestart = new List<VisibleWindow>
-        {
-            new(w1, "M1"),
-            new(w2, "M1"),
-            new(w3, "M2"),
-            new(wNew, "M2"),
-        };
-
-        var plan = sm2.ImportSessionLayout(exported, ["M1", "M2"], visibleAfterRestart);
-
-        // M1 は 2 スペース・アクティブはスペース 2（w2）、スペース 1 の w1 は Hide 対象
-        Assert.Equal(new SpaceStatus(2, 2), sm2.GetStatus("M1"));
-        Assert.Equal([w1], sm2.GetMonitorSnapshot("M1").Spaces[0].Windows);
-        Assert.Equal([w2], sm2.GetMonitorSnapshot("M1").Spaces[1].Windows);
-        Assert.Equal([w1], plan.Hide);
-        Assert.Equal(w2.Handle, plan.Focus);
-
-        // M2 は w3 と新規 wNew がアクティブスペースに収容
-        Assert.Equal(new SpaceStatus(1, 1), sm2.GetStatus("M2"));
-        Assert.Contains(w3, sm2.ActiveWindows("M2"));
-        Assert.Contains(wNew, sm2.ActiveWindows("M2"));
-    }
-
-    [Fact]
     public void Snapshot_And_RestoreState_Rolls_Back_On_Journal_Failure()
     {
         var sm = new SpaceManager();

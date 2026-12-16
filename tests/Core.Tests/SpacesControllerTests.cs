@@ -191,6 +191,199 @@ public sealed class SpacesControllerTests
         public void RequestQuit() => QuitRequested = true;
     }
 
+    private static void UseStableIds(FakePlatform platform)
+    {
+        platform.Monitors[0] = platform.Monitors[0] with { StableId = "panel-a" };
+        platform.Monitors[1] = platform.Monitors[1] with { StableId = "panel-b" };
+    }
+
+    private static MonitorInfo Unplug(FakePlatform platform, string monitorId)
+    {
+        var removed = platform.Monitors.Single(m => m.Id == monitorId);
+        platform.Monitors.Remove(removed);
+        var primary = platform.Monitors.Single(m => m.IsPrimary).Id;
+        for (var i = 0; i < platform.AllWindows.Count; i++)
+        {
+            if (platform.AllWindows[i].MonitorId == monitorId)
+            {
+                platform.AllWindows[i] = platform.AllWindows[i] with { MonitorId = primary };
+            }
+        }
+        return removed;
+    }
+
+    private static void SettleDisplayChange(SpacesController ctrl, FakeTimerScheduler timers)
+    {
+        ctrl.HandleDisplayChange();
+        timers.FireOnce("ctrl_display_debounce");
+    }
+
+    [Fact]
+    public void Reconnecting_A_Monitor_Under_A_New_Number_Brings_Its_Spaces_Back_Even_With_Restart_Restore_Off()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var layoutPath = Path.Combine(dir, "session-layout.json");
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var timers = new FakeTimerScheduler();
+            UseStableIds(platform);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            var w3 = new WindowRef(30, 3, "App3");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults() with { RestoreLayoutOnRestart = false },
+                Path.Combine(dir, "settings.json"),
+                new SessionLayoutStore(layoutPath), sessionId: 3);
+
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M2");
+            platform.AllWindows.Add(new(w3, "M2"));
+            ctrl.Reconcile(showNotice: false);
+
+            var external = Unplug(platform, "M2");
+            SettleDisplayChange(ctrl, timers);
+
+            platform.Monitors.Add(external with { Id = "M5" });
+            platform.Events.Clear();
+            SettleDisplayChange(ctrl, timers);
+
+            Assert.Equal(new SpaceStatus(1, 1), ctrl.Manager.GetStatus("M1"));
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M5"));
+            Assert.Equal([w3], ctrl.Manager.ActiveWindows("M5"));
+            Assert.Contains((w3.Handle, "M5"), platform.Relocations);
+            Assert.Contains(w2.Handle, hider.HiddenHandles);
+            Assert.Contains(platform.Events, e => e.StartsWith("hud:", StringComparison.Ordinal));
+            Assert.False(File.Exists(layoutPath));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Layout_Of_A_Monitor_Setup_Not_Connected_At_Restart_Comes_Back_When_It_Is_Reconnected()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var layoutPath = Path.Combine(dir, "session-layout.json");
+            var journalPath = Path.Combine(dir, "recovery.json");
+            var settingsPath = Path.Combine(dir, "settings.json");
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            var w3 = new WindowRef(30, 3, "App3");
+
+            var hider1 = new FakeWindowHider();
+            var platform1 = new FakePlatform(hider1);
+            var timers1 = new FakeTimerScheduler();
+            UseStableIds(platform1);
+            platform1.AllWindows.Add(new(w1, "M1"));
+            platform1.AllWindows.Add(new(w2, "M2"));
+            var ctrl1 = new SpacesController(
+                new SpaceManager(), platform1, hider1, timers1,
+                new RecoveryJournal(journalPath), AppSettings.Defaults(), settingsPath,
+                new SessionLayoutStore(layoutPath), sessionId: 5);
+            ctrl1.Start();
+            ctrl1.AddSpaceOnTargetMonitor("M2");
+            platform1.AllWindows.Add(new(w3, "M2"));
+            ctrl1.Reconcile(showNotice: false);
+            var external = Unplug(platform1, "M2");
+            SettleDisplayChange(ctrl1, timers1);
+            ctrl1.Shutdown(saveSessionLayout: true);
+
+            var saved = new SessionLayoutStore(layoutPath).Load(expectedSessionId: 5);
+            Assert.NotNull(saved);
+            Assert.Equal(2, SessionLayoutStore.ReadTopologies(saved!).Count);
+
+            var hider2 = new FakeWindowHider();
+            var platform2 = new FakePlatform(hider2);
+            var timers2 = new FakeTimerScheduler();
+            UseStableIds(platform2);
+            Unplug(platform2, "M2");
+            platform2.AllWindows.Add(new(w1, "M1"));
+            platform2.AllWindows.Add(new(w2, "M1"));
+            platform2.AllWindows.Add(new(w3, "M1"));
+            var ctrl2 = new SpacesController(
+                new SpaceManager(), platform2, hider2, timers2,
+                new RecoveryJournal(journalPath), AppSettings.Defaults(), settingsPath,
+                new SessionLayoutStore(layoutPath), sessionId: 5);
+            ctrl2.Start();
+
+            platform2.Monitors.Add(external with { Id = "M7" });
+            SettleDisplayChange(ctrl2, timers2);
+
+            Assert.Equal(new SpaceStatus(1, 1), ctrl2.Manager.GetStatus("M1"));
+            Assert.Equal([w1], ctrl2.Manager.ActiveWindows("M1"));
+            Assert.Equal(new SpaceStatus(2, 2), ctrl2.Manager.GetStatus("M7"));
+            Assert.Equal([w3], ctrl2.Manager.ActiveWindows("M7"));
+            Assert.Contains((w2.Handle, "M7"), platform2.Relocations);
+            Assert.Contains((w3.Handle, "M7"), platform2.Relocations);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Layout_File_Is_Written_Only_After_A_Change_And_Is_Removed_When_Restore_Is_Turned_Off_Or_The_User_Logs_Off()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var layoutPath = Path.Combine(dir, "session-layout.json");
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var timers = new FakeTimerScheduler();
+            var w1 = new WindowRef(10, 1, "App1");
+            platform.AllWindows.Add(new(w1, "M1"));
+            var store = new SessionLayoutStore(layoutPath);
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")), AppSettings.Defaults(),
+                Path.Combine(dir, "settings.json"), store, sessionId: 9);
+
+            ctrl.Start();
+            Assert.True(File.Exists(layoutPath));
+            var firstWrite = File.GetLastWriteTimeUtc(layoutPath);
+            File.SetLastWriteTimeUtc(layoutPath, firstWrite.AddMinutes(-5));
+
+            ctrl.Reconcile(showNotice: false);
+            Assert.False(timers.PendingOnce.ContainsKey("ctrl_layout_save"));
+
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            ctrl.Reconcile(showNotice: false);
+            Assert.True(timers.PendingOnce.ContainsKey("ctrl_layout_save"));
+            timers.FireOnce("ctrl_layout_save");
+            var written = SessionLayoutStore.ReadTopologies(store.Load(expectedSessionId: 9)!);
+            Assert.Equal(2, written.Single().Monitors.Single(m => m.DeviceName == "M1").Spaces.Count);
+
+            ctrl.SetRestoreLayoutOnRestart(false);
+            Assert.False(File.Exists(layoutPath));
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            ctrl.Reconcile(showNotice: false);
+            timers.FireOnce("ctrl_layout_save");
+            Assert.False(File.Exists(layoutPath));
+
+            ctrl.SetRestoreLayoutOnRestart(true);
+            Assert.True(File.Exists(layoutPath));
+            ctrl.HandleEndSession();
+            Assert.False(File.Exists(layoutPath));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
     private static string NewTempDir()
     {
         var dir = Path.Combine(Path.GetTempPath(), "LiltSpaceTests_" + Guid.NewGuid().ToString("N"));
@@ -579,11 +772,12 @@ public sealed class SpacesControllerTests
 
             var layoutPath = Path.Combine(dir, "session-layout.json");
             var store = new SessionLayoutStore(layoutPath);
-            var sm = new SpaceManager();
             var w1 = new WindowRef(11, 1, "App");
-            sm.Reconcile(["M1"], [new(w1, "M1")], _ => true, "M1");
-            sm.AddSpace("M1");
-            store.Save(sm.ExportSessionLayout(sessionId: 1, logonLuid: "00000000:00011111"));
+            store.SaveTopologies(
+                [new TopologySnapshot("m1", [new TopologyMonitor("M1", "M1", true, 0, 0, 1920, 1080, 1,
+                    [new TopologySpace(null, [new TopologyWindow(w1, null, false)]), new TopologySpace(null, [])])])],
+                sessionId: 1,
+                logonLuid: "00000000:00011111");
 
             Assert.NotNull(store.Load(expectedSessionId: 1, expectedLogonLuid: "00000000:00011111"));
             Assert.Null(store.Load(expectedSessionId: 1, expectedLogonLuid: "00000000:00099999"));

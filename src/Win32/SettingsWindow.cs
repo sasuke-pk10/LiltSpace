@@ -598,7 +598,7 @@ public sealed class Win32SettingsWindow : IDisposable
             CardText(startupCard, "Windows 起動時に自動で開始", "サインインすると LiltSpace を常駐させます", l.StartupToggleRect.X);
             DrawToggleSwitch(g, l.StartupToggleRect, _startupEnabled, _hover.Kind == "startup", theme);
 
-            CardText(restoreCard, "前回のスペース構成を復元", "再起動後もウィンドウを元のスペースへ戻します", l.RestoreToggleRect.X);
+            CardText(restoreCard, "前回のスペース構成を復元", "モニター構成ごとの配置を再起動後も戻します", l.RestoreToggleRect.X);
             DrawToggleSwitch(g, l.RestoreToggleRect, _settings.RestoreLayoutOnRestart, _hover.Kind == "restore", theme);
 
             CardText(monitorCard, "切り替えの対象モニター", "ショートカットで操作するモニターの決め方", l.MonitorCursorPillRect.X);

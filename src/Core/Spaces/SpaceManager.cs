@@ -1,5 +1,3 @@
-using LiltSpace.Core.Serialization;
-
 namespace LiltSpace.Core.Spaces;
 
 /// <summary>
@@ -46,6 +44,7 @@ public sealed class SpaceManager(TimeProvider? time = null)
         internal Dictionary<long, (int Count, long LastAt)> RecentShowEvents { get; init; } = [];
         internal Dictionary<string, (int Active, int ActiveSpaceId, List<(int SpaceId, long? LastFocused, List<WindowRef> Windows)> Spaces)> Detached { get; init; } = new(StringComparer.Ordinal);
         internal (string MonitorId, string Message)? TopologyNotice { get; init; }
+        internal Dictionary<string, string> StableIds { get; init; } = new(StringComparer.Ordinal);
     }
 
     private readonly TimeProvider _time = time ?? TimeProvider.System;
@@ -54,6 +53,7 @@ public sealed class SpaceManager(TimeProvider? time = null)
     private readonly Dictionary<long, RelocateRequest> _relocateRequests = [];
     private readonly Dictionary<long, (int Count, long LastAt)> _recentShowEvents = [];
     private readonly Dictionary<string, DetachedMonitorBackup> _detachedMonitors = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _stableIds = new(StringComparer.Ordinal);
     private int _nextSpaceId = 1;
     private (string MonitorId, string Message)? _topologyNotice;
 
@@ -286,6 +286,7 @@ public sealed class SpaceManager(TimeProvider? time = null)
             kv => (kv.Value.ActiveIndex, kv.Value.ActiveSpaceId, kv.Value.Spaces.Select(s => (s.SpaceId, s.LastFocused, s.Windows.ToList())).ToList()),
             StringComparer.Ordinal),
         TopologyNotice = _topologyNotice,
+        StableIds = new Dictionary<string, string>(_stableIds, StringComparer.Ordinal),
     };
 
     public void RestoreState(StateMemento snap)
@@ -334,134 +335,11 @@ public sealed class SpaceManager(TimeProvider? time = null)
             };
         }
         _topologyNotice = snap.TopologyNotice;
-    }
-
-    public SessionLayoutDto ExportSessionLayout(int sessionId, string? logonLuid = null)
-    {
-        var dto = new SessionLayoutDto
+        _stableIds.Clear();
+        foreach (var (id, stable) in snap.StableIds)
         {
-            Version = 1,
-            SessionId = sessionId,
-            LogonLuid = logonLuid,
-            SavedAtUtc = DateTimeOffset.UtcNow.ToString("O"),
-        };
-        foreach (var (monId, m) in _monitors)
-        {
-            var mDto = new SavedMonitorLayoutDto
-            {
-                MonitorId = monId,
-                ActiveIndex = m.Active,
-            };
-            foreach (var sp in m.Spaces)
-            {
-                var spDto = new SavedSpaceDto { LastFocusedHandle = sp.LastFocused };
-                foreach (var w in sp.Windows)
-                {
-                    spDto.Windows.Add(WindowRefDto.FromRef(w));
-                }
-                mDto.Spaces.Add(spDto);
-            }
-            dto.Monitors.Add(mDto);
+            _stableIds[id] = stable;
         }
-        return dto;
-    }
-
-    /// <summary>
-    /// 前回終了時に保存されたセッションレイアウトを現在の接続モニター・生存ウィンドウへ復元する。
-    /// 非アクティブスペースへ割り当てられたウィンドウは Hide 計画として返し、呼び出し側が先書きジャーナル後に隠蔽する。
-    /// </summary>
-    public WindowPlan ImportSessionLayout(
-        SessionLayoutDto layout,
-        IReadOnlyCollection<string> connectedMonitorIds,
-        IReadOnlyList<VisibleWindow> visible)
-    {
-        var connected = new HashSet<string>(connectedMonitorIds, StringComparer.Ordinal);
-        var visibleByRef = new Dictionary<WindowRef, VisibleWindow>();
-        foreach (var v in visible)
-        {
-            if (connected.Contains(v.MonitorId))
-            {
-                visibleByRef[v.Window] = v;
-            }
-        }
-
-        foreach (var monId in connected)
-        {
-            if (!_monitors.ContainsKey(monId))
-            {
-                _monitors[monId] = NewMonitorState();
-            }
-        }
-
-        var assignedHandles = new HashSet<long>();
-        var hide = new List<WindowRef>();
-        var relocate = new List<WindowRelocation>();
-        long? focus = null;
-
-        foreach (var mDto in layout.Monitors)
-        {
-            if (!connected.Contains(mDto.MonitorId) || mDto.Spaces.Count == 0)
-            {
-                continue;
-            }
-            var m = new MonitorState();
-            for (var i = 0; i < mDto.Spaces.Count; i++)
-            {
-                var spDto = mDto.Spaces[i];
-                var sp = NewSpace();
-                foreach (var wDto in spDto.Windows)
-                {
-                    var wref = wDto.ToRef();
-                    if (wref.Handle <= 0 || assignedHandles.Contains(wref.Handle))
-                    {
-                        continue;
-                    }
-                    if (!visibleByRef.TryGetValue(wref, out var vis))
-                    {
-                        continue;
-                    }
-                    sp.Windows.Add(wref);
-                    assignedHandles.Add(wref.Handle);
-                    if (!string.Equals(vis.MonitorId, mDto.MonitorId, StringComparison.Ordinal))
-                    {
-                        relocate.Add(new WindowRelocation(wref, mDto.MonitorId));
-                    }
-                }
-                if (spDto.LastFocusedHandle.HasValue && sp.Windows.Any(w => w.Handle == spDto.LastFocusedHandle.Value))
-                {
-                    sp.LastFocused = spDto.LastFocusedHandle;
-                }
-                m.Spaces.Add(sp);
-            }
-            m.Active = Math.Clamp(mDto.ActiveIndex, 0, m.Spaces.Count - 1);
-            _monitors[mDto.MonitorId] = m;
-
-            for (var i = 0; i < m.Spaces.Count; i++)
-            {
-                if (i == m.Active)
-                {
-                    focus ??= ChooseFocus(m.Spaces[i]);
-                }
-                else
-                {
-                    foreach (var w in m.Spaces[i].Windows)
-                    {
-                        hide.Add(w);
-                    }
-                }
-            }
-        }
-
-        foreach (var v in visible)
-        {
-            if (connected.Contains(v.MonitorId) && !assignedHandles.Contains(v.Window.Handle))
-            {
-                _monitors[v.MonitorId].ActiveSpace.Windows.Add(v.Window);
-                assignedHandles.Add(v.Window.Handle);
-            }
-        }
-
-        return RecordPlan(new WindowPlan(hide, [], focus, relocate));
     }
 
     public WindowPlan Reconcile(
@@ -470,10 +348,15 @@ public sealed class SpaceManager(TimeProvider? time = null)
         Func<WindowRef, bool> isAlive,
         string? primaryMonitorId = null,
         IEnumerable<long>? keepInPlace = null,
-        bool minimizeHiding = false)
+        bool minimizeHiding = false,
+        IReadOnlyDictionary<string, string>? stableIds = null)
     {
         var keepHandles = keepInPlace is null ? new HashSet<long>() : new HashSet<long>(keepInPlace);
         var currentMonitors = monitorIds.Distinct(StringComparer.Ordinal).ToList();
+        if (stableIds is not null)
+        {
+            RemapRenumberedMonitors(currentMonitors, stableIds);
+        }
         var currentMonitorSet = new HashSet<string>(currentMonitors, StringComparer.Ordinal);
         var hide = new List<WindowRef>();
         var show = new List<WindowRef>();
@@ -789,6 +672,8 @@ public sealed class SpaceManager(TimeProvider? time = null)
             _recentShowEvents.Remove(h);
         }
 
+        PruneStableIds();
+
         var dedupShow = show.Distinct().ToList();
         var showSet = dedupShow.Select(w => w.Handle).ToHashSet();
         var dedupHide = hide.Where(w => !showSet.Contains(w.Handle)).Distinct().ToList();
@@ -797,6 +682,288 @@ public sealed class SpaceManager(TimeProvider? time = null)
             new WindowPlan(dedupHide, dedupShow, null, dedupRelocate),
             skipShowEventHandles: noMinimizeEndShowHandles);
     }
+
+    /// <summary>
+    /// モニター番号（\\.\DISPLAYn）が振り直されても、同じ物理モニターなら統合せずに状態を付け替える。
+    /// 同じ番号を別の物理モニターが使い始めた場合は、旧モニターを別名に退避して切断として扱わせる。
+    /// </summary>
+    private void RemapRenumberedMonitors(IReadOnlyList<string> currentIds, IReadOnlyDictionary<string, string> stableIds)
+    {
+        foreach (var id in currentIds)
+        {
+            if (_stableIds.TryGetValue(id, out var known) &&
+                stableIds.TryGetValue(id, out var now) &&
+                !string.Equals(known, now, StringComparison.OrdinalIgnoreCase) &&
+                (_monitors.ContainsKey(id) || _detachedMonitors.ContainsKey(id)))
+            {
+                RenameMonitor(id, $"{id}#{known}", known);
+            }
+        }
+
+        var currentSet = new HashSet<string>(currentIds, StringComparer.Ordinal);
+        foreach (var (oldId, stable) in _stableIds.ToList())
+        {
+            if (currentSet.Contains(oldId)) continue;
+            var newId = currentIds.FirstOrDefault(id =>
+                !_monitors.ContainsKey(id) &&
+                !_detachedMonitors.ContainsKey(id) &&
+                stableIds.TryGetValue(id, out var s) &&
+                string.Equals(s, stable, StringComparison.OrdinalIgnoreCase));
+            if (newId is not null)
+            {
+                RenameMonitor(oldId, newId, stable);
+            }
+        }
+
+        foreach (var id in currentIds)
+        {
+            if (stableIds.TryGetValue(id, out var s) && !string.IsNullOrEmpty(s))
+            {
+                _stableIds[id] = s;
+            }
+        }
+    }
+
+    private void RenameMonitor(string oldId, string newId, string stableId)
+    {
+        if (_monitors.Remove(oldId, out var state)) _monitors[newId] = state;
+        if (_detachedMonitors.Remove(oldId, out var detached)) _detachedMonitors[newId] = detached;
+        foreach (var m in _monitors.Values)
+        {
+            foreach (var sp in m.Spaces)
+            {
+                if (string.Equals(sp.OriginMonitorId, oldId, StringComparison.Ordinal)) sp.OriginMonitorId = newId;
+            }
+        }
+        foreach (var (h, req) in _relocateRequests.ToList())
+        {
+            if (string.Equals(req.MonitorId, oldId, StringComparison.Ordinal)) _relocateRequests[h] = req with { MonitorId = newId };
+        }
+        _stableIds.Remove(oldId);
+        _stableIds[newId] = stableId;
+    }
+
+    private void PruneStableIds()
+    {
+        var referenced = new HashSet<string>(_monitors.Keys, StringComparer.Ordinal);
+        referenced.UnionWith(_detachedMonitors.Keys);
+        foreach (var m in _monitors.Values)
+        {
+            foreach (var sp in m.Spaces)
+            {
+                if (sp.OriginMonitorId is not null) referenced.Add(sp.OriginMonitorId);
+            }
+        }
+        foreach (var id in _stableIds.Keys.Where(id => !referenced.Contains(id)).ToList())
+        {
+            _stableIds.Remove(id);
+        }
+    }
+
+    /// <summary>
+    /// 記憶したモニター構成を現在の状態へ当てはめる（macOS の Spaces に倣った誘導配置）。
+    /// 記憶にある窓は記憶どおりのモニター・スペースへ戻し、記憶にない窓は同じスペースにいた仲間と一緒に移す。
+    /// 仲間が 1 つも記憶にないスペースはそのまま 1 つのスペースとして末尾に残し、アクティブスペースへは寄せ集めない。
+    /// 空になったスペースは消し、アクティブは記憶の位置に合わせる。
+    /// </summary>
+    public WindowPlan ApplyTopologyLayout(
+        IReadOnlyList<RememberedMonitorLayout> layout,
+        IReadOnlyList<VisibleWindow> visible,
+        Func<WindowRef, bool> isAlive,
+        TopologyApplyMode mode)
+    {
+        var preVisible = new Dictionary<long, bool>();
+        var currentMonitorOf = new Dictionary<long, string>();
+        var tracked = new Dictionary<long, WindowRef>();
+        foreach (var (monId, m) in _monitors)
+        {
+            for (var i = 0; i < m.Spaces.Count; i++)
+            {
+                foreach (var w in m.Spaces[i].Windows)
+                {
+                    preVisible[w.Handle] = i == m.Active;
+                    currentMonitorOf[w.Handle] = monId;
+                    tracked[w.Handle] = w;
+                }
+            }
+        }
+        foreach (var v in visible)
+        {
+            if (tracked.TryGetValue(v.Window.Handle, out var known) && known == v.Window && _monitors.ContainsKey(v.MonitorId))
+            {
+                currentMonitorOf[v.Window.Handle] = v.MonitorId;
+            }
+        }
+
+        var applicable = layout
+            .Where(l => _monitors.ContainsKey(l.MonitorId) && l.Spaces.Count > 0)
+            .GroupBy(l => l.MonitorId, StringComparer.Ordinal)
+            .Select(g => g.First())
+            .ToList();
+        var layoutByMonitor = applicable.ToDictionary(l => l.MonitorId, StringComparer.Ordinal);
+        var destination = new Dictionary<long, (string MonitorId, int SpaceIndex)>();
+        var remembered = new Dictionary<string, List<Space>>(StringComparer.Ordinal);
+        var rememberedHandles = new HashSet<long>();
+        foreach (var l in applicable)
+        {
+            var list = new List<Space>(l.Spaces.Count);
+            for (var si = 0; si < l.Spaces.Count; si++)
+            {
+                var sp = NewSpace();
+                foreach (var w in l.Spaces[si].Windows)
+                {
+                    if (!tracked.TryGetValue(w.Handle, out var cur) || cur != w || destination.ContainsKey(w.Handle) || !isAlive(w))
+                    {
+                        continue;
+                    }
+                    sp.Windows.Add(w);
+                    destination[w.Handle] = (l.MonitorId, si);
+                    rememberedHandles.Add(w.Handle);
+                }
+                if (l.Spaces[si].LastFocused is long lf && sp.Windows.Any(w => w.Handle == lf))
+                {
+                    sp.LastFocused = lf;
+                }
+                list.Add(sp);
+            }
+            remembered[l.MonitorId] = list;
+        }
+
+        var appended = new Dictionary<string, List<Space>>(StringComparer.Ordinal);
+        foreach (var (monId, m) in _monitors)
+        {
+            foreach (var sp in m.Spaces)
+            {
+                var followers = sp.Windows.Where(w => !rememberedHandles.Contains(w.Handle) && isAlive(w)).ToList();
+                if (followers.Count == 0) continue;
+                if (mode == TopologyApplyMode.Startup)
+                {
+                    if (!layoutByMonitor.TryGetValue(monId, out var own)) continue;
+                    var activeIndex = Math.Clamp(own.ActiveIndex, 0, own.Spaces.Count - 1);
+                    remembered[monId][activeIndex].Windows.AddRange(followers);
+                    foreach (var w in followers) destination[w.Handle] = (monId, activeIndex);
+                    continue;
+                }
+                var mates = sp.Windows.Where(w => rememberedHandles.Contains(w.Handle)).ToList();
+                if (mates.Count == 0)
+                {
+                    if (!layoutByMonitor.ContainsKey(monId)) continue;
+                    var focused = sp.LastFocused is long lf && followers.Any(w => w.Handle == lf) ? sp.LastFocused : null;
+                    if (!appended.TryGetValue(monId, out var extra)) appended[monId] = extra = [];
+                    extra.Add(NewSpace(followers, focused, spaceId: sp.SpaceId));
+                    foreach (var w in followers) destination[w.Handle] = (monId, -1);
+                    continue;
+                }
+                var target = ChooseMateDestination(sp, mates, destination, layoutByMonitor);
+                var dst = remembered[target.MonitorId][target.SpaceIndex];
+                foreach (var w in followers)
+                {
+                    dst.Windows.Add(w);
+                    destination[w.Handle] = target;
+                }
+            }
+        }
+
+        foreach (var (monId, m) in _monitors.ToList())
+        {
+            var spaces = new List<Space>();
+            int? active = null;
+            if (layoutByMonitor.TryGetValue(monId, out var l))
+            {
+                var list = remembered[monId];
+                for (var si = 0; si < list.Count; si++)
+                {
+                    var becameEmpty = list[si].Windows.Count == 0 && l.Spaces[si].Windows.Count > 0;
+                    if (becameEmpty) continue;
+                    if (si == l.ActiveIndex) active = spaces.Count;
+                    spaces.Add(list[si]);
+                }
+                if (appended.TryGetValue(monId, out var extra)) spaces.AddRange(extra);
+                active ??= Math.Clamp(l.ActiveIndex, 0, Math.Max(0, spaces.Count - 1));
+            }
+            else
+            {
+                var oldActiveSpace = m.Spaces[Math.Clamp(m.Active, 0, m.Spaces.Count - 1)];
+                foreach (var sp in m.Spaces)
+                {
+                    var hadWindows = sp.Windows.Count > 0;
+                    sp.Windows.RemoveAll(w => destination.ContainsKey(w.Handle));
+                    if (hadWindows && sp.Windows.Count == 0) continue;
+                    if (sp.LastFocused is long lf && !sp.Windows.Any(w => w.Handle == lf)) sp.LastFocused = null;
+                    if (ReferenceEquals(sp, oldActiveSpace)) active = spaces.Count;
+                    spaces.Add(sp);
+                }
+                active ??= Math.Clamp(m.Active, 0, Math.Max(0, spaces.Count - 1));
+            }
+            if (spaces.Count == 0)
+            {
+                spaces.Add(NewSpace());
+                active = 0;
+            }
+            foreach (var sp in spaces) sp.OriginMonitorId = null;
+            m.Spaces = spaces;
+            m.Active = Math.Clamp(active ?? 0, 0, spaces.Count - 1);
+        }
+        _detachedMonitors.Clear();
+        _topologyNotice = null;
+
+        var hide = new List<WindowRef>();
+        var show = new List<WindowRef>();
+        var relocate = new List<WindowRelocation>();
+        foreach (var (monId, m) in _monitors)
+        {
+            for (var i = 0; i < m.Spaces.Count; i++)
+            {
+                var nowVisible = i == m.Active;
+                foreach (var w in m.Spaces[i].Windows)
+                {
+                    if (!isAlive(w)) continue;
+                    var wasVisible = preVisible.GetValueOrDefault(w.Handle, false);
+                    if (wasVisible && !nowVisible) hide.Add(w);
+                    else if (!wasVisible && nowVisible) show.Add(w);
+
+                    var moves = !string.Equals(currentMonitorOf.GetValueOrDefault(w.Handle), monId, StringComparison.Ordinal);
+                    if (moves || (mode == TopologyApplyMode.DisplayChange && rememberedHandles.Contains(w.Handle)))
+                    {
+                        relocate.Add(new WindowRelocation(w, monId));
+                    }
+                }
+            }
+        }
+
+        long? focus = null;
+        foreach (var l in applicable)
+        {
+            focus = ChooseFocus(_monitors[l.MonitorId].ActiveSpace);
+            if (focus is not null) break;
+        }
+        return RecordPlan(new WindowPlan(hide, show, focus, relocate));
+    }
+
+    private static (string MonitorId, int SpaceIndex) ChooseMateDestination(
+        Space space,
+        IReadOnlyList<WindowRef> mates,
+        IReadOnlyDictionary<long, (string MonitorId, int SpaceIndex)> destination,
+        IReadOnlyDictionary<string, RememberedMonitorLayout> layoutByMonitor)
+    {
+        if (space.LastFocused is long lf && destination.TryGetValue(lf, out var focused) && focused.SpaceIndex >= 0)
+        {
+            return focused;
+        }
+        var groups = mates
+            .Select(w => destination[w.Handle])
+            .GroupBy(d => d)
+            .Select(g => (Target: g.Key, Count: g.Count()))
+            .ToList();
+        var best = groups.Max(g => g.Count);
+        var candidates = groups.Where(g => g.Count == best).Select(g => g.Target).ToList();
+        foreach (var c in candidates)
+        {
+            if (layoutByMonitor.TryGetValue(c.MonitorId, out var l) && l.ActiveIndex == c.SpaceIndex) return c;
+        }
+        return candidates[0];
+    }
+
 
     private int RestoreReconnectedMonitor(
         string monitorId,
