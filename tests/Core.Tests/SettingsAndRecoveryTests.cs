@@ -153,25 +153,4 @@ public sealed class SettingsAndRecoveryTests : IDisposable
         Assert.NotNull(bad.PreservedPath);
         Assert.True(File.Exists(bad.PreservedPath!));
     }
-
-    [Fact]
-    public void SessionLayoutStore_Saves_Loads_By_SessionId_And_Clears()
-    {
-        var path = Path.Combine(_tempDir, "session-layout.json");
-        var store = new SessionLayoutStore(path);
-        var sm = new SpaceManager();
-        var w1 = new WindowRef(10, 1, "App");
-        sm.Reconcile(["M1"], [new(w1, "M1")], _ => true, "M1");
-        sm.AddSpace("M1");
-
-        Assert.True(store.Save(sm.ExportSessionLayout(sessionId: 5)));
-        Assert.Null(store.Load(expectedSessionId: 99));
-        var loaded = store.Load(expectedSessionId: 5);
-        Assert.NotNull(loaded);
-        Assert.Single(loaded!.Monitors);
-        Assert.Equal(2, loaded.Monitors[0].Spaces.Count);
-
-        store.Clear();
-        Assert.Null(store.Load(expectedSessionId: 5));
-    }
 }

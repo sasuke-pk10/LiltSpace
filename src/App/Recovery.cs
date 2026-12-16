@@ -46,7 +46,8 @@ public static class CrashRecovery
         }
     }
 
-    public static int RunWatchdog(int parentPid, string journalPath, FileLog? log = null)
+    /// <param name="sessionLayoutPath">本体が正常終了せずに消えたとき、配置の記憶を残さないよう消すファイル。</param>
+    public static int RunWatchdog(int parentPid, string journalPath, FileLog? log = null, string? sessionLayoutPath = null)
     {
         if (parentPid <= 0)
         {
@@ -71,6 +72,11 @@ public static class CrashRecovery
             return 0;
         }
 
+        // 正常終了なら本体がこの監視プロセスを先に終了させるため、ここに来たのは異常終了のとき
+        if (sessionLayoutPath is not null)
+        {
+            try { new SessionLayoutStore(sessionLayoutPath).Clear(); } catch { }
+        }
         var outcome = RestoreFromJournalDetailed(journalPath, log, sourceLabel: "監視プロセス");
         if (outcome.RestoredCount > 0)
         {

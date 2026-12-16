@@ -761,7 +761,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public bool IsWindowMinimized(long hwnd) => _windowControl.IsMinimized(hwnd);
     public bool IsWindowZoomed(long hwnd) => _windowControl.IsZoomed(hwnd);
 
-    public bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode)
+    public bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode, bool? maximized)
     {
         if (hideMode is null && _hider.IsParked(window))
         {
@@ -781,9 +781,9 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
                 return true;
             }
             // パーク失敗後の最小化フォールバック（_parkFallback）時は最小化維持のまま移設する
-            return _windowControl.MoveWindowToMonitor(window, targetMonitor, savedRect, AppSettings.HideModeMinimize);
+            return _windowControl.MoveWindowToMonitor(window, targetMonitor, savedRect, AppSettings.HideModeMinimize, maximized);
         }
-        return _windowControl.MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode);
+        return _windowControl.MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode, maximized);
     }
 
     public long GetForegroundWindow() => _windowControl.Foreground();
@@ -836,8 +836,8 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         IEnumerable<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null) =>
-        _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, settleMs);
+        SlideLanding? landing = null) =>
+        _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, landing);
 
     public void CancelSpaceTransition() => _slide.Cancel();
 
@@ -945,11 +945,6 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public void OpenFolder(string directory)
     {
         try { Win32WindowControl.OpenFolderInExplorer(directory); } catch { }
-    }
-
-    public void RevealInExplorer(string filePath)
-    {
-        try { Win32WindowControl.RevealInExplorer(filePath); } catch { }
     }
 
     public void RequestQuit()
@@ -1193,6 +1188,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
             if (msg == NativeMethods.WM_DISPLAYCHANGE)
             {
+                _monitors.InvalidateStableIds();
                 RefreshTaskbarRects();
                 OnDisplayChange?.Invoke();
                 return 0;

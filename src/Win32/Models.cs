@@ -9,17 +9,29 @@ public readonly record struct PixelRect(int Left, int Top, int Right, int Bottom
     public int Height => Math.Max(0, Bottom - Top);
 }
 
+/// <param name="Id">実行時のモニター名（\\.\DISPLAYn）。抜き差しで振り直されることがある。</param>
+/// <param name="StableId">物理モニターを指す安定 ID（モニターのデバイスパス）。取れないときは null。</param>
 public sealed record MonitorInfo(
     string Id,
     PixelRect Bounds,
     PixelRect WorkArea,
     bool IsPrimary = false,
-    double DpiScale = 1.0);
+    double DpiScale = 1.0,
+    string? StableId = null)
+{
+    public string StableKey => string.IsNullOrWhiteSpace(StableId) ? Id : StableId;
+}
 
 public sealed record PreCaptureTarget(
     MonitorInfo Monitor,
     int SpaceId,
     IReadOnlyList<long> WindowHandles);
+
+/// <summary>切替で表示した窓のうち、撮影前に着地を待つ窓と、最小化からの復帰を含むか。</summary>
+public sealed record SlideLanding(
+    IReadOnlyList<long> WindowHandles,
+    bool RestoresMinimized,
+    Action<IReadOnlyList<long>>? OnTimedOut = null);
 
 public static class TransitionTimings
 {
@@ -76,7 +88,10 @@ public interface IPlatformAdapter
     bool IsWindowZoomed(long hwnd) => false;
     bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect = null) =>
         MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode: null);
-    bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode);
+    bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode) =>
+        MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode, maximized: null);
+    /// <param name="maximized">記憶した最大化状態。null なら現在の状態を保つ。</param>
+    bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode, bool? maximized);
     long GetForegroundWindow();
     bool TryActivateWindow(long hwnd, bool restoreMinimized = true, bool behindOverlay = false);
     bool LockForeground(bool locked) => false;
@@ -96,7 +111,7 @@ public interface IPlatformAdapter
         IEnumerable<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null);
+        SlideLanding? landing = null);
     void CancelSpaceTransition();
     string LastTransitionBeginSource => "live_screen";
     bool IsPreCoverActive => false;
@@ -131,7 +146,6 @@ public interface IPlatformAdapter
     void NotifyTray(string title, string text, bool warning = false);
     void ShowMessageBox(string title, string text, bool warning = false);
     void OpenFolder(string directory);
-    void RevealInExplorer(string filePath) => OpenFolder(Path.GetDirectoryName(filePath) ?? filePath);
     void PostUiAction(Action action) => action();
     void RequestQuit();
 }

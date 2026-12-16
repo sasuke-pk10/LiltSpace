@@ -68,12 +68,13 @@ public static unsafe class NativeMethods
     public const uint SHCNE_ASSOCCHANGED = 0x08000000;
     public const uint SHCNF_IDLIST = 0x0000;
     public const uint SHCNF_PATHW = 0x0005;
-    public const int DashStyleDash = 1;
     public const uint DWM_TNP_RECTDESTINATION = 0x00000001;
     public const uint DWM_TNP_OPACITY = 0x00000004;
     public const uint DWM_TNP_VISIBLE = 0x00000008;
     public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+    public const uint MONITOR_DEFAULTTONULL = 0;
+    public const int FlushIntentionSync = 1;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
     public const uint MOD_NOREPEAT = 0x4000;
 
@@ -139,6 +140,9 @@ public static unsafe class NativeMethods
     public const int IDC_HAND = 32649;
     public const int IDI_APPLICATION = 32512;
     public const int SM_CXSMICON = 49;
+    public const int SM_CXICON = 11;
+    public const int GCLP_HICON = -14;
+    public const int GCLP_HICONSM = -34;
 
     public const uint NIM_ADD = 0x00000000;
     public const uint NIM_MODIFY = 0x00000001;
@@ -447,6 +451,9 @@ public static unsafe class NativeMethods
     [DllImport("user32.dll")] public static extern nint SetCursor(nint hCursor);
     [DllImport("user32.dll")] public static extern nint CreateIconIndirect(ref ICONINFO piconinfo);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(nint hIcon);
+    [DllImport("user32.dll")] public static extern nint SetClassLongPtrW(nint hWnd, int nIndex, nint dwNewLong);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
+    [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll")] public static extern nint SetCapture(nint hwnd);
     [DllImport("user32.dll")] public static extern bool ReleaseCapture();
@@ -486,6 +493,98 @@ public static unsafe class NativeMethods
         public uint LowPart;
         public int HighPart;
     }
+
+    public const uint QDC_ONLY_ACTIVE_PATHS = 0x00000002;
+    public const uint DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME = 1;
+    public const uint DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME = 2;
+    public const uint EDD_GET_DEVICE_INTERFACE_NAME = 0x00000001;
+    public const uint DISPLAY_DEVICE_ACTIVE = 0x00000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_PATH_SOURCE_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_PATH_TARGET_INFO
+    {
+        public LUID adapterId;
+        public uint id;
+        public uint modeInfoIdx;
+        public uint outputTechnology;
+        public uint rotation;
+        public uint scaling;
+        public uint refreshRateNumerator;
+        public uint refreshRateDenominator;
+        public uint scanLineOrdering;
+        public int targetAvailable;
+        public uint statusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_PATH_INFO
+    {
+        public DISPLAYCONFIG_PATH_SOURCE_INFO sourceInfo;
+        public DISPLAYCONFIG_PATH_TARGET_INFO targetInfo;
+        public uint flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Size = 64)]
+    public struct DISPLAYCONFIG_MODE_INFO
+    {
+        public uint infoType;
+        public uint id;
+        public LUID adapterId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_DEVICE_INFO_HEADER
+    {
+        public uint type;
+        public uint size;
+        public LUID adapterId;
+        public uint id;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_SOURCE_DEVICE_NAME
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public fixed char viewGdiDeviceName[32];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAYCONFIG_TARGET_DEVICE_NAME
+    {
+        public DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+        public uint flags;
+        public uint outputTechnology;
+        public ushort edidManufactureId;
+        public ushort edidProductCodeId;
+        public uint connectorInstance;
+        public fixed char monitorFriendlyDeviceName[64];
+        public fixed char monitorDevicePath[128];
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct DISPLAY_DEVICEW
+    {
+        public uint cb;
+        public fixed char DeviceName[32];
+        public fixed char DeviceString[128];
+        public uint StateFlags;
+        public fixed char DeviceID[128];
+        public fixed char DeviceKey[128];
+    }
+
+    [DllImport("user32.dll")] public static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+    [DllImport("user32.dll")] public static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, DISPLAYCONFIG_PATH_INFO* pathArray, ref uint numModeInfoArrayElements, DISPLAYCONFIG_MODE_INFO* modeInfoArray, nint currentTopologyId);
+    [DllImport("user32.dll")] public static extern int DisplayConfigGetDeviceInfo(DISPLAYCONFIG_DEVICE_INFO_HEADER* requestPacket);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)] public static extern bool EnumDisplayDevicesW(string? lpDevice, uint iDevNum, DISPLAY_DEVICEW* lpDisplayDevice, uint dwFlags);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct TOKEN_STATISTICS
@@ -578,10 +677,10 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipDeleteBrush(nint brush);
     [DllImport("gdiplus.dll")] public static extern int GdipCreatePen1(uint color, float width, int unit, out nint pen);
     [DllImport("gdiplus.dll")] public static extern int GdipDeletePen(nint pen);
-    [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashStyle(nint pen, int dashStyle);
-    [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashPattern(nint pen, float* dashArray, int count);
+    [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashArray(nint pen, float* dashArray, int count);
     [DllImport("gdiplus.dll")] public static extern int GdipFillPath(nint graphics, nint brush, nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawPath(nint graphics, nint pen, nint path);
+    [DllImport("gdiplus.dll")] public static extern int GdipFlush(nint graphics, int intention);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawLine(nint graphics, nint pen, float x1, float y1, float x2, float y2);
     [DllImport("gdiplus.dll", CharSet = CharSet.Unicode)] public static extern int GdipCreateFontFamilyFromName(string name, nint fontCollection, out nint fontFamily);
     [DllImport("gdiplus.dll")] public static extern int GdipGetGenericFontFamilySansSerif(out nint fontFamily);

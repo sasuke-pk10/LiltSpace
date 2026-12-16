@@ -245,9 +245,8 @@ public static class WindowsInstaller
     /// <summary>
     /// スタートメニューの LiltSpace.lnk を管理する。
     /// 通常起動時は MSI インストール先から実行中（または既存 .lnk あり）の場合のみ同期し、ポータブル試用時の無断作成を防ぐ。
-    /// forceCreate=true（ユーザーが「ショートカットの場所を開く」を押した時）は未作成でも作成する。
     /// </summary>
-    public static bool EnsureStartMenuShortcut(string themeId, FileLog? log = null, bool forceCreate = false)
+    public static bool EnsureStartMenuShortcut(string themeId, FileLog? log = null)
     {
         var themedIco = AppIconRenderer.WriteThemeIcons(AppPaths.DataDir, themeId);
         if (PackageIdentity.IsPackaged)
@@ -266,7 +265,7 @@ public static class WindowsInstaller
             return true;
         }
 
-        if (!forceCreate && !IsRunningFromInstallDir())
+        if (!IsRunningFromInstallDir())
         {
             return false;
         }
@@ -286,43 +285,6 @@ public static class WindowsInstaller
             relaunchCommand: $"\"{exe}\" --settings",
             relaunchDisplayName: AppDisplayName,
             onLog: msg => log?.Warn(msg));
-    }
-
-    public static (bool Ok, string Message) RevealStartMenuShortcut(string themeId, FileLog? log = null)
-    {
-        if (PackageIdentity.IsPackaged)
-        {
-            try
-            {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = "explorer.exe",
-                    Arguments = "shell:AppsFolder",
-                    UseShellExecute = true,
-                });
-                return (true, "アプリ一覧を開きました（LiltSpace を右クリック → タスクバーにピン留め）");
-            }
-            catch (Exception ex)
-            {
-                log?.Warn($"アプリ一覧の表示に失敗しました: {ex.Message}");
-                return (false, "アプリ一覧を開けませんでした");
-            }
-        }
-
-        if (!EnsureStartMenuShortcut(themeId, log, forceCreate: true) || !File.Exists(AppPaths.StartMenuShortcutPath))
-        {
-            return (false, "スタートメニューショートカットを作成できませんでした");
-        }
-        try
-        {
-            Win32WindowControl.RevealInExplorer(AppPaths.StartMenuShortcutPath);
-            return (true, "エクスプローラーでショートカットを表示しました（右クリック → タスクバーにピン留め）");
-        }
-        catch (Exception ex)
-        {
-            log?.Warn($"ショートカット表示に失敗しました: {ex.Message}");
-            return (false, "エクスプローラーを開けませんでした");
-        }
     }
 
     /// <summary>稼働中の LiltSpace へ設定画面を前面表示するようシグナルを送る（タスクバーアイコン再クリック用）。</summary>

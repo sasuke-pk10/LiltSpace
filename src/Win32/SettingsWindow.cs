@@ -14,7 +14,6 @@ public sealed class SettingsWindowCallbacks
     public Action? OnResetHotkeys { get; set; }
     public Action? OnOpenSettingsFolder { get; set; }
     public Action? OnRestartApp { get; set; }
-    public Action? OnRevealStartMenuShortcut { get; set; }
 }
 
 public sealed record SettingsThemeCard(string ThemeId, string DisplayName, LayoutRect Rect);
@@ -35,8 +34,6 @@ public sealed record SettingsWindowLayout(
     LayoutRect MonitorActivePillRect,
     LayoutRect HideModeMinimizePillRect,
     LayoutRect HideModeHidePillRect,
-    LayoutRect PinRowRect,
-    LayoutRect PinShortcutBtnRect,
     LayoutRect HotkeyTitleRect,
     IReadOnlyList<SettingsHotkeyRow> HotkeyRows,
     LayoutRect StatusRect,
@@ -98,14 +95,14 @@ public static class SettingsWindowCalculator
         }
         var themeBottom = themeCards.Count > 0 ? themeCards.Max(tc => tc.Rect.Bottom) : themeTop;
 
-        // セクション 2: 一般（Windows 11 設定アプリ風の 5 枚スタックカード）
+        // セクション 2: 一般（Windows 11 設定アプリ風の 4 枚スタックカード）
         var generalTitleRect = new LayoutRect(padX, themeBottom + Px(14, s), contentW, titleH);
         var cardH = Px(52, s);
         var cardGap = Px(2, s);
         var innerPad = Px(16, s);
-        var cards = new List<LayoutRect>(5);
+        var cards = new List<LayoutRect>(4);
         var cy = generalTitleRect.Bottom + titleGap;
-        for (var i = 0; i < 5; i++)
+        for (var i = 0; i < 4; i++)
         {
             cards.Add(new LayoutRect(padX, cy, contentW, cardH));
             cy += cardH + cardGap;
@@ -114,7 +111,6 @@ public static class SettingsWindowCalculator
         var restoreCard = cards[1];
         var monitorCard = cards[2];
         var hideCard = cards[3];
-        var pinRow = cards[4];
 
         var toggleW = Px(40, s);
         var toggleH = Px(20, s);
@@ -136,11 +132,8 @@ public static class SettingsWindowCalculator
         var hidePill = new LayoutRect(padX + contentW - innerPad - hidePillW, hidePillY, hidePillW, pillH);
         var minimizePill = new LayoutRect(hidePill.X - pillGap - minimizePillW, hidePillY, minimizePillW, pillH);
 
-        var pinBtnW = Px(196, s);
-        var pinBtn = new LayoutRect(padX + contentW - innerPad - pinBtnW, pinRow.Y + (cardH - pillH) / 2, pinBtnW, pillH);
-
         // セクション 3: ショートカットキー（1 枚のカードに区切り線で並べる）
-        var hotkeyTitleRect = new LayoutRect(padX, pinRow.Bottom + Px(14, s), contentW, titleH);
+        var hotkeyTitleRect = new LayoutRect(padX, hideCard.Bottom + Px(14, s), contentW, titleH);
         var hkTop = hotkeyTitleRect.Bottom + titleGap;
         var hkRowH = Px(34, s);
         var hkPillW = Px(188, s);
@@ -170,7 +163,7 @@ public static class SettingsWindowCalculator
             w, h, s, headerRect, themeTitleRect, themeCards,
             generalTitleRect, cards,
             startupToggle, restoreToggle, cursorPill, activePill,
-            minimizePill, hidePill, pinRow, pinBtn,
+            minimizePill, hidePill,
             hotkeyTitleRect, hkRows, statusRect,
             resetBtn, folderBtn, restartBtn, closeBtn);
     }
@@ -207,7 +200,6 @@ public static class SettingsWindowCalculator
         if (layout.MonitorActivePillRect.Contains(x, y)) return new SettingsHit("monitor_mode", AppSettings.MonitorModeActiveWindow);
         if (layout.HideModeMinimizePillRect.Contains(x, y)) return new SettingsHit("hide_mode", AppSettings.HideModeMinimize);
         if (layout.HideModeHidePillRect.Contains(x, y)) return new SettingsHit("hide_mode", AppSettings.HideModeHide);
-        if (layout.PinShortcutBtnRect.Contains(x, y)) return new SettingsHit("pin_shortcut");
         foreach (var hr in layout.HotkeyRows)
         {
             if (hr.PillRect.Contains(x, y)) return new SettingsHit("hotkey", "", hr.Action);
@@ -223,7 +215,7 @@ public static class SettingsWindowCalculator
 /// <summary>
 /// Windows 11 ダーク Fluent 調ネイティブ Win32 + GDI+ 設定ウィンドウ（Python v1.4.1 完全準拠）。
 /// DWM ダークタイトルバー（#202020）・AUMID/Relaunch* ピン留め対応・3×2 テーマカード・
-/// 5 枚スタックカード・ショートカット変更・自動作業領域縮小を備える。
+/// 4 枚スタックカード・ショートカット変更・自動作業領域縮小を備える。
 /// </summary>
 public sealed class Win32SettingsWindow : IDisposable
 {
@@ -235,7 +227,8 @@ public sealed class Win32SettingsWindow : IDisposable
     private bool _gdipStarted;
     private bool _classRegistered;
     private nint _hwnd;
-    private nint _windowIcon;
+    private nint _windowIconSmall;
+    private nint _windowIconBig;
 
     private (string Aumid, string RelaunchCommand, string DisplayName, string? IconResource)? _appIdentity;
     private bool _identityApplied;
@@ -395,7 +388,9 @@ public sealed class Win32SettingsWindow : IDisposable
         _appIdentity = (cur.Aumid, cur.RelaunchCommand, cur.DisplayName, icon);
         if (apply && _hwnd != 0)
         {
-            ApplyAppIdentity();
+            // AUMID まで書き直してすぐボタンを作り直すと、タスクバーが古いアイコンのまま残る（実機で確認）。
+            if (!_identityApplied || !ShellLinkHelper.UpdateWindowRelaunchIcon(_hwnd, icon)) ApplyAppIdentity();
+            ShellLinkHelper.RecreateTaskbarButton(_hwnd);
         }
     }
 
@@ -474,12 +469,31 @@ public sealed class Win32SettingsWindow : IDisposable
     private void UpdateWindowIcon(string themeId)
     {
         if (_hwnd == 0) return;
-        var next = AppIconRenderer.CreateWin32HIcon(32, themeId);
-        if (next == 0) return;
-        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_SMALL, next);
-        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_BIG, next);
-        if (_windowIcon != 0) NativeMethods.DestroyIcon(_windowIcon);
-        _windowIcon = next;
+        var dpi = NativeMethods.GetDpiForWindow(_hwnd);
+        if (dpi == 0) dpi = 96;
+        var smallSize = Math.Clamp(NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXSMICON, dpi), 16, 64);
+        var bigSize = Math.Clamp(NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXICON, dpi), 32, 128);
+        var nextSmall = AppIconRenderer.CreateWin32HIcon(smallSize, themeId);
+        var nextBig = AppIconRenderer.CreateWin32HIcon(bigSize, themeId);
+        if (nextSmall == 0 || nextBig == 0)
+        {
+            if (nextSmall != 0) NativeMethods.DestroyIcon(nextSmall);
+            if (nextBig != 0) NativeMethods.DestroyIcon(nextBig);
+            return;
+        }
+        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_SMALL, nextSmall);
+        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_BIG, nextBig);
+        NativeMethods.SetClassLongPtrW(_hwnd, NativeMethods.GCLP_HICONSM, nextSmall);
+        NativeMethods.SetClassLongPtrW(_hwnd, NativeMethods.GCLP_HICON, nextBig);
+        DestroyWindowIcons();
+        _windowIconSmall = nextSmall;
+        _windowIconBig = nextBig;
+    }
+
+    private void DestroyWindowIcons()
+    {
+        if (_windowIconSmall != 0) { NativeMethods.DestroyIcon(_windowIconSmall); _windowIconSmall = 0; }
+        if (_windowIconBig != 0) { NativeMethods.DestroyIcon(_windowIconBig); _windowIconBig = 0; }
     }
 
     private void Redraw()
@@ -571,7 +585,7 @@ public sealed class Win32SettingsWindow : IDisposable
                 GdiPlusHelper.DrawText(g, fam, tc.DisplayName, textRect, 11.2f * s, selected ? primary : secondary, bold: selected);
             }
 
-            // セクション 2: 一般（5 枚スタックカード）
+            // セクション 2: 一般（4 枚スタックカード）
             Heading("一般", l.GeneralTitleRect);
             foreach (var card in l.GeneralCards)
             {
@@ -581,12 +595,11 @@ public sealed class Win32SettingsWindow : IDisposable
             var restoreCard = l.GeneralCards[1];
             var monitorCard = l.GeneralCards[2];
             var hideCard = l.GeneralCards[3];
-            var pinCard = l.GeneralCards[4];
 
             CardText(startupCard, "Windows 起動時に自動で開始", "サインインすると LiltSpace を常駐させます", l.StartupToggleRect.X);
             DrawToggleSwitch(g, l.StartupToggleRect, _startupEnabled, _hover.Kind == "startup", theme);
 
-            CardText(restoreCard, "前回のスペース構成を復元", "再起動後もウィンドウを元のスペースへ戻します", l.RestoreToggleRect.X);
+            CardText(restoreCard, "終了後もスペース構成を記憶", "同じサインイン中にアプリを開き直すと戻します", l.RestoreToggleRect.X);
             DrawToggleSwitch(g, l.RestoreToggleRect, _settings.RestoreLayoutOnRestart, _hover.Kind == "restore", theme);
 
             CardText(monitorCard, "切り替えの対象モニター", "ショートカットで操作するモニターの決め方", l.MonitorCursorPillRect.X);
@@ -602,9 +615,6 @@ public sealed class Win32SettingsWindow : IDisposable
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeMinimize, theme, s);
             DrawSegmentPill(g, fam, l.HideModeHidePillRect, "タスクバーからも隠す", !isMinimizeMode,
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeHide, theme, s);
-
-            CardText(pinCard, "タスクバーにピン留め", "この画面のタスクバーボタンを右クリック → ピン留め", l.PinShortcutBtnRect.X);
-            DrawButton(g, fam, l.PinShortcutBtnRect, "ショートカットの場所を開く", primary: false, _hover.Kind == "pin_shortcut", theme, s);
 
             // セクション 3: ショートカットキー
             Heading("ショートカットキー", l.HotkeyTitleRect);
@@ -910,9 +920,6 @@ public sealed class Win32SettingsWindow : IDisposable
                 _statusIsError = false;
                 Redraw();
                 break;
-            case "pin_shortcut":
-                Callbacks.OnRevealStartMenuShortcut?.Invoke();
-                break;
             case "hotkey":
                 _capturingAction = _capturingAction == hit.Action ? null : hit.Action;
                 _statusMessage = _capturingAction is not null ? "割り当てたいショートカットキーを押してください（Esc でキャンセル）" : "";
@@ -1008,7 +1015,7 @@ public sealed class Win32SettingsWindow : IDisposable
             NativeMethods.DestroyWindow(_hwnd);
             _hwnd = 0;
         }
-        if (_windowIcon != 0) { NativeMethods.DestroyIcon(_windowIcon); _windowIcon = 0; }
+        DestroyWindowIcons();
         if (_classRegistered) { NativeMethods.UnregisterClassW(_className, NativeMethods.GetModuleHandleW(null)); _classRegistered = false; }
         if (_gdipStarted) { NativeMethods.GdiplusShutdown(_gdipToken); _gdipStarted = false; }
     }

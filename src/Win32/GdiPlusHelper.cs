@@ -81,8 +81,7 @@ internal static class GdiPlusHelper
                     float* pattern = stackalloc float[2];
                     pattern[0] = 4.0f;
                     pattern[1] = 3.0f;
-                    NativeMethods.GdipSetPenDashStyle(pen, NativeMethods.DashStyleDash);
-                    NativeMethods.GdipSetPenDashPattern(pen, pattern, 2);
+                    NativeMethods.GdipSetPenDashArray(pen, pattern, 2);
                     NativeMethods.GdipDrawPath(graphics, pen, path);
                 }
             }
