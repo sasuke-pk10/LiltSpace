@@ -25,6 +25,7 @@
   <ItemGroup>
     <Compile Include="../../src/Win32/NativeMethods.cs" Link="Win32/NativeMethods.cs" />
     <Compile Include="../../src/Win32/Models.cs" Link="Win32/Models.cs" />
+    <Compile Include="../../src/Win32/SlideCaptureGate.cs" Link="Win32/SlideCaptureGate.cs" />
     <Compile Include="../../src/Win32/Parking.cs" Link="Win32/Parking.cs" />
     <Compile Include="../../src/Win32/ShellLink.cs" Link="Win32/ShellLink.cs" />
     <Compile Include="../../src/Win32/Win32PlatformCore.cs" Link="Win32/Win32PlatformCore.cs" />

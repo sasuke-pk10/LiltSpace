@@ -401,9 +401,11 @@ public sealed class Win32SlideTransition : IDisposable
         bool preferCachedSource = false)
     {
         var interruptedSameMon = _active && string.Equals(_activeMonitorId, monitor.Id, StringComparison.Ordinal);
-        Cancel();
+        // 同一モニターの連続切替では表示中のフレームを残したまま作り直す（隠すと素のデスクトップが 1 フレーム見える）
+        Stop(hideWindow: !interruptedSameMon);
         if (_hwnd == 0 || monitor.WorkArea.Width <= 0 || monitor.WorkArea.Height <= 0)
         {
+            Cancel();
             CancelPreCover(keepCapture: false);
             return false;
         }
@@ -469,6 +471,7 @@ public sealed class Win32SlideTransition : IDisposable
             buf = CaptureScreen(monitor.WorkArea);
             if (buf is null)
             {
+                Cancel();
                 CancelPreCover(keepCapture: false);
                 return false;
             }
@@ -502,6 +505,8 @@ public sealed class Win32SlideTransition : IDisposable
             _workArea.Left, _workArea.Top, _workArea.Width, _workArea.Height,
             NativeMethods.SWP_SHOWWINDOW | NativeMethods.SWP_NOACTIVATE);
         BlitToWindow(_oldBuf.Dc, 0, 0, _workArea.Width);
+        // 旧画面が合成されるまで待ってから呼び出し元に旧窓を退避させる
+        NativeMethods.DwmFlush();
 
         // スライド旧画面を出し終えた直後に先行カバーを外す（1 フレームも素の画面を見せない）
         CancelPreCover(keepCapture: true);
@@ -516,7 +521,8 @@ public sealed class Win32SlideTransition : IDisposable
         IReadOnlyList<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null)
+        int? settleMs = null,
+        SlideLanding? landing = null)
     {
         _onPanStarted = onPanStarted;
         _onFinished = onFinished;
@@ -544,14 +550,58 @@ public sealed class Win32SlideTransition : IDisposable
         {
             var handlesCopy = targetWindowHandles ?? [];
             var effectiveSettle = settleMs ?? (handlesCopy.Count == 0 ? EmptyCaptureSettleMs : CaptureSettleMs);
-            _scheduler.SetOnce(TimerFailsafe, effectiveSettle + DurationMs + 350, Cancel);
-            _scheduler.SetOnce(TimerCapture, effectiveSettle, () => CaptureNewAndStart(gap, monitorId, targetSpaceId, handlesCopy));
+            if (landing is null)
+            {
+                _scheduler.SetOnce(TimerFailsafe, effectiveSettle + DurationMs + 350, Cancel);
+                _scheduler.SetOnce(TimerCapture, effectiveSettle, () => CaptureNewAndStart(gap, monitorId, targetSpaceId, handlesCopy));
+            }
+            else
+            {
+                var gate = new SlideCaptureGate(effectiveSettle, landing.RestoresMinimized);
+                var startedAt = Stopwatch.GetTimestamp();
+                _scheduler.SetOnce(TimerFailsafe, SlideCaptureGate.MaxWaitMs + DurationMs + 350, Cancel);
+                _scheduler.SetOnce(TimerCapture, SlideCaptureGate.PollIntervalMs,
+                    () => PollLandingThenCapture(gate, startedAt, landing, gap, monitorId, targetSpaceId, handlesCopy));
+            }
         }
         else
         {
             StartPanLoop(dualMode: false);
         }
     }
+
+    private void PollLandingThenCapture(
+        SlideCaptureGate gate, long startedAt, SlideLanding landing,
+        int gap, string monitorId, int targetSpaceId, IReadOnlyList<long> targetHandles)
+    {
+        if (!_active || _oldBuf is null) return;
+        var elapsedMs = (Stopwatch.GetTimestamp() - startedAt) * 1000.0 / Stopwatch.Frequency;
+        var targetMonitor = TargetMonitorHandle();
+        var notLanded = landing.WindowHandles.Where(h => !HasLanded((nint)h, targetMonitor)).ToList();
+        switch (gate.Evaluate(elapsedMs, notLanded.Count == 0))
+        {
+            case SlideCaptureDecision.Wait:
+                _scheduler.SetOnce(TimerCapture, SlideCaptureGate.PollIntervalMs,
+                    () => PollLandingThenCapture(gate, startedAt, landing, gap, monitorId, targetSpaceId, targetHandles));
+                return;
+            case SlideCaptureDecision.CaptureTimedOut:
+                landing.OnTimedOut?.Invoke(notLanded);
+                break;
+        }
+        CaptureNewAndStart(gap, monitorId, targetSpaceId, targetHandles);
+    }
+
+    private nint TargetMonitorHandle()
+    {
+        var center = new NativeMethods.POINT(_workArea.Left + _workArea.Width / 2, _workArea.Top + _workArea.Height / 2);
+        return NativeMethods.MonitorFromPoint(center, NativeMethods.MONITOR_DEFAULTTONULL);
+    }
+
+    private static bool HasLanded(nint hwnd, nint targetMonitor) =>
+        targetMonitor != 0 &&
+        NativeMethods.IsWindowVisible(hwnd) &&
+        !NativeMethods.IsIconic(hwnd) &&
+        NativeMethods.MonitorFromWindow(hwnd, NativeMethods.MONITOR_DEFAULTTONULL) == targetMonitor;
 
     private void CaptureNewAndStart(int gap, string monitorId, int targetSpaceId, IReadOnlyList<long> targetHandles)
     {
@@ -786,7 +836,9 @@ public sealed class Win32SlideTransition : IDisposable
         cbFin?.Invoke();
     }
 
-    public void Cancel()
+    public void Cancel() => Stop(hideWindow: true);
+
+    private void Stop(bool hideWindow)
     {
         _active = false;
         _dualMode = false;
@@ -797,7 +849,7 @@ public sealed class Win32SlideTransition : IDisposable
         _scheduler.Cancel(TimerCapture);
         _scheduler.Cancel(TimerTick);
         _scheduler.Cancel(TimerFailsafe);
-        if (_hwnd != 0) NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_HIDE);
+        if (hideWindow && _hwnd != 0) NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_HIDE);
         _oldBuf?.Dispose();
         _oldBuf = null;
         _stripBuf?.Dispose();

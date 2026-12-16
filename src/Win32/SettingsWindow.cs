@@ -227,7 +227,8 @@ public sealed class Win32SettingsWindow : IDisposable
     private bool _gdipStarted;
     private bool _classRegistered;
     private nint _hwnd;
-    private nint _windowIcon;
+    private nint _windowIconSmall;
+    private nint _windowIconBig;
 
     private (string Aumid, string RelaunchCommand, string DisplayName, string? IconResource)? _appIdentity;
     private bool _identityApplied;
@@ -388,6 +389,7 @@ public sealed class Win32SettingsWindow : IDisposable
         if (apply && _hwnd != 0)
         {
             ApplyAppIdentity();
+            ShellLinkHelper.RecreateTaskbarButton(_hwnd);
         }
     }
 
@@ -466,12 +468,31 @@ public sealed class Win32SettingsWindow : IDisposable
     private void UpdateWindowIcon(string themeId)
     {
         if (_hwnd == 0) return;
-        var next = AppIconRenderer.CreateWin32HIcon(32, themeId);
-        if (next == 0) return;
-        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_SMALL, next);
-        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_BIG, next);
-        if (_windowIcon != 0) NativeMethods.DestroyIcon(_windowIcon);
-        _windowIcon = next;
+        var dpi = NativeMethods.GetDpiForWindow(_hwnd);
+        if (dpi == 0) dpi = 96;
+        var smallSize = Math.Clamp(NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXSMICON, dpi), 16, 64);
+        var bigSize = Math.Clamp(NativeMethods.GetSystemMetricsForDpi(NativeMethods.SM_CXICON, dpi), 32, 128);
+        var nextSmall = AppIconRenderer.CreateWin32HIcon(smallSize, themeId);
+        var nextBig = AppIconRenderer.CreateWin32HIcon(bigSize, themeId);
+        if (nextSmall == 0 || nextBig == 0)
+        {
+            if (nextSmall != 0) NativeMethods.DestroyIcon(nextSmall);
+            if (nextBig != 0) NativeMethods.DestroyIcon(nextBig);
+            return;
+        }
+        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_SMALL, nextSmall);
+        NativeMethods.SendMessageW(_hwnd, NativeMethods.WM_SETICON, NativeMethods.ICON_BIG, nextBig);
+        NativeMethods.SetClassLongPtrW(_hwnd, NativeMethods.GCLP_HICONSM, nextSmall);
+        NativeMethods.SetClassLongPtrW(_hwnd, NativeMethods.GCLP_HICON, nextBig);
+        DestroyWindowIcons();
+        _windowIconSmall = nextSmall;
+        _windowIconBig = nextBig;
+    }
+
+    private void DestroyWindowIcons()
+    {
+        if (_windowIconSmall != 0) { NativeMethods.DestroyIcon(_windowIconSmall); _windowIconSmall = 0; }
+        if (_windowIconBig != 0) { NativeMethods.DestroyIcon(_windowIconBig); _windowIconBig = 0; }
     }
 
     private void Redraw()
@@ -994,7 +1015,7 @@ public sealed class Win32SettingsWindow : IDisposable
             NativeMethods.DestroyWindow(_hwnd);
             _hwnd = 0;
         }
-        if (_windowIcon != 0) { NativeMethods.DestroyIcon(_windowIcon); _windowIcon = 0; }
+        DestroyWindowIcons();
         if (_classRegistered) { NativeMethods.UnregisterClassW(_className, NativeMethods.GetModuleHandleW(null)); _classRegistered = false; }
         if (_gdipStarted) { NativeMethods.GdiplusShutdown(_gdipToken); _gdipStarted = false; }
     }

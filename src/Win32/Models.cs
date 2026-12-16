@@ -21,6 +21,12 @@ public sealed record PreCaptureTarget(
     int SpaceId,
     IReadOnlyList<long> WindowHandles);
 
+/// <summary>切替で表示した窓のうち、撮影前に着地を待つ窓と、最小化からの復帰を含むか。</summary>
+public sealed record SlideLanding(
+    IReadOnlyList<long> WindowHandles,
+    bool RestoresMinimized,
+    Action<IReadOnlyList<long>>? OnTimedOut = null);
+
 public static class TransitionTimings
 {
     public const int SlideMinimizeCaptureSettleMs = 220;
@@ -96,7 +102,8 @@ public interface IPlatformAdapter
         IEnumerable<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null);
+        int? settleMs = null,
+        SlideLanding? landing = null);
     void CancelSpaceTransition();
     string LastTransitionBeginSource => "live_screen";
     bool IsPreCoverActive => false;

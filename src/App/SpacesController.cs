@@ -936,6 +936,7 @@ public sealed class SpacesController
         var before = _manager.SnapshotState();
         var plan = _manager.SwitchTo(monitor.Id, targetIndex);
         if (plan is null) return false;
+        var landing = useSlide ? new ShowLanding() : null;
 
         if (useSlide && !transitionAlreadyBegun)
         {
@@ -948,7 +949,7 @@ public sealed class SpacesController
                 preferCachedSource);
         }
 
-        if (!ApplyPlan(plan, before, _platform.GetAllMonitors(), deferPostJournal: useSlide))
+        if (!ApplyPlan(plan, before, _platform.GetAllMonitors(), deferPostJournal: useSlide, landing))
         {
             if (useSlide) _platform.CancelSpaceTransition();
             return false;
@@ -984,7 +985,11 @@ public sealed class SpacesController
                         _platform.TryActivateWindow(f, restoreMinimized: false, behindOverlay: false);
                     }
                 },
-                settleMs: settleMs);
+                settleMs: settleMs,
+                landing: new SlideLanding(
+                    landing!.Handles,
+                    landing.RestoresMinimized,
+                    notLanded => _log?.Warn($"切替先ウィンドウの着地を待ちきれずに撮影しました (未着地={notLanded.Count}/{landing.Handles.Count})")));
         }
         else
         {
@@ -1812,7 +1817,18 @@ public sealed class SpacesController
         return failedAlive;
     }
 
-    private bool ApplyPlan(WindowPlan plan, SpaceManager.StateMemento beforeSnapshot, IReadOnlyList<MonitorInfo> monitors, bool deferPostJournal)
+    private sealed class ShowLanding
+    {
+        public List<long> Handles { get; } = [];
+        public bool RestoresMinimized { get; set; }
+    }
+
+    private bool ApplyPlan(
+        WindowPlan plan,
+        SpaceManager.StateMemento beforeSnapshot,
+        IReadOnlyList<MonitorInfo> monitors,
+        bool deferPostJournal,
+        ShowLanding? landing = null)
     {
         var hiddenAfter = _manager.HiddenWindows();
         if (plan.Hide.Count > 0)
@@ -1879,6 +1895,7 @@ public sealed class SpacesController
 
         foreach (var w in showOrdered)
         {
+            var wasMinimized = landing is not null && _platform.IsWindowMinimized(w.Handle);
             var shown = _hider.Show(w);
             if (!shown)
             {
@@ -1887,6 +1904,11 @@ public sealed class SpacesController
             else
             {
                 _pendingShow.Remove(w);
+                if (landing is not null && !_hider.IsKeptMinimized(w))
+                {
+                    landing.Handles.Add(w.Handle);
+                    if (wasMinimized) landing.RestoresMinimized = true;
+                }
             }
             // 実際に最小化解除が発生しないケースは自己復元カウンタを 1 件戻す
             if (!shown || _hider.IsKeptMinimized(w) || _hider.WasShownInPlace(w) || _settings.HideMode != AppSettings.HideModeMinimize)

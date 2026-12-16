@@ -20,6 +20,8 @@ public static unsafe class ShellLinkHelper
     private static readonly Guid IID_IShellLinkW = new("000214F9-0000-0000-C000-000000000046");
     private static readonly Guid IID_IPersistFile = new("0000010B-0000-0000-C000-000000000046");
     private static readonly Guid IID_IPropertyStore = new("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+    private static readonly Guid CLSID_TaskbarList = new("56FDF344-FD6D-11d0-958A-006097C9A090");
+    private static readonly Guid IID_ITaskbarList = new("56FDF342-FD6D-11d0-958A-006097C9A090");
     private static readonly Guid FMTID_AppUserModel = new("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
 
     private static readonly PROPERTYKEY PKEY_AppUserModel_RelaunchCommand = new(FMTID_AppUserModel, 2);
@@ -377,6 +379,34 @@ public static unsafe class ShellLinkHelper
             ReleaseCom(persistFile);
             ReleaseCom(shellLink);
             if (needUninit) NativeMethods.CoUninitialize();
+        }
+    }
+
+    /// <summary>
+    /// タスクバーはボタン作成時に RelaunchIconResource を確定させ、同じ AUMID のまま値を変えても再評価しない。
+    /// ITaskbarList でボタンだけを作り直し、ウィンドウを隠さずに新しいアイコンを拾わせる。
+    /// </summary>
+    public static bool RecreateTaskbarButton(nint hwnd)
+    {
+        if (hwnd == 0 || !NativeMethods.IsWindowVisible(hwnd)) return false;
+        var clsid = CLSID_TaskbarList;
+        var iid = IID_ITaskbarList;
+        if (NativeMethods.CoCreateInstance(ref clsid, 0, CLSCTX_INPROC_SERVER, ref iid, out var list) != 0 || list == 0)
+        {
+            return false;
+        }
+        try
+        {
+            var vtbl = *(nint**)list;
+            var hrInit = (delegate* unmanaged[Stdcall]<nint, int>)vtbl[3];
+            var addTab = (delegate* unmanaged[Stdcall]<nint, nint, int>)vtbl[4];
+            var deleteTab = (delegate* unmanaged[Stdcall]<nint, nint, int>)vtbl[5];
+            if (hrInit(list) != 0 || deleteTab(list, hwnd) != 0) return false;
+            return addTab(list, hwnd) == 0;
+        }
+        finally
+        {
+            ReleaseCom(list);
         }
     }
 

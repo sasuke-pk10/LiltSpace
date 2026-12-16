@@ -149,7 +149,7 @@ public sealed class SpacesControllerTests
             IsPreCoverActive = false;
             Events.Add($"slide_begin:{monitor.Id}");
         }
-        public void AnimateSpaceTransition(int targetSpaceId = 0, IEnumerable<long>? targetWindowHandles = null, Action? onPanStarted = null, Action? onFinished = null, int? settleMs = null)
+        public void AnimateSpaceTransition(int targetSpaceId = 0, IEnumerable<long>? targetWindowHandles = null, Action? onPanStarted = null, Action? onFinished = null, int? settleMs = null, SlideLanding? landing = null)
         {
             SlideAnimateCount++;
             Events.Add("slide_pan_start");

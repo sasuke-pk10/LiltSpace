@@ -73,6 +73,7 @@ public static unsafe class NativeMethods
     public const uint DWM_TNP_VISIBLE = 0x00000008;
     public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
     public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
+    public const uint MONITOR_DEFAULTTONULL = 0;
     public const uint MONITOR_DEFAULTTONEAREST = 2;
     public const uint MOD_NOREPEAT = 0x4000;
 
@@ -138,6 +139,9 @@ public static unsafe class NativeMethods
     public const int IDC_HAND = 32649;
     public const int IDI_APPLICATION = 32512;
     public const int SM_CXSMICON = 49;
+    public const int SM_CXICON = 11;
+    public const int GCLP_HICON = -14;
+    public const int GCLP_HICONSM = -34;
 
     public const uint NIM_ADD = 0x00000000;
     public const uint NIM_MODIFY = 0x00000001;
@@ -446,6 +450,9 @@ public static unsafe class NativeMethods
     [DllImport("user32.dll")] public static extern nint SetCursor(nint hCursor);
     [DllImport("user32.dll")] public static extern nint CreateIconIndirect(ref ICONINFO piconinfo);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(nint hIcon);
+    [DllImport("user32.dll")] public static extern nint SetClassLongPtrW(nint hWnd, int nIndex, nint dwNewLong);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
+    [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
     [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll")] public static extern nint SetCapture(nint hwnd);
     [DllImport("user32.dll")] public static extern bool ReleaseCapture();

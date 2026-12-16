@@ -836,8 +836,9 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         IEnumerable<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null) =>
-        _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, settleMs);
+        int? settleMs = null,
+        SlideLanding? landing = null) =>
+        _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, settleMs, landing);
 
     public void CancelSpaceTransition() => _slide.Cancel();
 
