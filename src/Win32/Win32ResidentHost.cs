@@ -761,9 +761,6 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public bool IsWindowMinimized(long hwnd) => _windowControl.IsMinimized(hwnd);
     public bool IsWindowZoomed(long hwnd) => _windowControl.IsZoomed(hwnd);
 
-    public bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode) =>
-        MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode, maximized: null);
-
     public bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode, bool? maximized)
     {
         if (hideMode is null && _hider.IsParked(window))
@@ -839,9 +836,8 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         IEnumerable<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null,
         SlideLanding? landing = null) =>
-        _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, settleMs, landing);
+        _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, landing);
 
     public void CancelSpaceTransition() => _slide.Cancel();
 

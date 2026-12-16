@@ -12,7 +12,6 @@ public sealed class Win32SlideTransition : IDisposable
     public const int DurationMs = 340;
     public const int CaptureSettleMs = 75;
     public const int EmptyCaptureSettleMs = 45;
-    public const int MinimizeCaptureSettleMs = TransitionTimings.SlideMinimizeCaptureSettleMs;
     private const int FallbackTickMs = 10;
     private const int GapPx = 24;
     private const int MaxStripWidth = 8192;
@@ -401,18 +400,21 @@ public sealed class Win32SlideTransition : IDisposable
         bool preferCachedSource = false)
     {
         var interruptedSameMon = _active && string.Equals(_activeMonitorId, monitor.Id, StringComparison.Ordinal);
-        // 同一モニターの連続切替では表示中のフレームを残したまま作り直す（隠すと素のデスクトップが 1 フレーム見える）
+        // 同一モニターの連続切替では隠さず、表示中のフレームを次の旧画面にする
+        // （隠すと素のデスクトップが見え、撮り直すと着地途中の画面が写る）
+        var shownFrame = interruptedSameMon ? DetachShownFrame(monitor.WorkArea) : null;
         Stop(hideWindow: !interruptedSameMon);
         if (_hwnd == 0 || monitor.WorkArea.Width <= 0 || monitor.WorkArea.Height <= 0)
         {
+            shownFrame?.Dispose();
             Cancel();
             CancelPreCover(keepCapture: false);
             return false;
         }
 
         var handles = sourceWindowHandles ?? [];
-        SurfaceBuf? buf = null;
-        string sourceKind = "live_screen";
+        SurfaceBuf? buf = shownFrame;
+        string sourceKind = buf is null ? "live_screen" : "shown_frame";
 
         // 1. 押下時 pre_capture 一致 → 実画面撮影せず所有権引き継ぎ（同一モニター中断時はスキップ）
         var preEntry = interruptedSameMon ? null : TakeFreshPreCapture(monitor.Id, monitor.WorkArea, sourceSpaceId, handles);
@@ -515,13 +517,41 @@ public sealed class Win32SlideTransition : IDisposable
         return true;
     }
 
+    private SurfaceBuf? DetachShownFrame(PixelRect workArea)
+    {
+        if (workArea != _workArea) return null;
+        if (_dualMode && _stripBuf is not null)
+        {
+            var travel = _stripBuf.Width - _workArea.Width;
+            var srcX = _stripSrcX >= 0 ? _stripSrcX : (_direction > 0 ? 0 : travel);
+            var sdc = NativeMethods.GetDC(0);
+            if (sdc == 0) return null;
+            try
+            {
+                var copy = CreateFastSurface(sdc, _workArea.Width, _workArea.Height);
+                if (copy is not null && NativeMethods.BitBlt(copy.Dc, 0, 0, _workArea.Width, _workArea.Height, _stripBuf.Dc, Math.Clamp(srcX, 0, travel), 0, NativeMethods.SRCCOPY))
+                {
+                    return copy;
+                }
+                copy?.Dispose();
+                return null;
+            }
+            finally
+            {
+                NativeMethods.ReleaseDC(0, sdc);
+            }
+        }
+        var old = _oldBuf;
+        _oldBuf = null;
+        return old;
+    }
+
     public void Animate(
         string monitorId,
         int targetSpaceId = 0,
         IReadOnlyList<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null,
         SlideLanding? landing = null)
     {
         _onPanStarted = onPanStarted;
@@ -549,7 +579,7 @@ public sealed class Win32SlideTransition : IDisposable
         if (fitsStrip && _excludeFromCaptureOk)
         {
             var handlesCopy = targetWindowHandles ?? [];
-            var effectiveSettle = settleMs ?? (handlesCopy.Count == 0 ? EmptyCaptureSettleMs : CaptureSettleMs);
+            var effectiveSettle = handlesCopy.Count == 0 ? EmptyCaptureSettleMs : CaptureSettleMs;
             if (landing is null)
             {
                 _scheduler.SetOnce(TimerFailsafe, effectiveSettle + DurationMs + 350, Cancel);

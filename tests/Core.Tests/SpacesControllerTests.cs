@@ -29,6 +29,7 @@ public sealed class SpacesControllerTests
         public readonly HashSet<long> HiddenHandles = [];
         public readonly HashSet<long> ParkedHandles = [];
         public readonly HashSet<long> FailShowHandles = [];
+        public readonly HashSet<long> KeptMinimizedHandles = [];
         public readonly List<long> HideCalls = [];
         public readonly List<long> ShowCalls = [];
         public bool ParkEnabled { get; set; } = true;
@@ -55,6 +56,7 @@ public sealed class SpacesControllerTests
         }
 
         public bool IsParked(WindowRef window) => ParkedHandles.Contains(window.Handle);
+        public bool IsKeptMinimized(WindowRef window) => KeptMinimizedHandles.Contains(window.Handle);
         public bool ParksWindows() => ParkEnabled && HideMode == AppSettings.HideModeMinimize;
         public bool HasMinimizedHidden() => HideMode == AppSettings.HideModeMinimize && HiddenHandles.Except(ParkedHandles).Any();
     }
@@ -89,8 +91,14 @@ public sealed class SpacesControllerTests
         public List<long> ActivatedHandles { get; } = [];
         public List<long> CapturedPreviews { get; } = [];
         public List<string> Events { get; } = [];
+        public List<string> OverlayMessages { get; } = [];
         public List<(string Title, string Text, bool Warning)> Notifications { get; } = [];
         public List<(long Hwnd, string TargetMonitor)> Relocations { get; } = [];
+        public List<(long Hwnd, string TargetMonitor, PixelRect? SavedRect, bool? Maximized)> Moves { get; } = [];
+        public Dictionary<long, PixelRect> WindowRects { get; } = [];
+        public HashSet<long> ZoomedHandles { get; } = [];
+        public HashSet<long> MinimizedHandles { get; } = [];
+        public SlideLanding? LastLanding { get; private set; }
         public List<(string? Status, bool IsError)> SettingsStatusUpdates { get; } = [];
         public IReadOnlyList<OverviewState>? LastOverviewStates { get; private set; }
 
@@ -110,13 +118,19 @@ public sealed class SpacesControllerTests
         public bool IsSameWindowAlive(WindowRef window) => AllWindows.Any(w => w.Window == window);
         public string GetWindowTitle(long hwnd) => $"Window {hwnd}";
         public string GetProcessDisplayName(int processId) => $"Proc{processId}";
-        public PixelRect? GetWindowRect(long hwnd) => new(100, 100, 1000, 700);
-        public PixelRect? GetWindowNormalRect(long hwnd) => new(100, 100, 1000, 700);
-        public bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect = null, string? hideMode = null)
+        public PixelRect? GetWindowRect(long hwnd) => WindowRects.TryGetValue(hwnd, out var r) ? r : new(100, 100, 1000, 700);
+        public PixelRect? GetWindowNormalRect(long hwnd) => GetWindowRect(hwnd);
+        public bool IsWindowZoomed(long hwnd) => ZoomedHandles.Contains(hwnd);
+        public bool IsWindowMinimized(long hwnd) => MinimizedHandles.Contains(hwnd);
+        public bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode, bool? maximized)
         {
             Relocations.Add((window.Handle, targetMonitor.Id));
+            Moves.Add((window.Handle, targetMonitor.Id, savedRect, maximized));
             var idx = AllWindows.FindIndex(w => w.Window.Handle == window.Handle);
             if (idx >= 0) AllWindows[idx] = new VisibleWindow(window, targetMonitor.Id);
+            if (savedRect is { } r && !ZoomedHandles.Contains(window.Handle)) WindowRects[window.Handle] = r;
+            if (maximized == true) ZoomedHandles.Add(window.Handle);
+            if (maximized == false) ZoomedHandles.Remove(window.Handle);
             return true;
         }
         public long GetForegroundWindow() => ForegroundHwnd;
@@ -128,8 +142,11 @@ public sealed class SpacesControllerTests
         }
         public int RegisterHotkey(int hotkeyId, Hotkey hotkey) => 0;
         public void UnregisterHotkey(int hotkeyId) { }
-        public void ShowOverlay(MonitorInfo monitor, SpaceStatus status, string? message = null) =>
+        public void ShowOverlay(MonitorInfo monitor, SpaceStatus status, string? message = null)
+        {
             Events.Add($"hud:{monitor.Id}:{status.Current}/{status.Total}");
+            if (message is not null) OverlayMessages.Add(message);
+        }
         public void PreCaptureSpaceTransition(IReadOnlyList<PreCaptureTarget> targets, bool cacheable = true) =>
             Events.Add($"precapture:{targets.Count}");
         public void ShowPreCover(int timeoutMs = TransitionTimings.PreCoverTimeoutMs)
@@ -149,9 +166,10 @@ public sealed class SpacesControllerTests
             IsPreCoverActive = false;
             Events.Add($"slide_begin:{monitor.Id}");
         }
-        public void AnimateSpaceTransition(int targetSpaceId = 0, IEnumerable<long>? targetWindowHandles = null, Action? onPanStarted = null, Action? onFinished = null, int? settleMs = null, SlideLanding? landing = null)
+        public void AnimateSpaceTransition(int targetSpaceId = 0, IEnumerable<long>? targetWindowHandles = null, Action? onPanStarted = null, Action? onFinished = null, SlideLanding? landing = null)
         {
             SlideAnimateCount++;
+            LastLanding = landing;
             Events.Add("slide_pan_start");
             onPanStarted?.Invoke();
             Events.Add("slide_finish");
@@ -216,6 +234,287 @@ public sealed class SpacesControllerTests
     {
         ctrl.HandleDisplayChange();
         timers.FireOnce("ctrl_display_debounce");
+    }
+
+    private static long[][] SpaceWindows(SpacesController ctrl, string monitorId) =>
+        ctrl.Manager.GetMonitorSnapshot(monitorId).Spaces.Select(s => s.Windows.Select(w => w.Handle).ToArray()).ToArray();
+
+    private static TopologySnapshot? SavedTopology(SessionLayoutStore store, string key) =>
+        store.Load(expectedSessionId: 3) is { } dto ? SessionLayoutStore.ReadTopologies(dto).FirstOrDefault(t => t.Key == key) : null;
+
+    [Fact]
+    public void Going_Back_And_Forth_Between_One_Two_And_Three_Monitors_Restores_Each_Arrangement_Even_With_Restart_Restore_Off()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var timers = new FakeTimerScheduler();
+            UseStableIds(platform);
+            platform.Monitors.Add(new("M3", new PixelRect(3840, 0, 5760, 1080), new PixelRect(3840, 0, 5760, 1040), IsPrimary: false, DpiScale: 1.0, StableId: "panel-c"));
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            var w3 = new WindowRef(30, 3, "App3");
+            var w4 = new WindowRef(40, 4, "App4");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            platform.AllWindows.Add(new(w3, "M3"));
+
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults() with { RestoreLayoutOnRestart = false },
+                Path.Combine(dir, "settings.json"),
+                new SessionLayoutStore(Path.Combine(dir, "session-layout.json")), sessionId: 3);
+
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M3");
+            platform.AllWindows.Add(new(w4, "M3"));
+            ctrl.Reconcile(showNotice: false);
+
+            var third = Unplug(platform, "M3");
+            SettleDisplayChange(ctrl, timers);
+            var second = Unplug(platform, "M2");
+            SettleDisplayChange(ctrl, timers);
+
+            var merged = ctrl.Manager.GetMonitorSnapshot("M1").Spaces;
+            ctrl.OnOverviewReorderSpace("M1", merged[^1].SpaceId, 0);
+            ctrl.Reconcile(showNotice: false);
+            var arrangedForOne = SpaceWindows(ctrl, "M1");
+            Assert.Equal(merged[^1].Windows.Select(w => w.Handle).ToArray(), arrangedForOne[0]);
+
+            platform.Monitors.Add(second with { Id = "M6" });
+            SettleDisplayChange(ctrl, timers);
+            Assert.Equal([[w2.Handle]], SpaceWindows(ctrl, "M6"));
+
+            platform.Monitors.Add(third with { Id = "M7" });
+            platform.OverlayMessages.Clear();
+            SettleDisplayChange(ctrl, timers);
+            Assert.Equal([[w1.Handle]], SpaceWindows(ctrl, "M1"));
+            Assert.Equal([[w2.Handle]], SpaceWindows(ctrl, "M6"));
+            Assert.Equal([[w3.Handle], [w4.Handle]], SpaceWindows(ctrl, "M7"));
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M7"));
+            Assert.Contains("モニター構成に合わせてスペースを復元しました", platform.OverlayMessages);
+
+            Unplug(platform, "M6");
+            Unplug(platform, "M7");
+            platform.OverlayMessages.Clear();
+            SettleDisplayChange(ctrl, timers);
+
+            Assert.Equal(arrangedForOne, SpaceWindows(ctrl, "M1"));
+            Assert.Contains("モニター構成に合わせてスペースを復元しました", platform.OverlayMessages);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    private static (SpacesController Ctrl, FakePlatform Platform, FakeWindowHider Hider, FakeTimerScheduler Timers, SessionLayoutStore Store) NewTwoMonitorController(string dir)
+    {
+        var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+        var hider = new FakeWindowHider();
+        var platform = new FakePlatform(hider);
+        var timers = new FakeTimerScheduler();
+        UseStableIds(platform);
+        var ctrl = new SpacesController(
+            new SpaceManager(), platform, hider, timers,
+            new RecoveryJournal(Path.Combine(dir, "recovery.json")), AppSettings.Defaults(),
+            Path.Combine(dir, "settings.json"), store, sessionId: 3);
+        return (ctrl, platform, hider, timers, store);
+    }
+
+    [Fact]
+    public void Reconnected_Monitor_Gets_Window_Positions_Sizes_And_Maximized_State_Back_Relative_To_Its_Work_Area()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var (ctrl, platform, _, timers, _) = NewTwoMonitorController(dir);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            var w3 = new WindowRef(30, 3, "App3");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            platform.AllWindows.Add(new(w3, "M2"));
+            platform.WindowRects[w2.Handle] = new PixelRect(2000, 50, 2900, 650);
+            platform.WindowRects[w3.Handle] = new PixelRect(2100, 80, 3000, 700);
+            ctrl.Start();
+            platform.ZoomedHandles.Add(w3.Handle);
+            platform.WindowRects[w3.Handle] = new PixelRect(1920, 0, 3840, 1040);
+            ctrl.Reconcile(showNotice: false);
+
+            var external = Unplug(platform, "M2");
+            platform.WindowRects[w2.Handle] = new PixelRect(100, 100, 1000, 700);
+            SettleDisplayChange(ctrl, timers);
+            platform.Moves.Clear();
+            platform.Monitors.Add(external with { Id = "M5", WorkArea = new PixelRect(1968, 0, 3840, 1080) });
+            SettleDisplayChange(ctrl, timers);
+
+            Assert.Contains((w2.Handle, "M5", (PixelRect?)new PixelRect(2048, 50, 2948, 650), (bool?)false), platform.Moves);
+            Assert.Contains((w3.Handle, "M5", (PixelRect?)new PixelRect(2148, 80, 3048, 700), (bool?)true), platform.Moves);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Maximized_Window_On_An_Unaffected_Monitor_Is_Left_As_It_Is_When_A_Layout_Is_Restored()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var (ctrl, platform, _, timers, _) = NewTwoMonitorController(dir);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            platform.ZoomedHandles.Add(w1.Handle);
+            platform.WindowRects[w1.Handle] = new PixelRect(0, 0, 1920, 1040);
+            ctrl.Start();
+
+            var external = Unplug(platform, "M2");
+            SettleDisplayChange(ctrl, timers);
+            platform.Monitors.Add(external with { Id = "M5" });
+            SettleDisplayChange(ctrl, timers);
+
+            Assert.DoesNotContain(platform.Moves, m => m.Hwnd == w1.Handle);
+            Assert.Contains(platform.Moves, m => m.Hwnd == w2.Handle && m.TargetMonitor == "M5");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Monitor_Renumbered_Without_Changing_The_Setup_Keeps_The_Remembered_Placement_Of_Its_Hidden_Windows()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var (ctrl, platform, hider, timers, store) = NewTwoMonitorController(dir);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            platform.WindowRects[w2.Handle] = new PixelRect(2000, 50, 2900, 650);
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M2");
+            Assert.Contains(w2.Handle, hider.HiddenHandles);
+
+            var m2 = platform.Monitors.Single(m => m.Id == "M2");
+            platform.Monitors[platform.Monitors.IndexOf(m2)] = m2 with { Id = "M5" };
+            for (var i = 0; i < platform.AllWindows.Count; i++)
+            {
+                if (platform.AllWindows[i].MonitorId == "M2") platform.AllWindows[i] = platform.AllWindows[i] with { MonitorId = "M5" };
+            }
+            SettleDisplayChange(ctrl, timers);
+            ctrl.Shutdown(saveSessionLayout: true);
+
+            var saved = SavedTopology(store, TopologyKey.From(["panel-a", "panel-b"])!);
+            Assert.NotNull(saved);
+            var remembered = saved.Monitors.Single(m => m.StableId == "panel-b").Spaces.SelectMany(s => s.Windows).Single(w => w.Window == w2);
+            Assert.Equal(new SavedRect(80, 50, 900, 600), remembered.Rect);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Layout_Remembered_Before_A_Display_Change_Is_Not_Overwritten_While_It_Settles()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var timers = new FakeTimerScheduler();
+            UseStableIds(platform);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            var w3 = new WindowRef(30, 3, "App3");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")), AppSettings.Defaults(),
+                Path.Combine(dir, "settings.json"), store, sessionId: 3);
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M2");
+            platform.AllWindows.Add(new(w3, "M2"));
+            ctrl.Reconcile(showNotice: false);
+
+            Unplug(platform, "M2");
+            ctrl.HandleDisplayChange();
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            ctrl.Reconcile(showNotice: false);
+            ctrl.Shutdown(saveSessionLayout: true);
+
+            var saved = store.Load(expectedSessionId: 3);
+            Assert.NotNull(saved);
+            var topologies = SessionLayoutStore.ReadTopologies(saved);
+            var two = Assert.Single(topologies);
+            Assert.Equal(TopologyKey.From(["panel-a", "panel-b"]), two.Key);
+            var external = two.Monitors.Single(m => m.StableId == "panel-b");
+            Assert.Equal(1, external.ActiveIndex);
+            Assert.Equal([[w2.Handle], [w3.Handle]], external.Spaces.Select(s => s.Windows.Select(w => w.Window.Handle).ToArray()));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Rapid_Display_Changes_Apply_Only_The_Final_Monitor_Setup()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var timers = new FakeTimerScheduler();
+            UseStableIds(platform);
+            var w1 = new WindowRef(10, 1, "App1");
+            var w2 = new WindowRef(20, 2, "App2");
+            var w3 = new WindowRef(30, 3, "App3");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M2"));
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")), AppSettings.Defaults(),
+                Path.Combine(dir, "settings.json"), store, sessionId: 3);
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M2");
+            platform.AllWindows.Add(new(w3, "M2"));
+            ctrl.Reconcile(showNotice: false);
+
+            var external = Unplug(platform, "M2");
+            ctrl.HandleDisplayChange();
+            platform.Monitors.Add(external with { Id = "M5" });
+            ctrl.HandleDisplayChange();
+            timers.FireOnce("ctrl_display_debounce");
+
+            Assert.False(timers.PendingOnce.ContainsKey("ctrl_display_debounce"));
+            Assert.Equal([[w2.Handle], [w3.Handle]], SpaceWindows(ctrl, "M5"));
+            Assert.Equal([[w1.Handle]], SpaceWindows(ctrl, "M1"));
+
+            ctrl.Shutdown(saveSessionLayout: true);
+            Assert.Null(SavedTopology(store, TopologyKey.From(["panel-a"])!));
+            Assert.NotNull(SavedTopology(store, TopologyKey.From(["panel-a", "panel-b"])!));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
     }
 
     [Fact]
@@ -430,8 +729,9 @@ public sealed class SpacesControllerTests
             platform2.AllWindows.Add(new(w1, "M1"));
             platform2.AllWindows.Add(new(w2, "M1"));
 
+            var timers2 = new FakeTimerScheduler();
             var ctrl2 = new SpacesController(
-                new SpaceManager(), platform2, hider2, new FakeTimerScheduler(),
+                new SpaceManager(), platform2, hider2, timers2,
                 new RecoveryJournal(journalPath), AppSettings.Defaults(), settingsPath,
                 new SessionLayoutStore(layoutPath), sessionId: 42);
 
@@ -444,6 +744,13 @@ public sealed class SpacesControllerTests
             ctrl2.RestoreEverything();
             Assert.Empty(hider2.HiddenHandles);
             Assert.False(File.Exists(layoutPath));
+
+            ctrl2.Reconcile(showNotice: false);
+            timers2.FireOnce("ctrl_layout_save");
+            var rewritten = new SessionLayoutStore(layoutPath).Load(expectedSessionId: 42);
+            Assert.NotNull(rewritten);
+            var only = Assert.Single(SessionLayoutStore.ReadTopologies(rewritten));
+            Assert.All(only.Monitors, m => Assert.Single(m.Spaces));
         }
         finally
         {
@@ -781,6 +1088,47 @@ public sealed class SpacesControllerTests
 
             Assert.NotNull(store.Load(expectedSessionId: 1, expectedLogonLuid: "00000000:00011111"));
             Assert.Null(store.Load(expectedSessionId: 1, expectedLogonLuid: "00000000:00099999"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Slide_Waits_Only_For_Windows_That_Come_Back_On_Screen_And_Knows_When_One_Was_Minimized()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var kept = new WindowRef(10, 1, "Kept");
+            var restored = new WindowRef(20, 2, "Restored");
+            var plain = new WindowRef(30, 3, "Plain");
+            platform.AllWindows.Add(new(kept, "M1"));
+            platform.AllWindows.Add(new(restored, "M1"));
+            platform.AllWindows.Add(new(plain, "M1"));
+            platform.CursorMonitor = platform.Monitors[0];
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M1");
+
+            hider.KeptMinimizedHandles.Add(kept.Handle);
+            platform.MinimizedHandles.Add(restored.Handle);
+            ctrl.SwitchSpaceOnTargetMonitor(-1);
+
+            var landing = Assert.IsType<SlideLanding>(platform.LastLanding);
+            Assert.Equal([restored.Handle, plain.Handle], landing.WindowHandles.Order());
+            Assert.True(landing.RestoresMinimized);
+
+            platform.MinimizedHandles.Clear();
+            ctrl.SwitchSpaceOnTargetMonitor(+1);
+            ctrl.SwitchSpaceOnTargetMonitor(-1);
+            Assert.False(platform.LastLanding!.RestoresMinimized);
         }
         finally
         {

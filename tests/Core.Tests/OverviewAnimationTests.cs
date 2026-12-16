@@ -99,8 +99,34 @@ public sealed class OverviewAnimationTests
         var (toState, to) = Snapshot(3);
         var anim = SpaceAppearAnimation.TryStart(fromState, from, toState, to)!;
 
+        var resynced = State(3) with
+        {
+            Spaces = State(3).Spaces.Select(s => s.SpaceId == 12 ? s with { WindowCount = 1, WindowHandles = [501] } : s).ToList(),
+            Windows = [new WindowCardInfo(501, "メモ帳", "notepad", 800, 600)],
+        };
+
         Assert.True(anim.TargetsSameLayout(OverviewLayoutCalculator.Compute(State(3))));
+        Assert.True(anim.TargetsSameLayout(OverviewLayoutCalculator.Compute(resynced)));
         Assert.False(anim.TargetsSameLayout(OverviewLayoutCalculator.Compute(State(4))));
+    }
+
+    [Fact]
+    public void A_Space_Dropped_Into_An_Open_Gap_Starts_From_Where_The_Cards_Are_Shown()
+    {
+        var (fromState, from) = Snapshot(2);
+        var (toState, to) = Snapshot(3);
+        var pitch = to.SpaceCards[1].Rect.X - to.SpaceCards[0].Rect.X;
+        var cardDx = new Dictionary<int, double> { [10] = -pitch / 2.0, [11] = pitch / 2.0 };
+        var shown = SpaceAppearAnimation.Displaced(from, cardDx, pitch / 2.0);
+
+        var anim = SpaceAppearAnimation.TryStart(fromState, shown, toState, to)!;
+
+        var card = to.SpaceCards.First(c => c.SpaceId == 11);
+        var shownCard = from.SpaceCards.First(c => c.SpaceId == 11);
+        Assert.Equal(shownCard.Rect.X + (int)Math.Round(pitch / 2.0), anim.CardRect(card, 0).X);
+        Assert.Equal(shownCard.PreviewRect.X + (int)Math.Round(pitch / 2.0), anim.PreviewRect(card, 0).X);
+        Assert.Equal(from.AddSpaceRect!.Value.X + (int)Math.Round(pitch / 2.0), anim.AddSpaceRect(0)!.Value.X);
+        Assert.Same(from, SpaceAppearAnimation.Displaced(from, new Dictionary<int, double> { [10] = 0.2 }, 0.3));
     }
 
     [Fact]

@@ -749,6 +749,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         _layout = OverviewLayoutCalculator.Compute(state);
         _hover = new HitTarget("background", 0);
         _visibleCloseSpaceId = 0;
+        var shownLayout = prevLayout is null ? null : SpaceAppearAnimation.Displaced(prevLayout, _slideCurrent, _addSlideCurrent);
         ClearSpaceSlideState();
         if (_appear is not null && _appear.TargetsSameLayout(_layout))
         {
@@ -757,7 +758,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         else
         {
             StopAppearAnimation();
-            _appear = SpaceAppearAnimation.TryStart(prevState, prevLayout, state, _layout);
+            _appear = SpaceAppearAnimation.TryStart(prevState, shownLayout, state, _layout);
             if (_appear is not null)
             {
                 _appearStartTicks = Stopwatch.GetTimestamp();
@@ -1961,6 +1962,8 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         return wasDragging;
     }
 
+    internal void AbortDrag() => ResetDragState();
+
     private int DragThresholdPx => Math.Max(6, (int)Math.Round(6 * (_layout?.DpiScale ?? 1.0)));
 
     private void OnKeyDown(int vk)
@@ -2468,6 +2471,7 @@ public sealed class MultiMonitorOverview : IDisposable
                               states.Any(st => !visible.TryGetValue(st.Monitor.Id, out var wa) || wa != st.Monitor.WorkArea);
         if (monitorsChanged)
         {
+            foreach (var ov in _overlays.Values) ov.AbortDrag();
             CancelAllDrags();
         }
 

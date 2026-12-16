@@ -245,9 +245,8 @@ public static class WindowsInstaller
     /// <summary>
     /// スタートメニューの LiltSpace.lnk を管理する。
     /// 通常起動時は MSI インストール先から実行中（または既存 .lnk あり）の場合のみ同期し、ポータブル試用時の無断作成を防ぐ。
-    /// forceCreate=true（ユーザーが「ショートカットの場所を開く」を押した時）は未作成でも作成する。
     /// </summary>
-    public static bool EnsureStartMenuShortcut(string themeId, FileLog? log = null, bool forceCreate = false)
+    public static bool EnsureStartMenuShortcut(string themeId, FileLog? log = null)
     {
         var themedIco = AppIconRenderer.WriteThemeIcons(AppPaths.DataDir, themeId);
         if (PackageIdentity.IsPackaged)
@@ -266,7 +265,7 @@ public static class WindowsInstaller
             return true;
         }
 
-        if (!forceCreate && !IsRunningFromInstallDir())
+        if (!IsRunningFromInstallDir())
         {
             return false;
         }

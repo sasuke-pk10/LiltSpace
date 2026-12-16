@@ -113,7 +113,7 @@ public static class Program
                 var jPath = defaultJournalPath;
                 var jIdx = Array.FindIndex(args, a => a.Equals("--journal", StringComparison.OrdinalIgnoreCase));
                 if (jIdx >= 0 && jIdx + 1 < args.Length) jPath = args[jIdx + 1];
-                return CrashRecovery.RunWatchdog(parentPid, jPath, log);
+                return CrashRecovery.RunWatchdog(parentPid, jPath, log, AppPaths.SessionLayoutPath);
             }
         }
 
@@ -169,6 +169,11 @@ public static class Program
             {
                 log.Warn($"起動時に前回異常終了の残留ウィンドウ {bootRecovery.RestoredCount} 件を自動復元しました。");
             }
+            if (bootRecovery.Status == JournalStatus.Corrupted || bootRecovery.RestoredCount > 0 || bootRecovery.RemainingWindows.Count > 0)
+            {
+                // 前回は異常終了だったので、その時点の配置の記憶で窓を振り分け直さない
+                try { new SessionLayoutStore(AppPaths.SessionLayoutPath).Clear(); } catch { }
+            }
 
             // MSI 導入環境なら旧自動起動パス修復・旧更新 MSI キャッシュ掃除を実行
             WindowsInstaller.RepairStartupPathIfInstalled(log);
@@ -189,7 +194,7 @@ public static class Program
 
             // 非パッケージ版（MSI / ポータブル）のみスタートメニュー .lnk と手動 AUMID を同期。
             // MSIX 版は OS が割り当てるパッケージ AUMID とスタートメニュー登録をそのまま利用する。
-            WindowsInstaller.EnsureStartMenuShortcut(loaded.Settings.Theme, log, forceCreate: false);
+            WindowsInstaller.EnsureStartMenuShortcut(loaded.Settings.Theme, log);
             WindowsInstaller.ApplyThemeIcons(loaded.Settings.Theme, log);
             if (!isPackaged)
             {

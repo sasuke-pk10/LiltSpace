@@ -541,7 +541,7 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
                 {
                     wp.flags |= NativeMethods.WPF_RESTORETOMAXIMIZED;
                 }
-                else
+                else if (maximized == false)
                 {
                     wp.flags &= ~NativeMethods.WPF_RESTORETOMAXIMIZED;
                 }

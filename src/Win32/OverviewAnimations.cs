@@ -50,6 +50,20 @@ public sealed class SpaceAppearAnimation
 
     public void Retarget(OverviewLayout layout) => _to = layout;
 
+    /// <summary>ドラッグで開いた隙間などのずれを足し、いま画面に出ている配置を返す。</summary>
+    public static OverviewLayout Displaced(OverviewLayout layout, IReadOnlyDictionary<int, double> cardDx, double addDx)
+    {
+        var add = (int)Math.Round(addDx);
+        if (add == 0 && cardDx.Values.All(dx => (int)Math.Round(dx) == 0)) return layout;
+        var cards = layout.SpaceCards.Select(c =>
+        {
+            var dx = (int)Math.Round(cardDx.GetValueOrDefault(c.SpaceId, 0.0));
+            return dx == 0 ? c : c with { Rect = c.Rect with { X = c.Rect.X + dx }, PreviewRect = c.PreviewRect with { X = c.PreviewRect.X + dx } };
+        }).ToList();
+        var addRect = layout.AddSpaceRect is { } r && add != 0 ? r with { X = r.X + add } : layout.AddSpaceRect;
+        return layout with { SpaceCards = cards, AddSpaceRect = addRect };
+    }
+
     public static double Ease(double t)
     {
         t = Math.Clamp(t, 0.0, 1.0);

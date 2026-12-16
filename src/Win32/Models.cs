@@ -88,10 +88,10 @@ public interface IPlatformAdapter
     bool IsWindowZoomed(long hwnd) => false;
     bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect = null) =>
         MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode: null);
-    bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode);
+    bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode) =>
+        MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode, maximized: null);
     /// <param name="maximized">記憶した最大化状態。null なら現在の状態を保つ。</param>
-    bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode, bool? maximized) =>
-        MoveWindowToMonitor(window, targetMonitor, savedRect, hideMode);
+    bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode, bool? maximized);
     long GetForegroundWindow();
     bool TryActivateWindow(long hwnd, bool restoreMinimized = true, bool behindOverlay = false);
     bool LockForeground(bool locked) => false;
@@ -111,7 +111,6 @@ public interface IPlatformAdapter
         IEnumerable<long>? targetWindowHandles = null,
         Action? onPanStarted = null,
         Action? onFinished = null,
-        int? settleMs = null,
         SlideLanding? landing = null);
     void CancelSpaceTransition();
     string LastTransitionBeginSource => "live_screen";

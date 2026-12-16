@@ -76,8 +76,8 @@ public sealed class SpacesController
     private readonly Dictionary<(long Hwnd, string MonitorId), PixelRect> _savedWindowRects = [];
     private readonly TopologyLayoutMemory _topologyMemory = new();
     private readonly Dictionary<long, WindowPlacement> _windowPlacements = [];
-    private readonly Dictionary<long, bool> _pendingMaximize = [];
     private string? _currentTopologyKey;
+    private bool _displayChangedSinceRestore;
     private bool _layoutDirty;
     private bool _layoutWriteScheduled;
     private readonly HashSet<WindowRef> _pendingShow = [];
@@ -273,7 +273,9 @@ public sealed class SpacesController
         TopologyKey.From(monitors.Select(m => m.StableKey));
 
     /// <summary>モニター構成が変わったとき、その構成で最後に使っていたスペースとウィンドウ配置を戻す。</summary>
-    private bool TryRestoreTopology(string key, IReadOnlyList<MonitorInfo> monitors, TopologyApplyMode mode)
+    /// <returns>窓を隠す・表示する・移すのいずれかを行ったか。</returns>
+    /// <param name="justMoved">この整合で既に動かした窓。記憶どおりに見えても置き直す。</param>
+    private bool TryRestoreTopology(string key, IReadOnlyList<MonitorInfo> monitors, TopologyApplyMode mode, IReadOnlySet<WindowRef> justMoved)
     {
         var saved = _topologyMemory.Get(key);
         if (saved is null) return false;
@@ -282,21 +284,22 @@ public sealed class SpacesController
 
         var monById = monitors.ToDictionary(m => m.Id, StringComparer.Ordinal);
         var layout = new List<RememberedMonitorLayout>();
-        var placements = new Dictionary<long, WindowPlacement>();
+        var remembered = new Dictionary<WindowRef, WindowPlacement>();
         foreach (var (index, monitorId) in match.OrderBy(kv => kv.Key))
         {
-            var remembered = saved.Monitors[index];
+            var mon = saved.Monitors[index];
             layout.Add(new RememberedMonitorLayout(
                 monitorId,
-                remembered.ActiveIndex,
-                remembered.Spaces.Select(sp => new RememberedSpace(sp.LastFocused, sp.Windows.Select(w => w.Window).ToList())).ToList()));
-            var wa = monById[monitorId].WorkArea;
-            foreach (var w in remembered.Spaces.SelectMany(sp => sp.Windows))
+                mon.ActiveIndex,
+                mon.Spaces.Select(sp => new RememberedSpace(sp.LastFocused, sp.Windows.Select(w => w.Window).ToList())).ToList()));
+            var target = monById[monitorId];
+            var wa = target.WorkArea;
+            foreach (var w in mon.Spaces.SelectMany(sp => sp.Windows))
             {
                 PixelRect? abs = w.Rect is { } r
                     ? new PixelRect(wa.Left + r.X, wa.Top + r.Y, wa.Left + r.X + r.Width, wa.Top + r.Y + r.Height)
                     : null;
-                placements[w.Window.Handle] = new WindowPlacement(monitorId, abs, w.Maximized);
+                remembered[w.Window] = new WindowPlacement(target.StableKey, abs, w.Maximized);
             }
         }
 
@@ -304,53 +307,86 @@ public sealed class SpacesController
         var foreground = _platform.GetForegroundWindow();
         var before = _manager.SnapshotState();
         var plan = _manager.ApplyTopologyLayout(layout, visible, _platform.IsSameWindowAlive, mode);
+
+        var placements = new Dictionary<WindowRef, WindowPlacement>();
+        var hidden = plan.Hide.ToHashSet();
+        var onScreen = visible.Where(v => !v.IsMinimized && !v.IsParked).ToDictionary(v => v.Window, v => v.MonitorId);
+        var alreadyPlaced = new HashSet<WindowRef>();
         foreach (var rel in plan.EffectiveRelocate)
         {
-            if (!placements.TryGetValue(rel.Window.Handle, out var p) || p.MonitorId != rel.TargetMonitorId) continue;
-            if (p.Rect is { } abs) _savedWindowRects[(rel.Window.Handle, rel.TargetMonitorId)] = abs;
-            if (p.Rect is not null || p.Maximized) _pendingMaximize[rel.Window.Handle] = p.Maximized;
-            _windowPlacements[rel.Window.Handle] = p;
+            if (!remembered.TryGetValue(rel.Window, out var p) || !monById.TryGetValue(rel.TargetMonitorId, out var target) || p.MonitorKey != target.StableKey) continue;
+            if (p.Rect is null && !p.Maximized) continue;
+            placements[rel.Window] = p;
+            if (!hidden.Contains(rel.Window) &&
+                !justMoved.Contains(rel.Window) &&
+                onScreen.TryGetValue(rel.Window, out var currentMonitor) &&
+                currentMonitor == rel.TargetMonitorId &&
+                IsAlreadyPlaced(rel.Window.Handle, p))
+            {
+                alreadyPlaced.Add(rel.Window);
+            }
         }
-        bool applied;
-        try
+        if (alreadyPlaced.Count > 0)
         {
-            applied = ApplyPlan(plan, before, monitors, deferPostJournal: false);
+            plan = plan with { Relocate = plan.EffectiveRelocate.Where(r => !alreadyPlaced.Contains(r.Window)).ToList() };
         }
-        finally
+
+        if (!ApplyPlan(plan, before, monitors, deferPostJournal: false, placements: placements)) return false;
+
+        foreach (var (window, p) in placements)
         {
-            _pendingMaximize.Clear();
+            if (alreadyPlaced.Contains(window)) continue;
+            var target = monitors.First(m => m.StableKey == p.MonitorKey);
+            if (p.Rect is { } abs) _savedWindowRects[(window.Handle, target.Id)] = abs;
+            _windowPlacements[window.Handle] = p;
         }
-        if (!applied) return false;
 
         var focusLost = mode == TopologyApplyMode.Startup || plan.Hide.Any(w => w.Handle == foreground);
         if (focusLost && plan.Focus is long fh && fh > 0 && !IsLeftMinimized(fh))
         {
             _platform.TryActivateWindow(fh, restoreMinimized: false);
         }
-        _log?.Info($"モニター構成の記憶からスペースを復元しました (mode={mode}, monitors={match.Count}, hidden={plan.Hide.Count}, moved={plan.EffectiveRelocate.Count})");
-        return true;
+        var changed = plan.Hide.Count > 0 || plan.Show.Count > 0 || plan.EffectiveRelocate.Count > 0;
+        _log?.Info($"モニター構成の記憶からスペースを復元しました (mode={mode}, monitors={match.Count}, hidden={plan.Hide.Count}, shown={plan.Show.Count}, moved={plan.EffectiveRelocate.Count})");
+        return changed;
     }
 
-    private void UpdateWindowPlacements(IReadOnlyList<VisibleWindow> visible)
+    private bool IsAlreadyPlaced(long hwnd, WindowPlacement p)
     {
+        var zoomed = _platform.IsWindowZoomed(hwnd);
+        if (zoomed != p.Maximized) return false;
+        if (p.Rect is not { } want || zoomed) return true;
+        return _platform.GetWindowRect(hwnd) is { } cur &&
+               Math.Abs(cur.Left - want.Left) <= TopologySnapshot.RectTolerancePx &&
+               Math.Abs(cur.Top - want.Top) <= TopologySnapshot.RectTolerancePx &&
+               Math.Abs(cur.Width - want.Width) <= TopologySnapshot.RectTolerancePx &&
+               Math.Abs(cur.Height - want.Height) <= TopologySnapshot.RectTolerancePx;
+    }
+
+    private void UpdateWindowPlacements(IReadOnlyList<VisibleWindow> visible, IReadOnlyDictionary<long, PixelRect> onScreenRects, IReadOnlyList<MonitorInfo> monitors)
+    {
+        var keyById = monitors.ToDictionary(m => m.Id, m => m.StableKey, StringComparer.Ordinal);
         foreach (var v in visible)
         {
-            if (v.IsMinimized || v.IsParked) continue;
+            if (v.IsMinimized || v.IsParked || !keyById.TryGetValue(v.MonitorId, out var monitorKey)) continue;
             var h = v.Window.Handle;
             var zoomed = _platform.IsWindowZoomed(h);
             _windowPlacements.TryGetValue(h, out var previous);
             PixelRect? rect;
             if (zoomed)
             {
-                rect = previous is not null && previous.MonitorId == v.MonitorId ? previous.Rect : null;
+                // 最大化中は通常時の矩形が取れないので、同じモニターで最後に見た通常矩形を引き継ぐ
+                rect = previous is not null && previous.MonitorKey == monitorKey ? previous.Rect : null;
+            }
+            else if (onScreenRects.TryGetValue(h, out var r))
+            {
+                rect = r;
             }
             else
             {
-                var r = _platform.GetWindowRect(h);
-                if (r is not { Width: > 0, Height: > 0 } || r.Value.Left <= -20000 || r.Value.Top <= -20000) continue;
-                rect = r;
+                continue;
             }
-            _windowPlacements[h] = new WindowPlacement(v.MonitorId, rect, zoomed);
+            _windowPlacements[h] = new WindowPlacement(monitorKey, rect, zoomed);
         }
     }
 
@@ -365,7 +401,7 @@ public sealed class SpacesController
                 sp.LastFocusedHandle,
                 sp.Windows.Select(w =>
                 {
-                    if (!_windowPlacements.TryGetValue(w.Handle, out var p) || p.MonitorId != m.Id)
+                    if (!_windowPlacements.TryGetValue(w.Handle, out var p) || p.MonitorKey != m.StableKey)
                     {
                         return new TopologyWindow(w, null, false);
                     }
@@ -422,7 +458,8 @@ public sealed class SpacesController
         _sessionLayout?.Clear();
     }
 
-    private sealed record WindowPlacement(string MonitorId, PixelRect? Rect, bool Maximized);
+    /// <summary>窓の通常時の矩形と最大化状態。モニターは番号の振り直しに影響されない安定キーで持つ。</summary>
+    private sealed record WindowPlacement(string MonitorKey, PixelRect? Rect, bool Maximized);
 
     public void Shutdown(bool saveSessionLayout = true)
     {
@@ -542,6 +579,7 @@ public sealed class SpacesController
         _timers.SetOnce(TimerDisplay, DisplayDebounceMs, () =>
         {
             _displaySettling = false;
+            _displayChangedSinceRestore = true;
             _platform.RefreshTaskbarRects();
             Reconcile(showNotice: true);
             RefreshOverviewIfVisible();
@@ -960,6 +998,7 @@ public sealed class SpacesController
             _log?.Info($"管理者権限ウィンドウ {skipped.Count} 件を UIPI 保護のためスキップしました。");
         }
 
+        var onScreenRects = new Dictionary<long, PixelRect>();
         foreach (var v in visible)
         {
             if (!v.IsMinimized && !v.IsParked)
@@ -969,10 +1008,11 @@ public sealed class SpacesController
                 if (r is { Width: > 0, Height: > 0 } && r.Value.Left > -20000 && r.Value.Top > -20000)
                 {
                     _savedWindowRects[(v.Window.Handle, v.MonitorId)] = r.Value;
+                    onScreenRects[v.Window.Handle] = r.Value;
                 }
             }
         }
-        UpdateWindowPlacements(visible);
+        UpdateWindowPlacements(visible, onScreenRects, monitors);
 
         var fg = _platform.GetForegroundWindow();
         if (fg > 0)
@@ -1003,11 +1043,14 @@ public sealed class SpacesController
         var key = TopologyKeyOf(monitors);
         if (key is not null && !_displaySettling)
         {
-            if (!string.Equals(key, _currentTopologyKey, StringComparison.Ordinal))
+            // 構成が変わったときに加え、同じ構成へ戻った表示変更（抜き差しの瞬断など）でも、
+            // Windows が寄せた窓を安定待ちの間守った記憶へ戻す
+            if (!string.Equals(key, _currentTopologyKey, StringComparison.Ordinal) || _displayChangedSinceRestore)
             {
                 var mode = _currentTopologyKey is null ? TopologyApplyMode.Startup : TopologyApplyMode.DisplayChange;
                 _currentTopologyKey = key;
-                restoredTopology = TryRestoreTopology(key, monitors, mode);
+                _displayChangedSinceRestore = false;
+                restoredTopology = TryRestoreTopology(key, monitors, mode, plan.EffectiveRelocate.Select(r => r.Window).ToHashSet());
                 RememberTopology(key, monitors, writeNow: true);
             }
             else
@@ -1139,9 +1182,6 @@ public sealed class SpacesController
         {
             var targetSpaceId = _manager.ActiveSpaceId(monitor.Id);
             var targetHandles = _manager.ActiveWindows(monitor.Id).Select(w => w.Handle).ToList();
-            int? settleMs = HidesByMinimizing() && targetHandles.Count > 0
-                ? TransitionTimings.SlideMinimizeCaptureSettleMs
-                : null;
 
             _platform.ShowOverlay(monitor, statusAfter);
 
@@ -1162,7 +1202,6 @@ public sealed class SpacesController
                         _platform.TryActivateWindow(f, restoreMinimized: false, behindOverlay: false);
                     }
                 },
-                settleMs: settleMs,
                 landing: new SlideLanding(
                     landing!.Handles,
                     landing.RestoresMinimized,
@@ -2011,7 +2050,8 @@ public sealed class SpacesController
         SpaceManager.StateMemento beforeSnapshot,
         IReadOnlyList<MonitorInfo> monitors,
         bool deferPostJournal,
-        ShowLanding? landing = null)
+        ShowLanding? landing = null,
+        IReadOnlyDictionary<WindowRef, WindowPlacement>? placements = null)
     {
         var hiddenAfter = _manager.HiddenWindows();
         if (plan.Hide.Count > 0)
@@ -2046,9 +2086,8 @@ public sealed class SpacesController
             bool ok;
             if (relocMap.TryGetValue(w.Handle, out var targetMonId) && monById.TryGetValue(targetMonId, out var targetMon))
             {
-                _savedWindowRects.TryGetValue((w.Handle, targetMonId), out var savedRect);
-                var saved = savedRect == default ? (PixelRect?)null : savedRect;
-                ok = _hider.HideWhileMoving(w, hm => _platform.MoveWindowToMonitor(w, targetMon, saved, hm, PendingMaximize(w.Handle)));
+                var (saved, maximized) = MoveTarget(w, targetMonId, placements);
+                ok = _hider.HideWhileMoving(w, hm => _platform.MoveWindowToMonitor(w, targetMon, saved, hm, maximized));
             }
             else
             {
@@ -2066,9 +2105,8 @@ public sealed class SpacesController
         {
             if (hideSet.Contains(rel.Window.Handle)) continue;
             if (!monById.TryGetValue(rel.TargetMonitorId, out var targetMon)) continue;
-            _savedWindowRects.TryGetValue((rel.Window.Handle, rel.TargetMonitorId), out var savedRect);
-            var saved = savedRect == default ? (PixelRect?)null : savedRect;
-            _platform.MoveWindowToMonitor(rel.Window, targetMon, saved, null, PendingMaximize(rel.Window.Handle));
+            var (saved, maximized) = MoveTarget(rel.Window, rel.TargetMonitorId, placements);
+            _platform.MoveWindowToMonitor(rel.Window, targetMon, saved, null, maximized);
         }
 
         // 3. Show（plan.Focus のウィンドウを最後に Show して Z 順の自然さを保つ）
@@ -2123,7 +2161,15 @@ public sealed class SpacesController
         return true;
     }
 
-    private bool? PendingMaximize(long hwnd) => _pendingMaximize.TryGetValue(hwnd, out var maximized) ? maximized : null;
+    /// <summary>
+    /// 移動先での矩形と最大化状態。記憶から戻す窓は記憶の値を使い、通常矩形が分からなければ null にして
+    /// 最大化時の矩形を通常矩形として書き込まないようにする。
+    /// </summary>
+    private (PixelRect? Rect, bool? Maximized) MoveTarget(WindowRef window, string targetMonitorId, IReadOnlyDictionary<WindowRef, WindowPlacement>? placements)
+    {
+        if (placements is not null && placements.TryGetValue(window, out var p)) return (p.Rect, p.Maximized);
+        return _savedWindowRects.TryGetValue((window.Handle, targetMonitorId), out var r) ? (r, null) : (null, null);
+    }
 
     private void FlushJournal()
     {

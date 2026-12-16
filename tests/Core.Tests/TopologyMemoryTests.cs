@@ -19,12 +19,12 @@ public sealed class TopologyMemoryTests : IDisposable
     private static RememberedMonitorLayout Mon(string id, int active, params WindowRef[][] spaces) =>
         new(id, active, spaces.Select(ws => new RememberedSpace(null, ws)).ToList());
 
-    private static TopologySnapshot Snapshot(string key, int rectX = 10) =>
+    private static TopologySnapshot Snapshot(string key, int rectX = 10, long? lastFocused = null) =>
         new(key,
         [
             new TopologyMonitor("stable-a", @"\\.\DISPLAY1", true, 0, 0, 1920, 1080, 0,
             [
-                new TopologySpace(null, [new TopologyWindow(W(1), new SavedRect(rectX, 20, 800, 600), false)]),
+                new TopologySpace(lastFocused, [new TopologyWindow(W(1), new SavedRect(rectX, 20, 800, 600), false)]),
             ]),
         ]);
 
@@ -85,6 +85,78 @@ public sealed class TopologyMemoryTests : IDisposable
         Assert.Equal(2, sm.GetStatus("D7").Total);
         Assert.Contains(w2, sm.GetMonitorSnapshot("D7").Spaces.SelectMany(s => s.Windows));
         Assert.Contains(w3, sm.GetMonitorSnapshot("D7").Spaces.SelectMany(s => s.Windows));
+    }
+
+    [Fact]
+    public void Another_Monitor_Taking_The_Same_Number_Does_Not_Get_The_Unplugged_Monitors_Spaces()
+    {
+        var sm = new SpaceManager();
+        var w1 = W(1);
+        var w2 = W(2);
+        var w3 = W(3);
+        var alive = new HashSet<WindowRef> { w1, w2, w3 };
+        var withX = new Dictionary<string, string> { ["D1"] = "laptop", ["D2"] = "monitor-x" };
+        sm.Reconcile(["D1", "D2"], [new(w1, "D1"), new(w2, "D2")], alive.Contains, "D1", stableIds: withX);
+        sm.AddSpace("D2");
+        sm.Reconcile(["D1", "D2"], [new(w1, "D1"), new(w3, "D2")], alive.Contains, "D1", stableIds: withX);
+        sm.Reconcile(["D1"], [new(w1, "D1"), new(w3, "D1")], alive.Contains, "D1",
+            stableIds: new Dictionary<string, string> { ["D1"] = "laptop" });
+
+        var plugY = sm.Reconcile(["D1", "D2"], [new(w1, "D1"), new(w3, "D1")], alive.Contains, "D1",
+            stableIds: new Dictionary<string, string> { ["D1"] = "laptop", ["D2"] = "monitor-y" });
+
+        Assert.Equal(new SpaceStatus(1, 1), sm.GetStatus("D2"));
+        Assert.Empty(sm.GetMonitorSnapshot("D2").Spaces[0].Windows);
+        Assert.DoesNotContain(plugY.EffectiveRelocate, r => r.TargetMonitorId == "D2");
+
+        sm.Reconcile(["D1", "D2", "D3"], [new(w1, "D1"), new(w3, "D1")], alive.Contains, "D1",
+            stableIds: new Dictionary<string, string> { ["D1"] = "laptop", ["D2"] = "monitor-y", ["D3"] = "monitor-x" });
+
+        Assert.Equal([[w2], [w3]], sm.GetMonitorSnapshot("D3").Spaces.Select(s => s.Windows.ToArray()));
+        Assert.Equal([w1], sm.GetMonitorSnapshot("D1").Spaces.Single().Windows);
+    }
+
+    [Fact]
+    public void Two_Monitors_Swapping_Numbers_Keep_Their_Own_Spaces()
+    {
+        var sm = new SpaceManager();
+        var w1 = W(1);
+        var w2 = W(2);
+        var w3 = W(3);
+        var alive = new HashSet<WindowRef> { w1, w2, w3 };
+        var before = new Dictionary<string, string> { ["D1"] = "panel-a", ["D2"] = "panel-b" };
+        sm.Reconcile(["D1", "D2"], [new(w1, "D1"), new(w2, "D2")], alive.Contains, "D1", stableIds: before);
+        sm.AddSpace("D2");
+        sm.Reconcile(["D1", "D2"], [new(w1, "D1"), new(w3, "D2")], alive.Contains, "D1", stableIds: before);
+
+        var plan = sm.Reconcile(["D1", "D2"], [new(w1, "D2"), new(w3, "D1")], alive.Contains, "D2",
+            stableIds: new Dictionary<string, string> { ["D1"] = "panel-b", ["D2"] = "panel-a" });
+
+        Assert.Equal([[w2], [w3]], sm.GetMonitorSnapshot("D1").Spaces.Select(s => s.Windows.ToArray()));
+        Assert.Equal(new SpaceStatus(2, 2), sm.GetStatus("D1"));
+        Assert.Equal([w1], sm.GetMonitorSnapshot("D2").Spaces.Single().Windows);
+        Assert.Empty(plan.Hide);
+        Assert.Empty(plan.Show);
+    }
+
+    [Fact]
+    public void Restored_Layout_Focuses_The_Window_Last_Used_In_The_Active_Space()
+    {
+        var sm = new SpaceManager();
+        var w1 = W(1);
+        var w2 = W(2);
+        var w3 = W(3);
+        var alive = new HashSet<WindowRef> { w1, w2, w3 };
+        sm.Reconcile(["M1"], [new(w1, "M1"), new(w2, "M1"), new(w3, "M1")], alive.Contains, "M1");
+
+        var plan = sm.ApplyTopologyLayout(
+            [new RememberedMonitorLayout("M1", 1, [new RememberedSpace(null, [w1]), new RememberedSpace(w3.Handle, [w2, w3])])],
+            [new(w1, "M1"), new(w2, "M1"), new(w3, "M1")],
+            alive.Contains,
+            TopologyApplyMode.Startup);
+
+        Assert.Equal(w3.Handle, plan.Focus);
+        Assert.Equal(w3.Handle, sm.GetMonitorSnapshot("M1").Spaces[1].LastFocusedHandle);
     }
 
     [Fact]
@@ -263,7 +335,7 @@ public sealed class TopologyMemoryTests : IDisposable
         var store = new SessionLayoutStore(Path.Combine(_tempDir, "session-layout.json"));
         var memory = new TopologyLayoutMemory();
         memory.Put(Snapshot("one"));
-        memory.Put(Snapshot("two", rectX: 50));
+        memory.Put(Snapshot("two", rectX: 50, lastFocused: 1));
 
         Assert.True(store.SaveTopologies(memory.All, sessionId: 3, logonLuid: "00000000:00000001"));
 
@@ -272,6 +344,7 @@ public sealed class TopologyMemoryTests : IDisposable
         var restored = SessionLayoutStore.ReadTopologies(loaded);
         Assert.Equal(["two", "one"], restored.Select(t => t.Key).ToArray());
         Assert.Equal(new SavedRect(50, 20, 800, 600), restored[0].Monitors[0].Spaces[0].Windows[0].Rect);
+        Assert.Equal(1, restored[0].Monitors[0].Spaces[0].LastFocused);
         Assert.Null(store.Load(expectedSessionId: 4, expectedLogonLuid: "00000000:00000001"));
         Assert.Null(store.Load(expectedSessionId: 3, expectedLogonLuid: "00000000:00000002"));
 
@@ -306,6 +379,33 @@ public sealed class TopologyMemoryTests : IDisposable
         Assert.Equal("lap", monitor.StableId);
         Assert.Equal(1, monitor.ActiveIndex);
         Assert.Equal(W(2), monitor.Spaces[1].Windows[0].Window);
+        Assert.Equal(2, monitor.Spaces[1].LastFocused);
         Assert.Equal(TopologyKey.From(["lap"]), converted.Key);
+    }
+
+    [Fact]
+    public void Layout_File_From_The_Previous_Version_Still_Converts_When_Monitor_Numbers_Changed()
+    {
+        var path = Path.Combine(_tempDir, "session-layout.json");
+        File.WriteAllText(path, """
+        {
+          "version": 1,
+          "sessionId": 3,
+          "savedAtUtc": "2026-12-01T00:00:00Z",
+          "monitors": [
+            { "monitorId": "\\\\.\\DISPLAY1", "activeIndex": 0, "spaces": [ { "windows": [ { "handle": 1, "processId": 1001, "className": "Class1" } ] } ] },
+            { "monitorId": "\\\\.\\DISPLAY2", "activeIndex": 0, "spaces": [ { "windows": [ { "handle": 2, "processId": 1002, "className": "Class2" } ] } ] }
+          ]
+        }
+        """);
+        var loaded = new SessionLayoutStore(path).Load(expectedSessionId: 3);
+        Assert.NotNull(loaded);
+
+        var converted = SessionLayoutStore.ConvertLegacy(loaded, [new(@"\\.\DISPLAY5", "ext", false, 1920, 0), new(@"\\.\DISPLAY4", "lap", true, 0, 0)]);
+
+        Assert.NotNull(converted);
+        Assert.Equal(2, converted.Monitors.Count);
+        Assert.Equal(["ext", "lap"], converted.Monitors.Select(m => m.StableId).Order().ToArray());
+        Assert.Equal(TopologyKey.From(["lap", "ext"]), converted.Key);
     }
 }

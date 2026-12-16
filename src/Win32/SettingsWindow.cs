@@ -215,7 +215,7 @@ public static class SettingsWindowCalculator
 /// <summary>
 /// Windows 11 ダーク Fluent 調ネイティブ Win32 + GDI+ 設定ウィンドウ（Python v1.4.1 完全準拠）。
 /// DWM ダークタイトルバー（#202020）・AUMID/Relaunch* ピン留め対応・3×2 テーマカード・
-/// 5 枚スタックカード・ショートカット変更・自動作業領域縮小を備える。
+/// 4 枚スタックカード・ショートカット変更・自動作業領域縮小を備える。
 /// </summary>
 public sealed class Win32SettingsWindow : IDisposable
 {
@@ -585,7 +585,7 @@ public sealed class Win32SettingsWindow : IDisposable
                 GdiPlusHelper.DrawText(g, fam, tc.DisplayName, textRect, 11.2f * s, selected ? primary : secondary, bold: selected);
             }
 
-            // セクション 2: 一般（5 枚スタックカード）
+            // セクション 2: 一般（4 枚スタックカード）
             Heading("一般", l.GeneralTitleRect);
             foreach (var card in l.GeneralCards)
             {
@@ -599,7 +599,7 @@ public sealed class Win32SettingsWindow : IDisposable
             CardText(startupCard, "Windows 起動時に自動で開始", "サインインすると LiltSpace を常駐させます", l.StartupToggleRect.X);
             DrawToggleSwitch(g, l.StartupToggleRect, _startupEnabled, _hover.Kind == "startup", theme);
 
-            CardText(restoreCard, "前回のスペース構成を復元", "モニター構成ごとの配置を再起動後も戻します", l.RestoreToggleRect.X);
+            CardText(restoreCard, "終了後もスペース構成を記憶", "同じサインイン中にアプリを開き直すと戻します", l.RestoreToggleRect.X);
             DrawToggleSwitch(g, l.RestoreToggleRect, _settings.RestoreLayoutOnRestart, _hover.Kind == "restore", theme);
 
             CardText(monitorCard, "切り替えの対象モニター", "ショートカットで操作するモニターの決め方", l.MonitorCursorPillRect.X);
@@ -615,7 +615,6 @@ public sealed class Win32SettingsWindow : IDisposable
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeMinimize, theme, s);
             DrawSegmentPill(g, fam, l.HideModeHidePillRect, "タスクバーからも隠す", !isMinimizeMode,
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeHide, theme, s);
-
 
             // セクション 3: ショートカットキー
             Heading("ショートカットキー", l.HotkeyTitleRect);
