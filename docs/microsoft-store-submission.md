@@ -25,9 +25,9 @@
    - `STORE_PUBLISHER`：`Package/Identity/Publisher` の値（`CN=...` をそのまま）
    - `STORE_PUBLISHER_DISPLAY_NAME`：`PublisherDisplayName` の値
 2. GitHub の **Actions → `Build Microsoft Store MSIX Package` → Run workflow** を実行します。
-3. 完了したランの Artifacts から **`LiltSpace-v0.1.0-store-msix`** をダウンロードします。
-   - `LiltSpace-v0.1.0-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
-   - `LiltSpace-v0.1.0-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
+3. 完了したランの Artifacts から **`LiltSpace-v0.1.1-store-msix`** をダウンロードします。
+   - `LiltSpace-v0.1.1-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
+   - `LiltSpace-v0.1.1-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
 
 ---
 
@@ -82,6 +82,6 @@ When running as an MSIX / Microsoft Store package, LiltSpace completely disables
 Partner Center へ提出する前に手元の Windows PC で実機確認する手順です：
 
 1. Windows の **「設定 → システム → 開発者向け」** で開発者モード（またはサイドロード）を有効にします。
-2. ダウンロードした `LiltSpace-v0.1.0-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
-3. `LiltSpace-v0.1.0-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューに「更新を確認」が表示されないこと）を確認します。
+2. ダウンロードした `LiltSpace-v0.1.1-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
+3. `LiltSpace-v0.1.1-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューに「更新を確認」が表示されないこと）を確認します。
 4. 確認後、Windows の「設定 → アプリ → インストールされているアプリ」からアンインストールできます。
