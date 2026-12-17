@@ -1,6 +1,6 @@
 # LiltSpace Microsoft Store（MSIX）提出手順書
 
-ソースコードリポジトリを **Private（非公開）のまま**、Microsoft Store の無料署名と Store 配信を使って **LiltSpace** を公開するための手順です。
+Microsoft Store の無料署名と Store 配信を使って **LiltSpace** を公開するための手順です。初回の提出は 1〜5、2 回目以降（バージョンアップ）の提出は 6 を参照してください。
 
 ---
 
@@ -25,19 +25,21 @@
    - `STORE_PUBLISHER`：`Package/Identity/Publisher` の値（`CN=...` をそのまま）
    - `STORE_PUBLISHER_DISPLAY_NAME`：`PublisherDisplayName` の値
 2. GitHub の **Actions → `Build Microsoft Store MSIX Package` → Run workflow** を実行します。
-3. 完了したランの Artifacts から **`LiltSpace-v0.1.1-store-msix`** をダウンロードします。
-   - `LiltSpace-v0.1.1-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
-   - `LiltSpace-v0.1.1-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
+3. 完了したランの Artifacts から **`LiltSpace-v0.1.2-store-msix`** をダウンロードします。
+   - `LiltSpace-v0.1.2-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
+   - `LiltSpace-v0.1.2-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
 
 ---
 
-## 3. プライバシーポリシー URL ＆ サポート URL の公開（コードは非公開のまま）
+## 3. プライバシーポリシー URL ＆ サポート URL の公開
 
 Microsoft Store では、外部から HTTPS で閲覧できる **プライバシーポリシー URL** と **サポート URL** が必須です。  
-ソースコードリポジトリは **Private のまま** にして、以下のいずれかで `PRIVACY.md` と `SUPPORT.md` だけを一般公開してください：
+本リポジトリは公開されているため、次の URL をそのまま指定できます（`main` にマージすると自動で最新になります）：
 
-- **方法 A（もっとも簡単）**: 公開用の空リポジトリ（例：`sasuke-pk10/liltspace-docs`）を作成し、本リポジトリの `PRIVACY.md` と `SUPPORT.md` だけを置いて GitHub URL（または GitHub Pages）を使う。
-- **方法 B**: ご自身の Web サイト / Notion 公開ページ等に `PRIVACY.md` と `SUPPORT.md` の内容を掲載し、その HTTPS URL を指定する。
+- プライバシーポリシー：`https://github.com/sasuke-pk10/LiltSpace/blob/main/PRIVACY.md`
+- サポート：`https://github.com/sasuke-pk10/LiltSpace/blob/main/SUPPORT.md`
+
+別の場所（公開用リポジトリ・自分の Web サイト・Notion 公開ページなど）に内容を写して掲載している場合は、`PRIVACY.md` を変更した版を出すたびに、掲載先の内容も同じに更新してください。
 
 ---
 
@@ -82,6 +84,33 @@ When running as an MSIX / Microsoft Store package, LiltSpace never downloads or 
 Partner Center へ提出する前に手元の Windows PC で実機確認する手順です：
 
 1. Windows の **「設定 → システム → 開発者向け」** で開発者モード（またはサイドロード）を有効にします。
-2. ダウンロードした `LiltSpace-v0.1.1-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
-3. `LiltSpace-v0.1.1-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューと設定画面の「更新を確認」を押すと、サイドロード版のため「Microsoft Store から入手した版ではない」旨の案内が出て異常終了しないこと）を確認します。
+2. ダウンロードした `LiltSpace-v0.1.2-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
+3. `LiltSpace-v0.1.2-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューと設定画面の「更新を確認」を押すと、サイドロード版のため「Microsoft Store から入手した版ではない」旨の案内が出て異常終了しないこと）を確認します。
 4. 確認後、Windows の「設定 → アプリ → インストールされているアプリ」からアンインストールできます。
+
+---
+
+## 6. バージョンアップ版の提出（2 回目以降）
+
+1. `Directory.Build.props` の `<Version>` を上げた変更を `main` にマージします。Store は前回より大きいバージョンしか受け付けません（例：`0.1.1` → `0.1.2`。パッケージのバージョンは自動で `0.1.2.0` になります）。
+2. 手順 2 のワークフローを実行し、Artifacts から `LiltSpace-v0.1.2-store-x64.msix` を取得します。
+3. Partner Center でアプリの概要ページを開き、**「更新」（Update）** を押して新しい申請を作成します。前回の申請の内容が引き継がれます。
+4. **パッケージ**：新しい `.msix` をアップロードします。前回の `.msix` が一覧に残っていても新しいバージョンが優先して配られますが、不要なら削除してかまいません。
+5. **ストア登録情報 → このバージョンの新機能（What's new in this version）**：変更点を記入します（下の例）。
+6. **審査員向けメモ**：手順 4 の「審査員向けメモ」を最新の文面に貼り替えます（v0.1.2 から「4. Updates」の内容が変わっています）。
+7. **プライバシーポリシー**：`PRIVACY.md` を変更した版では、手順 3 の掲載先が最新になっていることを確認します（v0.1.2 では更新時の通信の説明を変更しています）。
+8. 申請を提出します。審査に通ると、インストール済みのユーザーには Microsoft Store の更新として届きます。
+
+### v0.1.2 の「このバージョンの新機能」の例
+
+```text
+・トレイメニューと設定画面から更新を確認できるようになりました。新しいバージョンの準備ができると「更新して再起動」で適用できます。
+・設定に「自動で更新を確認」を追加しました（オフにすると、自分で確認したときだけ確認します）。
+・ウィンドウをスペースへドロップしたときの吸い込みアニメーションを、画面の描画に合わせてなめらかにしました。
+```
+
+```text
+- Check for updates from the tray menu or Settings. When an update is ready, "Update and restart" applies it.
+- New "Check for updates automatically" setting (turn it off to check only when you ask).
+- The fly-in animation when you drop a window onto a space now follows the display refresh for smoother motion.
+```
