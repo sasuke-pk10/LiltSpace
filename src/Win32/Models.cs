@@ -33,6 +33,42 @@ public sealed record SlideLanding(
     bool RestoresMinimized,
     Action<IReadOnlyList<long>>? OnTimedOut = null);
 
+/// <summary>更新の確認から適用までの段階。トレイと設定画面のボタン表示を決める。</summary>
+public enum UpdatePhase
+{
+    Idle,
+    Checking,
+    Ready,
+    Applying,
+}
+
+/// <param name="Version">準備できた新しいバージョン（分かるときだけ）。</param>
+public readonly record struct UpdateUiState(UpdatePhase Phase, string? Version = null)
+{
+    public static UpdateUiState Idle => new(UpdatePhase.Idle);
+}
+
+/// <summary>トレイメニューと設定画面のボタンに出す、更新の段階ごとの文言。</summary>
+public static class UpdateUiText
+{
+    /// <returns>Apply: 「更新して再起動」項目（準備ができたときだけ）。Check: 確認項目。</returns>
+    public static (string? Apply, string Check) TrayItems(UpdateUiState state) => state.Phase switch
+    {
+        UpdatePhase.Ready => (state.Version is { Length: > 0 } v ? $"更新して再起動（v{v}）" : "更新して再起動", "更新を確認"),
+        UpdatePhase.Checking => (null, "更新を確認中…"),
+        UpdatePhase.Applying => (null, "更新を適用中…"),
+        _ => (null, "更新を確認"),
+    };
+
+    public static string SettingsButton(UpdatePhase phase) => phase switch
+    {
+        UpdatePhase.Ready => "更新して再起動",
+        UpdatePhase.Checking => "確認中…",
+        UpdatePhase.Applying => "更新中…",
+        _ => "更新を確認",
+    };
+}
+
 public static class TransitionTimings
 {
     public const int SlideMinimizeCaptureSettleMs = 220;
@@ -126,6 +162,8 @@ public interface IPlatformAdapter
     void ClearFullSpaceSnapshots();
     void InvalidateSpaceSnapshot(int spaceId) { }
     void CaptureWindowPreview(long hwnd);
+    /// <summary>直前に撮ったプレビューがなければ撮る。ドラッグ開始時に撮った画像があるドロップでは撮り直さない。</summary>
+    void EnsureWindowPreview(long hwnd) => CaptureWindowPreview(hwnd);
 
     bool IsOverviewVisible { get; }
     bool IsOverviewInteracting { get; }
@@ -134,6 +172,8 @@ public interface IPlatformAdapter
     void CloseOverview(bool animate = false, long focusHwnd = 0, Action? onBeforeHide = null);
     void RestoreOverviewFocus() { }
     void CancelOverviewCloseAnimation() { }
+    /// <summary>スペース一覧の吸い込み・出現アニメが動いている間は処理を後ろへ回し、終わってから実行する。</summary>
+    void RunAfterOverviewAnimations(Action action) => action();
 
     void OpenSettingsWindow(AppSettings settings, bool startupEnabled);
     void UpdateSettingsWindow(AppSettings settings, bool startupEnabled, string? statusMessage = null, bool statusIsError = false);
@@ -142,7 +182,7 @@ public interface IPlatformAdapter
     void SetSpaceHotkeyLabels(string addLabel, string removeLabel);
     void SetTheme(string themeId);
     void SetStartupEnabled(bool enabled);
-    void SetUpdateReadyLabel(string? versionLabel) { }
+    void SetUpdateState(UpdateUiState state) { }
     void NotifyTray(string title, string text, bool warning = false);
     void ShowMessageBox(string title, string text, bool warning = false);
     void OpenFolder(string directory);

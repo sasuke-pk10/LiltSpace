@@ -6,7 +6,7 @@ using LiltSpace.Win32;
 
 namespace LiltSpace.Core.Tests;
 
-public sealed class SpacesControllerTests
+public sealed partial class SpacesControllerTests
 {
     private sealed class FakeTimerScheduler : ITimerScheduler
     {
@@ -83,7 +83,9 @@ public sealed class SpacesControllerTests
         public bool IsPreCoverActive { get; set; }
         public bool PreCoverArmed { get; private set; }
         public string LastTransitionBeginSource { get; set; } = "";
-        public string? UpdateReadyLabel { get; private set; }
+        public List<UpdateUiState> UpdateStates { get; } = [];
+        public UpdateUiState UpdateState => UpdateStates.Count > 0 ? UpdateStates[^1] : UpdateUiState.Idle;
+        public HashSet<int> RegisteredHotkeyIds { get; } = [];
         public bool QuitRequested { get; private set; }
         public int SlideBeginCount { get; private set; }
         public int SlideAnimateCount { get; private set; }
@@ -140,8 +142,12 @@ public sealed class SpacesControllerTests
             ForegroundHwnd = hwnd;
             return true;
         }
-        public int RegisterHotkey(int hotkeyId, Hotkey hotkey) => 0;
-        public void UnregisterHotkey(int hotkeyId) { }
+        public int RegisterHotkey(int hotkeyId, Hotkey hotkey)
+        {
+            RegisteredHotkeyIds.Add(hotkeyId);
+            return 0;
+        }
+        public void UnregisterHotkey(int hotkeyId) => RegisteredHotkeyIds.Remove(hotkeyId);
         public void ShowOverlay(MonitorInfo monitor, SpaceStatus status, string? message = null)
         {
             Events.Add($"hud:{monitor.Id}:{status.Current}/{status.Total}");
@@ -202,7 +208,7 @@ public sealed class SpacesControllerTests
             Events.Add($"set_theme:{themeId}");
         }
         public void SetStartupEnabled(bool enabled) => StartupEnabled = enabled;
-        public void SetUpdateReadyLabel(string? versionLabel) => UpdateReadyLabel = versionLabel;
+        public void SetUpdateState(UpdateUiState state) => UpdateStates.Add(state);
         public void NotifyTray(string title, string text, bool warning = false) => Notifications.Add((title, text, warning));
         public void ShowMessageBox(string title, string text, bool warning = false) { }
         public void OpenFolder(string directory) { }
@@ -996,53 +1002,6 @@ public sealed class SpacesControllerTests
             ctrl.OnForegroundChanged(w2.Handle, w1.Handle);
             timers.FireOnce("ctrl_follow_foreground");
             Assert.Equal(new SpaceStatus(2, 2), manager.GetStatus("M1"));
-        }
-        finally
-        {
-            try { Directory.Delete(dir, recursive: true); } catch { }
-        }
-    }
-
-    [Fact]
-    public void AutoUpdate_Ready_And_ApplyUpdateAndRestart_HandsOff_Msi_And_Saves_Session()
-    {
-        var dir = NewTempDir();
-        try
-        {
-            var settingsPath = Path.Combine(dir, "settings.json");
-            var journalPath = Path.Combine(dir, "recovery.json");
-            var layoutPath = Path.Combine(dir, "session-layout.json");
-            var fakeMsi = Path.Combine(dir, "LiltSpace-v1.5.0-win-x64.msi");
-
-            var hider = new FakeWindowHider();
-            var platform = new FakePlatform(hider);
-            var w1 = new WindowRef(901, 50, "App");
-            platform.AllWindows.Add(new(w1, "M1"));
-
-            var ctrl = new SpacesController(
-                new SpaceManager(), platform, hider, new FakeTimerScheduler(),
-                new RecoveryJournal(journalPath), AppSettings.Defaults(), settingsPath,
-                new SessionLayoutStore(layoutPath), sessionId: 7,
-                prepareApplyUpdateHandler: () => (true, fakeMsi, null));
-
-            ctrl.Start();
-            ctrl.AddSpaceOnTargetMonitor("M1");
-
-            ctrl.OnUpdateAvailable("1.5.0", manual: false);
-            Assert.Equal("1.5.0", platform.UpdateReadyLabel);
-            Assert.Single(platform.Notifications);
-            // 同一バージョンの定期再確認では重複通知しないこと
-            ctrl.OnUpdateAvailable("1.5.0", manual: false);
-            Assert.Single(platform.Notifications);
-            // 手動確認時は再通知すること
-            ctrl.OnUpdateAvailable("1.5.0", manual: true);
-            Assert.Equal(2, platform.Notifications.Count);
-
-            ctrl.ApplyUpdateAndRestart();
-            Assert.Equal(fakeMsi, ctrl.PendingUpdateMsiPathAfterExit);
-            Assert.True(platform.QuitRequested);
-            Assert.Empty(hider.HiddenHandles);
-            Assert.True(File.Exists(layoutPath));
         }
         finally
         {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace LiltSpace.Win32;
@@ -43,6 +44,7 @@ public sealed class SpaceSnapshotCache : IDisposable
     {
         public required ThumbDib Dib;
         public long LastAccess;
+        public long CapturedTicks;
     }
 
     private readonly Dictionary<int, SpaceEntry> _spaces = [];
@@ -341,7 +343,7 @@ public sealed class SpaceSnapshotCache : IDisposable
             {
                 FreeThumb(prev.Dib);
             }
-            _windows[hwnd] = new WindowThumbEntry { Dib = dstDib, LastAccess = ++_seq };
+            _windows[hwnd] = new WindowThumbEntry { Dib = dstDib, LastAccess = ++_seq, CapturedTicks = Stopwatch.GetTimestamp() };
             while (_windows.Count > MaxWindowThumbs)
             {
                 var oldestKey = _windows.OrderBy(kv => kv.Value.LastAccess).First().Key;
@@ -355,6 +357,10 @@ public sealed class SpaceSnapshotCache : IDisposable
             NativeMethods.ReleaseDC(0, screenDc);
         }
     }
+
+    public bool HasFreshWindowThumbnail(long hwnd, int maxAgeMs) =>
+        _windows.TryGetValue(hwnd, out var e) &&
+        (Stopwatch.GetTimestamp() - e.CapturedTicks) * 1000.0 / Stopwatch.Frequency <= maxAgeMs;
 
     public (nint Bits, int Width, int Height)? GetWindowThumbnail(long hwnd)
     {

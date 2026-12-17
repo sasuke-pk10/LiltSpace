@@ -29,14 +29,19 @@ public enum UpdateCheckStatus
     UpToDate,
     ReadyToInstall,
     Failed,
+
+    /// <summary>この入手経路では更新を確認できない（Store 以外から入れた MSIX など）。ErrorMessage に案内を入れる。</summary>
+    NotAvailable,
 }
 
+/// <param name="DownloadPending">更新はあるが、まだダウンロードしていない（適用時にダウンロードする）。</param>
 public sealed record UpdateCheckOutcome(
     UpdateCheckStatus Status,
     string CurrentVersion,
     string? RemoteVersion = null,
     string? InstallerPath = null,
-    string? ErrorMessage = null);
+    string? ErrorMessage = null,
+    bool DownloadPending = false);
 
 /// <summary>
 /// GitHub Releases ベースの Trimming 完全互換・SHA-256 検証付き MSI 自動更新サービス。

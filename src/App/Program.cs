@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using LiltSpace.Core.Recovery;
 using LiltSpace.Core.Settings;
 using LiltSpace.Core.Spaces;
@@ -10,6 +11,8 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
+        // 起動からの経過時間（Windows は 60 秒以上動いたアプリだけを更新後に開き直す）。時計の変更に左右されないように測る
+        var startedAt = Stopwatch.GetTimestamp();
         NativeMethods.EnablePerMonitorDpiAwareness();
         WindowsInstaller.RegisterProcessAppUserModelId();
 
@@ -189,8 +192,30 @@ public static class Program
             var isInstalledInstance = !isPackaged && WindowsInstaller.IsRunningFromInstallDir();
 
             using var host = new Win32ResidentHost(loaded.Settings.Theme, loaded.Settings.HideMode, msg => log.Info(msg));
-            host.ShowUpdateMenuItems = !isPackaged;
-            using GitHubReleaseUpdater? updater = isPackaged ? null : new GitHubReleaseUpdater(AppPaths.UpdatesDir, WindowsInstaller.AppVersion, log);
+            // Store 版は Microsoft Store の公式 API だけで更新し、GitHub からの自己更新は行わない
+            using GitHubReleaseUpdater? githubUpdater = isPackaged ? null : new GitHubReleaseUpdater(AppPaths.UpdatesDir, WindowsInstaller.AppVersion, log);
+            using StorePackageUpdater? storeUpdater = isPackaged ? new StorePackageUpdater(WindowsInstaller.AppVersion, () => host.Hwnd, host.PostUiAction, log) : null;
+
+            Process? watchdog = null;
+            void StopWatchdog()
+            {
+                var w = watchdog;
+                watchdog = null;
+                if (w is null) return;
+                try
+                {
+                    if (!w.HasExited)
+                    {
+                        w.Kill();
+                        w.WaitForExit(2000);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    w.Dispose();
+                }
+            }
 
             // 非パッケージ版（MSI / ポータブル）のみスタートメニュー .lnk と手動 AUMID を同期。
             // MSIX 版は OS が割り当てるパッケージ AUMID とスタートメニュー登録をそのまま利用する。
@@ -220,44 +245,28 @@ public static class Program
                 logonLuid: logonLuid,
                 currentExePath: AppPaths.GetCurrentExePath(),
                 applyThemeIconsHandler: themeId => WindowsInstaller.ApplyThemeIcons(themeId, log),
-                checkUpdatesHandler: isPackaged ? null : manual =>
-                {
-                    // ポータブル実行時は無断 MSI 導入を避け、手動確認時のみ案内する
-                    if (!isInstalledInstance || updater is null)
-                    {
-                        if (manual)
-                        {
-                            host.NotifyTray(
-                                "LiltSpace 更新",
-                                "ポータブル版では自動 MSI 更新を行いません。GitHub Releases から最新版または MSI インストーラを取得してください。");
-                        }
-                        return;
-                    }
-                    var repo = controller!.Settings.EffectiveAutoUpdate.Repo;
-                    updater.CheckInBackground(repo, WindowsInstaller.AppVersion, manual, (outcome, isManual) =>
-                    {
-                        host.PostUiAction(() =>
-                        {
-                            var c = controller;
-                            if (c is null) return;
-                            if (outcome.Status == UpdateCheckStatus.ReadyToInstall && !string.IsNullOrWhiteSpace(outcome.RemoteVersion))
-                            {
-                                c.OnUpdateAvailable(outcome.RemoteVersion, isManual);
-                            }
-                            else if (outcome.Status == UpdateCheckStatus.UpToDate)
-                            {
-                                c.OnUpdateUpToDate(outcome.CurrentVersion, isManual);
-                            }
-                            else
-                            {
-                                c.OnUpdateFailed(outcome.ErrorMessage ?? "更新の確認に失敗しました", isManual);
-                            }
-                        });
-                    });
-                },
-                prepareApplyUpdateHandler: isInstalledInstance && updater is not null ? updater.PrepareReadyInstaller : null,
+                updateChannel: storeUpdater is not null
+                    ? storeUpdater
+                    : new GitHubUpdateChannel(
+                        githubUpdater,
+                        isInstalledInstance,
+                        WindowsInstaller.AppVersion,
+                        () => controller?.Settings.EffectiveAutoUpdate.Repo ?? AutoUpdateSettings.DefaultRepo),
                 initialPendingShow: bootRecovery.RemainingWindows,
-                allowBackgroundAutoUpdate: isInstalledInstance);
+                beforeInPlaceUpdate: () =>
+                {
+                    // 監視プロセスは窓を戻し終えてから止める。更新後は Windows に --background で開き直してもらう
+                    StopWatchdog();
+                    var hr = NativeMethods.RegisterApplicationRestart("--background", 0);
+                    if (hr == 0) log.Info("更新後に自動で開き直すよう登録しました");
+                    else log.Warn($"更新後の自動再起動を登録できませんでした (0x{hr:X8})");
+                },
+                afterInPlaceUpdateReturned: () =>
+                {
+                    try { NativeMethods.UnregisterApplicationRestart(); } catch { }
+                    watchdog ??= CrashRecovery.SpawnWatchdog(Environment.ProcessId, defaultJournalPath, log);
+                },
+                uptime: () => Stopwatch.GetElapsedTime(startedAt));
 
             // ホスト → コントローラーのイベント結線
             host.OnHotkey = controller.HandleHotkey;
@@ -292,6 +301,10 @@ public static class Program
             host.SettingsCallbacks.OnResetHotkeys = controller.ResetHotkeysToDefault;
             host.SettingsCallbacks.OnOpenSettingsFolder = () => host.OpenFolder(AppPaths.DataDir);
             host.SettingsCallbacks.OnRestartApp = controller.RestartApp;
+            host.SettingsCallbacks.OnCheckUpdates = () => controller.CheckForUpdates(manual: true);
+            host.SetAutoUpdateUnavailable(isPackaged || isInstalledInstance ? null : GitHubUpdateChannel.PortableMessage);
+            host.SettingsCallbacks.OnApplyUpdate = controller.ApplyUpdateAndRestart;
+            host.SettingsCallbacks.OnSetAutoUpdate = controller.SetAutoUpdateEnabled;
 
             host.OverviewCallbacks.OnSelectSpace = controller.OnOverviewSelectSpace;
             host.OverviewCallbacks.OnOpenSpace = controller.OnOverviewOpenSpace;
@@ -346,7 +359,7 @@ public static class Program
             };
 
             // 監視プロセス（--watchdog）を起動
-            using var watchdog = CrashRecovery.SpawnWatchdog(Environment.ProcessId, defaultJournalPath, log);
+            watchdog = CrashRecovery.SpawnWatchdog(Environment.ProcessId, defaultJournalPath, log);
 
             var crashed = false;
             try
@@ -382,23 +395,13 @@ public static class Program
                     updateMsiAfterMutexRelease = controller.PendingUpdateMsiPathAfterExit;
 
                     // 正常終了時は Watchdog を終了＋完了待機し、MSI 上書きや再起動時のファイルロックを防ぐ
-                    if (watchdog is not null)
-                    {
-                        try
-                        {
-                            if (!watchdog.HasExited)
-                            {
-                                watchdog.Kill();
-                                watchdog.WaitForExit(2000);
-                            }
-                        }
-                        catch { }
-                    }
+                    StopWatchdog();
                 }
                 else
                 {
                     // クラッシュ時は EmergencyRestore がジャーナルと復元を確定済みのため二重 Show / ジャーナル消去を行わない
                     controller.CleanupAfterCrash();
+                    watchdog?.Dispose();
                 }
                 log.Info("LiltSpace 終了");
             }

@@ -252,11 +252,11 @@ public sealed class UiAndIconTests
     }
 
     [Fact]
-    public void SettingsWindowCalculator_Computes_Six_Themes_Four_Cards_All_Controls_And_AutoDownscale()
+    public void SettingsWindowCalculator_Computes_Six_Themes_Five_Cards_All_Controls_And_AutoDownscale()
     {
         var layout = SettingsWindowCalculator.Compute(dpiScale: 1.25);
         Assert.Equal(6, layout.ThemeCards.Count);
-        Assert.Equal(4, layout.GeneralCards.Count);
+        Assert.Equal(5, layout.GeneralCards.Count);
         Assert.True(layout.GeneralCards[^1].Bottom < layout.HotkeyTitleRect.Y);
         Assert.Equal(7, layout.HotkeyRows.Count);
 
@@ -264,6 +264,9 @@ public sealed class UiAndIconTests
         Assert.Equal(new SettingsHit("theme", "matcha"), SettingsWindowCalculator.HitTest(layout, matcha.Rect.CenterX, matcha.Rect.CenterY));
         Assert.Equal(new SettingsHit("startup"), SettingsWindowCalculator.HitTest(layout, layout.StartupToggleRect.CenterX, layout.StartupToggleRect.CenterY));
         Assert.Equal(new SettingsHit("restore"), SettingsWindowCalculator.HitTest(layout, layout.RestoreToggleRect.CenterX, layout.RestoreToggleRect.CenterY));
+        Assert.Equal(new SettingsHit("auto_update"), SettingsWindowCalculator.HitTest(layout, layout.AutoUpdateToggleRect.CenterX, layout.AutoUpdateToggleRect.CenterY));
+        Assert.Equal(new SettingsHit("update"), SettingsWindowCalculator.HitTest(layout, layout.UpdateBtnRect.CenterX, layout.UpdateBtnRect.CenterY));
+        Assert.True(layout.GeneralCards[4].Contains(layout.AutoUpdateToggleRect.CenterX, layout.AutoUpdateToggleRect.CenterY));
         Assert.Equal(new SettingsHit("monitor_mode", AppSettings.MonitorModeCursor), SettingsWindowCalculator.HitTest(layout, layout.MonitorCursorPillRect.CenterX, layout.MonitorCursorPillRect.CenterY));
         Assert.Equal(new SettingsHit("monitor_mode", AppSettings.MonitorModeActiveWindow), SettingsWindowCalculator.HitTest(layout, layout.MonitorActivePillRect.CenterX, layout.MonitorActivePillRect.CenterY));
         Assert.Equal(new SettingsHit("hide_mode", AppSettings.HideModeMinimize), SettingsWindowCalculator.HitTest(layout, layout.HideModeMinimizePillRect.CenterX, layout.HideModeMinimizePillRect.CenterY));
@@ -276,9 +279,20 @@ public sealed class UiAndIconTests
         Assert.Equal(new SettingsHit("restart_app"), SettingsWindowCalculator.HitTest(layout, layout.RestartBtnRect.CenterX, layout.RestartBtnRect.CenterY));
         Assert.Equal(new SettingsHit("close"), SettingsWindowCalculator.HitTest(layout, layout.CloseBtnRect.CenterX, layout.CloseBtnRect.CenterY));
 
+        // 更新ボタンはヘッダーの右端に収まり、タイトル・バージョン表示の領域（左 40px + 文字）と重ならない
+        Assert.True(layout.HeaderRect.Contains(layout.UpdateBtnRect.CenterX, layout.UpdateBtnRect.CenterY));
+        Assert.Equal(layout.HeaderRect.Right, layout.UpdateBtnRect.Right);
+        Assert.True(layout.UpdateBtnRect.Y >= layout.HeaderRect.Y && layout.UpdateBtnRect.Bottom <= layout.HeaderRect.Bottom);
+        Assert.True(layout.UpdateBtnRect.X - layout.HeaderRect.X >= (int)Math.Round(300 * layout.DpiScale));
+
         // 1080p @ 150% の狭い作業領域（高さ 1020px）で自動縮小されて収まること
         var fitted = SettingsWindowCalculator.ComputeFitted(dpiScale: 1.5, availWidth: 1904, availHeight: 1004, frameW: 24, frameH: 58);
         Assert.True(fitted.Height + 58 <= 1004, $"Expected fitted height+frame <= 1004, got {fitted.Height + 58}");
         Assert.True(fitted.DpiScale < 1.5 && fitted.DpiScale >= SettingsWindowCalculator.MinLayoutScale);
+        Assert.True(fitted.CloseBtnRect.Bottom <= fitted.Height);
+
+        // 100% と 150% ではそのまま収まり、縮小しない
+        Assert.Equal(1.0, SettingsWindowCalculator.ComputeFitted(1.0, 1904, 1024, 24, 58).DpiScale);
+        Assert.Equal(1.5, SettingsWindowCalculator.ComputeFitted(1.5, 2544, 1384, 24, 58).DpiScale);
     }
 }

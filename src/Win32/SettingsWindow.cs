@@ -14,6 +14,9 @@ public sealed class SettingsWindowCallbacks
     public Action? OnResetHotkeys { get; set; }
     public Action? OnOpenSettingsFolder { get; set; }
     public Action? OnRestartApp { get; set; }
+    public Action? OnCheckUpdates { get; set; }
+    public Action? OnApplyUpdate { get; set; }
+    public Action<bool>? OnSetAutoUpdate { get; set; }
 }
 
 public sealed record SettingsThemeCard(string ThemeId, string DisplayName, LayoutRect Rect);
@@ -24,12 +27,14 @@ public sealed record SettingsWindowLayout(
     int Height,
     double DpiScale,
     LayoutRect HeaderRect,
+    LayoutRect UpdateBtnRect,
     LayoutRect ThemeTitleRect,
     IReadOnlyList<SettingsThemeCard> ThemeCards,
     LayoutRect GeneralTitleRect,
     IReadOnlyList<LayoutRect> GeneralCards,
     LayoutRect StartupToggleRect,
     LayoutRect RestoreToggleRect,
+    LayoutRect AutoUpdateToggleRect,
     LayoutRect MonitorCursorPillRect,
     LayoutRect MonitorActivePillRect,
     LayoutRect HideModeMinimizePillRect,
@@ -51,6 +56,7 @@ public static class SettingsWindowCalculator
 {
     public const int BaseWidth = 620;
     public const int ThemeCols = 3;
+    public const int GeneralCardCount = 5;
     public const double MinLayoutScale = 0.6;
 
     public static readonly IReadOnlyList<(HotkeyAction Action, string Label)> HotkeyDefinitions =
@@ -76,6 +82,9 @@ public static class SettingsWindowCalculator
         var titleGap = Px(8, s);
 
         var headerRect = new LayoutRect(padX, Px(12, s), contentW, Px(42, s));
+        var updateBtnW = Px(132, s);
+        var updateBtnH = Px(30, s);
+        var updateBtn = new LayoutRect(headerRect.Right - updateBtnW, headerRect.Y + (headerRect.Height - updateBtnH) / 2, updateBtnW, updateBtnH);
 
         // セクション 1: カラーテーマ（3 列 × 2 行）
         var themeTitleRect = new LayoutRect(padX, headerRect.Bottom + Px(12, s), contentW, titleH);
@@ -95,14 +104,14 @@ public static class SettingsWindowCalculator
         }
         var themeBottom = themeCards.Count > 0 ? themeCards.Max(tc => tc.Rect.Bottom) : themeTop;
 
-        // セクション 2: 一般（Windows 11 設定アプリ風の 4 枚スタックカード）
+        // セクション 2: 一般（Windows 11 設定アプリ風の 5 枚スタックカード）
         var generalTitleRect = new LayoutRect(padX, themeBottom + Px(14, s), contentW, titleH);
         var cardH = Px(52, s);
         var cardGap = Px(2, s);
         var innerPad = Px(16, s);
-        var cards = new List<LayoutRect>(4);
+        var cards = new List<LayoutRect>(GeneralCardCount);
         var cy = generalTitleRect.Bottom + titleGap;
-        for (var i = 0; i < 4; i++)
+        for (var i = 0; i < GeneralCardCount; i++)
         {
             cards.Add(new LayoutRect(padX, cy, contentW, cardH));
             cy += cardH + cardGap;
@@ -111,12 +120,14 @@ public static class SettingsWindowCalculator
         var restoreCard = cards[1];
         var monitorCard = cards[2];
         var hideCard = cards[3];
+        var autoUpdateCard = cards[4];
 
         var toggleW = Px(40, s);
         var toggleH = Px(20, s);
         var toggleX = padX + contentW - innerPad - toggleW;
         var startupToggle = new LayoutRect(toggleX, startupCard.Y + (cardH - toggleH) / 2, toggleW, toggleH);
         var restoreToggle = new LayoutRect(toggleX, restoreCard.Y + (cardH - toggleH) / 2, toggleW, toggleH);
+        var autoUpdateToggle = new LayoutRect(toggleX, autoUpdateCard.Y + (cardH - toggleH) / 2, toggleW, toggleH);
 
         var pillH = Px(30, s);
         var pillGap = Px(6, s);
@@ -133,7 +144,7 @@ public static class SettingsWindowCalculator
         var minimizePill = new LayoutRect(hidePill.X - pillGap - minimizePillW, hidePillY, minimizePillW, pillH);
 
         // セクション 3: ショートカットキー（1 枚のカードに区切り線で並べる）
-        var hotkeyTitleRect = new LayoutRect(padX, hideCard.Bottom + Px(14, s), contentW, titleH);
+        var hotkeyTitleRect = new LayoutRect(padX, cards[^1].Bottom + Px(14, s), contentW, titleH);
         var hkTop = hotkeyTitleRect.Bottom + titleGap;
         var hkRowH = Px(34, s);
         var hkPillW = Px(188, s);
@@ -160,9 +171,9 @@ public static class SettingsWindowCalculator
         var h = btnY + btnH + Px(14, s);
 
         return new SettingsWindowLayout(
-            w, h, s, headerRect, themeTitleRect, themeCards,
+            w, h, s, headerRect, updateBtn, themeTitleRect, themeCards,
             generalTitleRect, cards,
-            startupToggle, restoreToggle, cursorPill, activePill,
+            startupToggle, restoreToggle, autoUpdateToggle, cursorPill, activePill,
             minimizePill, hidePill,
             hotkeyTitleRect, hkRows, statusRect,
             resetBtn, folderBtn, restartBtn, closeBtn);
@@ -190,12 +201,14 @@ public static class SettingsWindowCalculator
 
     public static SettingsHit HitTest(SettingsWindowLayout layout, int x, int y)
     {
+        if (layout.UpdateBtnRect.Contains(x, y)) return new SettingsHit("update");
         foreach (var tc in layout.ThemeCards)
         {
             if (tc.Rect.Contains(x, y)) return new SettingsHit("theme", tc.ThemeId);
         }
         if (layout.StartupToggleRect.Contains(x, y)) return new SettingsHit("startup");
         if (layout.RestoreToggleRect.Contains(x, y)) return new SettingsHit("restore");
+        if (layout.AutoUpdateToggleRect.Contains(x, y)) return new SettingsHit("auto_update");
         if (layout.MonitorCursorPillRect.Contains(x, y)) return new SettingsHit("monitor_mode", AppSettings.MonitorModeCursor);
         if (layout.MonitorActivePillRect.Contains(x, y)) return new SettingsHit("monitor_mode", AppSettings.MonitorModeActiveWindow);
         if (layout.HideModeMinimizePillRect.Contains(x, y)) return new SettingsHit("hide_mode", AppSettings.HideModeMinimize);
@@ -215,7 +228,7 @@ public static class SettingsWindowCalculator
 /// <summary>
 /// Windows 11 ダーク Fluent 調ネイティブ Win32 + GDI+ 設定ウィンドウ（Python v1.4.1 完全準拠）。
 /// DWM ダークタイトルバー（#202020）・AUMID/Relaunch* ピン留め対応・3×2 テーマカード・
-/// 4 枚スタックカード・ショートカット変更・自動作業領域縮小を備える。
+/// 5 枚スタックカード・ヘッダーの更新ボタン・ショートカット変更・自動作業領域縮小を備える。
 /// </summary>
 public sealed class Win32SettingsWindow : IDisposable
 {
@@ -248,9 +261,25 @@ public sealed class Win32SettingsWindow : IDisposable
     private HotkeyAction? _capturingAction;
     private string _statusMessage = "";
     private bool _statusIsError;
+    private UpdateUiState _updateState = UpdateUiState.Idle;
+    private string? _autoUpdateUnavailable;
 
     public SettingsWindowCallbacks Callbacks { get; } = new();
     public bool IsVisible => _visible;
+
+    /// <summary>自動更新を行わない版（ポータブル版）では、トグルを切り替えずにこの案内を出す。</summary>
+    public void SetAutoUpdateUnavailable(string? message)
+    {
+        _autoUpdateUnavailable = message;
+        if (_visible) Redraw();
+    }
+
+    public void SetUpdateState(UpdateUiState state)
+    {
+        if (_updateState == state) return;
+        _updateState = state;
+        if (_visible) Redraw();
+    }
 
     public Win32SettingsWindow()
     {
@@ -561,12 +590,26 @@ public sealed class Win32SettingsWindow : IDisposable
             GdiPlusHelper.DrawMiniWaveIcon(g, hdr.X, hdr.Y + (hdr.Height - iconSz) * 0.5f, iconSz, theme);
             var tx = hdr.X + (int)Math.Round(40 * s);
             var ver = typeof(Win32SettingsWindow).Assembly.GetName().Version?.ToString(3) ?? "0.1.0";
+            var headerTextW = Math.Max(40, l.UpdateBtnRect.X - tx - (int)Math.Round(12 * s));
             GdiPlusHelper.DrawText(g, fam, "LiltSpace 設定",
-                new LayoutRect(tx, hdr.Y, hdr.Width - (int)Math.Round(40 * s), (int)Math.Round(24 * s)),
+                new LayoutRect(tx, hdr.Y, headerTextW, (int)Math.Round(24 * s)),
                 16f * s, primary, bold: true);
             GdiPlusHelper.DrawText(g, fam, $"バージョン {ver} · 変更はすぐに保存されます",
-                new LayoutRect(tx, hdr.Y + (int)Math.Round(24 * s), hdr.Width - (int)Math.Round(40 * s), (int)Math.Round(18 * s)),
+                new LayoutRect(tx, hdr.Y + (int)Math.Round(24 * s), headerTextW, (int)Math.Round(18 * s)),
                 10.2f * s, secondary);
+
+            // ヘッダー右端の更新ボタン（確認中・適用中は押せない見た目にする）
+            var updateBusy = _updateState.Phase is UpdatePhase.Checking or UpdatePhase.Applying;
+            if (updateBusy)
+            {
+                GdiPlusHelper.DrawRoundedBox(g, l.UpdateBtnRect, 4f * s, ThemeCatalog.SurfaceCardArgb, ThemeCatalog.HairlineArgb, 1f);
+                GdiPlusHelper.DrawText(g, fam, UpdateUiText.SettingsButton(_updateState.Phase), l.UpdateBtnRect, 11.4f * s, secondary, align: 1, lineAlign: 1);
+            }
+            else
+            {
+                DrawButton(g, fam, l.UpdateBtnRect, UpdateUiText.SettingsButton(_updateState.Phase),
+                    primary: _updateState.Phase == UpdatePhase.Ready, _hover.Kind == "update", theme, s);
+            }
 
             // セクション 1: カラーテーマ（3×2 グリッド・選択中のみアクセント 2px 枠）
             Heading("カラーテーマ", l.ThemeTitleRect);
@@ -595,6 +638,7 @@ public sealed class Win32SettingsWindow : IDisposable
             var restoreCard = l.GeneralCards[1];
             var monitorCard = l.GeneralCards[2];
             var hideCard = l.GeneralCards[3];
+            var autoUpdateCard = l.GeneralCards[4];
 
             CardText(startupCard, "Windows 起動時に自動で開始", "サインインすると LiltSpace を常駐させます", l.StartupToggleRect.X);
             DrawToggleSwitch(g, l.StartupToggleRect, _startupEnabled, _hover.Kind == "startup", theme);
@@ -615,6 +659,17 @@ public sealed class Win32SettingsWindow : IDisposable
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeMinimize, theme, s);
             DrawSegmentPill(g, fam, l.HideModeHidePillRect, "タスクバーからも隠す", !isMinimizeMode,
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeHide, theme, s);
+
+            if (_autoUpdateUnavailable is null)
+            {
+                CardText(autoUpdateCard, "自動で更新を確認", "新しいバージョンが出たら知らせて準備します", l.AutoUpdateToggleRect.X);
+                DrawToggleSwitch(g, l.AutoUpdateToggleRect, _settings.EffectiveAutoUpdate.Enabled, _hover.Kind == "auto_update", theme);
+            }
+            else
+            {
+                CardText(autoUpdateCard, "自動で更新を確認", "この版（ポータブル版）では自動で更新しません", l.AutoUpdateToggleRect.X);
+                DrawToggleSwitch(g, l.AutoUpdateToggleRect, on: false, hover: false, theme);
+            }
 
             // セクション 3: ショートカットキー
             Heading("ショートカットキー", l.HotkeyTitleRect);
@@ -895,6 +950,30 @@ public sealed class Win32SettingsWindow : IDisposable
                 Redraw();
                 break;
             }
+            case "auto_update":
+            {
+                if (_autoUpdateUnavailable is not null)
+                {
+                    _statusMessage = _autoUpdateUnavailable;
+                    _statusIsError = false;
+                    Redraw();
+                    break;
+                }
+                var nextAuto = !_settings.EffectiveAutoUpdate.Enabled;
+                if (Callbacks.OnSetAutoUpdate is not null)
+                {
+                    Callbacks.OnSetAutoUpdate(nextAuto);
+                    return;
+                }
+                _statusMessage = nextAuto ? "新しいバージョンを自動で確認するようにしました" : "新しいバージョンの自動確認をオフにしました";
+                _statusIsError = false;
+                Redraw();
+                break;
+            }
+            case "update":
+                if (_updateState.Phase == UpdatePhase.Ready) Callbacks.OnApplyUpdate?.Invoke();
+                else if (_updateState.Phase == UpdatePhase.Idle) Callbacks.OnCheckUpdates?.Invoke();
+                break;
             case "monitor_mode":
                 if (Callbacks.OnSetTargetMonitorMode is not null)
                 {

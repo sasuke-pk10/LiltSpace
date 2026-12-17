@@ -41,6 +41,7 @@
     <Compile Include="../../src/App/FileLog.cs" Link="App/FileLog.cs" />
     <Compile Include="../../src/App/Recovery.cs" Link="App/Recovery.cs" />
     <Compile Include="../../src/App/GitHubReleaseUpdater.cs" Link="App/GitHubReleaseUpdater.cs" />
+    <Compile Include="../../src/App/UpdateChannel.cs" Link="App/UpdateChannel.cs" />
     <Compile Include="../../src/App/SpacesController.cs" Link="App/SpacesController.cs" />
   </ItemGroup>
 

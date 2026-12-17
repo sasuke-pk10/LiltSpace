@@ -478,6 +478,9 @@ public static unsafe class NativeMethods
     // --- kernel32.dll ---
     [DllImport("kernel32.dll")] public static extern nint GetCurrentProcess();
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+    /// <summary>更新などで Windows に終了させられた後、指定の引数で開き直してもらう。0 (S_OK) で成功。</summary>
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterApplicationRestart(string? pwzCommandline, uint dwFlags);
+    [DllImport("kernel32.dll")] public static extern int UnregisterApplicationRestart();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern nint GetModuleHandleW(string? lpModuleName);
     [DllImport("kernel32.dll", SetLastError = true)] public static extern nint OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
     [DllImport("kernel32.dll")] public static extern bool CloseHandle(nint hObject);
@@ -659,6 +662,10 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipCreateFromHDC(nint hdc, out nint graphics);
     [DllImport("gdiplus.dll")] public static extern int GdipCreateBitmapFromScan0(int width, int height, int stride, int format, nint scan0, out nint bitmap);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawImageRectI(nint graphics, nint image, int x, int y, int width, int height);
+    [DllImport("gdiplus.dll")] public static extern int GdipDrawImageRect(nint graphics, nint image, float x, float y, float width, float height);
+    [DllImport("gdiplus.dll")] public static extern int GdipCloneBitmapAreaI(int x, int y, int width, int height, int format, nint srcBitmap, out nint dstBitmap);
+    [DllImport("gdiplus.dll")] public static extern int GdipSetPixelOffsetMode(nint graphics, int pixelOffsetMode);
+    [DllImport("gdiplus.dll")] public static extern int GdipSetCompositingMode(nint graphics, int compositingMode);
     [DllImport("gdiplus.dll")] public static extern int GdipSetInterpolationMode(nint graphics, int mode);
     [DllImport("gdiplus.dll")] public static extern int GdipSetClipPath(nint graphics, nint path, int combineMode);
     [DllImport("gdiplus.dll")] public static extern int GdipResetClip(nint graphics);
