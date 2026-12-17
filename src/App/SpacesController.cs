@@ -39,6 +39,22 @@ public sealed class SpacesController
     private const string TimerMcThumbRefresh = "ctrl_mc_thumb_refresh";
     private const string TimerUpdateStartup = "ctrl_update_startup";
     private const string TimerUpdatePeriodic = "ctrl_update_periodic";
+    private const string TimerUpdateApply = "ctrl_update_apply";
+    private const int AutoUpdateFirstCheckDelayMs = 15_000;
+    private const string UpdatingBusyMessage = "更新の適用中は変更できません";
+
+    /// <summary>
+    /// Windows は起動から 60 秒未満のアプリを、更新で終了させた後に開き直さない。少し余裕を持って待つ。
+    /// </summary>
+    private static readonly TimeSpan MinUptimeForRestartAfterUpdate = TimeSpan.FromSeconds(62);
+
+    /// <summary>コントローラーが使うタイマー。ホスト内部のタイマー（HUD のフェード等）は含まない。</summary>
+    private static readonly string[] ControllerTimers =
+    [
+        TimerReconcile, TimerPendingRetry, TimerDisplay, TimerLayoutSave, TimerPostJournal, TimerPreFocus,
+        TimerDelayedFocus, TimerParkCheck, TimerFollowForeground, TimerMcRefocus, TimerMcThumbRefresh,
+        TimerUpdateStartup, TimerUpdatePeriodic, TimerUpdateApply,
+    ];
 
     private static readonly Dictionary<HotkeyAction, int> HotkeyIds = new()
     {
@@ -68,9 +84,10 @@ public sealed class SpacesController
     private readonly Func<bool>? _isStartupEnabledQuery;
     private readonly Func<bool, bool>? _setStartupHandler;
     private readonly Action<string>? _applyThemeIconsHandler;
-    private readonly Action<bool>? _checkUpdatesHandler;
-    private readonly Func<(bool Ok, string? InstallerPath, string? Error)>? _prepareApplyUpdateHandler;
-    private readonly bool _allowBackgroundAutoUpdate;
+    private readonly IAppUpdateChannel? _updateChannel;
+    private readonly Action? _beforeInPlaceUpdate;
+    private readonly Action? _afterInPlaceUpdateReturned;
+    private readonly Func<TimeSpan>? _uptime;
 
     private AppSettings _settings;
     private readonly Dictionary<(long Hwnd, string MonitorId), PixelRect> _savedWindowRects = [];
@@ -92,6 +109,10 @@ public sealed class SpacesController
     private long? _lastTaskbarClickAt;
     private string? _overviewWarningMessage;
     private string? _readyUpdateVersion;
+    private string? _announcedUpdateVersion;
+    private UpdatePhase _updatePhase = UpdatePhase.Idle;
+    private bool _manualCheckPending;
+    private bool _suspendedForUpdate;
 
     public SpaceManager Manager => _manager;
     public AppSettings Settings => _settings;
@@ -116,10 +137,11 @@ public sealed class SpacesController
         string? logonLuid = null,
         string? currentExePath = null,
         Action<string>? applyThemeIconsHandler = null,
-        Action<bool>? checkUpdatesHandler = null,
-        Func<(bool Ok, string? InstallerPath, string? Error)>? prepareApplyUpdateHandler = null,
+        IAppUpdateChannel? updateChannel = null,
         IEnumerable<WindowRef>? initialPendingShow = null,
-        bool allowBackgroundAutoUpdate = true)
+        Action? beforeInPlaceUpdate = null,
+        Action? afterInPlaceUpdateReturned = null,
+        Func<TimeSpan>? uptime = null)
     {
         _manager = manager;
         _platform = platform;
@@ -136,9 +158,10 @@ public sealed class SpacesController
         _isStartupEnabledQuery = isStartupEnabledQuery;
         _setStartupHandler = setStartupHandler;
         _applyThemeIconsHandler = applyThemeIconsHandler;
-        _checkUpdatesHandler = checkUpdatesHandler;
-        _prepareApplyUpdateHandler = prepareApplyUpdateHandler;
-        _allowBackgroundAutoUpdate = allowBackgroundAutoUpdate;
+        _updateChannel = updateChannel;
+        _beforeInPlaceUpdate = beforeInPlaceUpdate;
+        _afterInPlaceUpdateReturned = afterInPlaceUpdateReturned;
+        _uptime = uptime;
         if (initialPendingShow is not null)
         {
             foreach (var w in initialPendingShow) _pendingShow.Add(w);
@@ -157,26 +180,14 @@ public sealed class SpacesController
         UpdateTrayHotkeyLabels();
         if (_isStartupEnabledQuery is not null) _platform.SetStartupEnabled(_isStartupEnabledQuery());
 
-        var failedHotkeys = new List<string>();
-        foreach (var (action, id) in HotkeyIds)
-        {
-            if (_settings.Hotkeys.TryGetValue(action, out var hk))
-            {
-                var err = _platform.RegisterHotkey(id, hk);
-                if (err != 0)
-                {
-                    failedHotkeys.Add($"{action} ({hk.DisplayText}, err={err})");
-                    _log?.Warn($"ホットキー登録失敗: {action} ({hk.DisplayText}) err={err}");
-                }
-            }
-        }
+        var failedHotkeys = RegisterAllHotkeys();
 
         LoadRememberedLayouts();
         var restoredLayout = ReconcileCore(showNotice: false, keepInPlace: null).RestoredTopology;
 
         _timers.SetInterval(TimerReconcile, ReconcileIntervalMs, OnReconcileTick);
         _timers.SetInterval(TimerPendingRetry, PendingRetryIntervalMs, RetryPendingShowAndParkCheck);
-        ScheduleAutoUpdates();
+        ScheduleAutoUpdates(includeFirstCheck: true);
         SyncPreCoverArmed();
 
         if (settingsProblems is { Count: > 0 })
@@ -193,63 +204,263 @@ public sealed class SpacesController
         }
     }
 
-    private void ScheduleAutoUpdates()
+    private List<string> RegisterAllHotkeys()
     {
-        if (!_allowBackgroundAutoUpdate || _checkUpdatesHandler is null) return;
+        var failed = new List<string>();
+        foreach (var (action, id) in HotkeyIds)
+        {
+            if (_settings.Hotkeys.TryGetValue(action, out var hk))
+            {
+                var err = _platform.RegisterHotkey(id, hk);
+                if (err != 0)
+                {
+                    failed.Add($"{action} ({hk.DisplayText}, err={err})");
+                    _log?.Warn($"ホットキー登録失敗: {action} ({hk.DisplayText}) err={err}");
+                }
+            }
+        }
+        return failed;
+    }
+
+    // --- 更新（確認・準備・適用）---
+
+    public UpdatePhase UpdatePhase => _updatePhase;
+
+    private void ScheduleAutoUpdates(bool includeFirstCheck)
+    {
+        _timers.Cancel(TimerUpdateStartup);
+        _timers.Cancel(TimerUpdatePeriodic);
+        if (_updateChannel is not { AllowsBackgroundChecks: true }) return;
         var au = _settings.EffectiveAutoUpdate;
         if (!au.Enabled) return;
 
-        // 起動 15 秒後に初回確認、以降は interval_hours ごとに定期確認
-        _timers.SetOnce(TimerUpdateStartup, 15_000, () => _checkUpdatesHandler(false));
+        if (includeFirstCheck)
+        {
+            _timers.SetOnce(TimerUpdateStartup, AutoUpdateFirstCheckDelayMs, () => CheckForUpdates(manual: false));
+        }
         var intervalMs = Math.Clamp(au.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours) * 3_600_000;
-        _timers.SetInterval(TimerUpdatePeriodic, intervalMs, () => _checkUpdatesHandler(false));
+        _timers.SetInterval(TimerUpdatePeriodic, intervalMs, () => CheckForUpdates(manual: false));
     }
 
-    public void CheckForUpdates(bool manual) => _checkUpdatesHandler?.Invoke(manual);
-
-    public void OnUpdateAvailable(string version, bool manual)
+    public void SetAutoUpdateEnabled(bool enabled)
     {
-        var alreadyNotified = string.Equals(_readyUpdateVersion, version, StringComparison.OrdinalIgnoreCase);
-        _readyUpdateVersion = version;
-        _platform.SetUpdateReadyLabel(version);
-        if (manual || !alreadyNotified)
+        _settings = _settings with { AutoUpdate = _settings.EffectiveAutoUpdate with { Enabled = enabled } };
+        var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        if (!_shuttingDown) ScheduleAutoUpdates(includeFirstCheck: enabled);
+        _platform.UpdateSettingsWindow(
+            _settings,
+            _isStartupEnabledQuery?.Invoke() ?? false,
+            statusMessage: saved ? (enabled ? "新しいバージョンを自動で確認するようにしました" : "新しいバージョンの自動確認をオフにしました") : "設定の保存に失敗しました",
+            statusIsError: !saved);
+    }
+
+    public void CheckForUpdates(bool manual)
+    {
+        if (_updateChannel is null || _shuttingDown || _updatePhase == UpdatePhase.Applying) return;
+        if (manual && _updateChannel.ManualCheckUnavailableMessage is { } unavailable)
         {
-            _platform.NotifyTray(
-                "LiltSpace の新しいバージョン",
-                $"v{version} が利用可能です。トレイメニューの「更新して再起動（v{version}）」から適用できます。");
+            _platform.NotifyTray("LiltSpace 更新", unavailable);
+            ShowUpdateStatus(unavailable, isError: false);
+            return;
         }
-    }
-
-    public void OnUpdateUpToDate(string currentVersion, bool manual)
-    {
-        if (manual)
+        if (_updatePhase == UpdatePhase.Checking)
         {
-            _platform.NotifyTray("LiltSpace", $"最新バージョンです (v{currentVersion})");
+            _manualCheckPending |= manual;
+            return;
         }
+        if (!manual && !_updateChannel.AllowsBackgroundChecks) return;
+
+        _manualCheckPending = manual;
+        // 準備済みの版がある間の定期確認では、ボタンを「確認中」に戻さない
+        if (manual || _updatePhase != UpdatePhase.Ready) SetUpdatePhase(UpdatePhase.Checking);
+        if (manual) ShowUpdateStatus("新しいバージョンを確認しています…", isError: false);
+        _updateChannel.Check(manual, (outcome, isManual) =>
+            _platform.PostUiAction(() => OnUpdateCheckCompleted(outcome, isManual)));
     }
 
-    public void OnUpdateFailed(string error, bool manual)
+    private void OnUpdateCheckCompleted(UpdateCheckOutcome outcome, bool manual)
     {
-        _log?.Warn($"自動更新確認に失敗しました: {error}");
-        if (manual)
+        manual |= _manualCheckPending;
+        _manualCheckPending = false;
+        if (_shuttingDown || _updatePhase == UpdatePhase.Applying) return;
+
+        switch (outcome.Status)
         {
-            _platform.NotifyTray("LiltSpace 更新確認エラー", error, warning: true);
+            case UpdateCheckStatus.ReadyToInstall:
+            {
+                // Store 版は新しい版の番号を知る手段がない。空文字は「版番号なしで準備済み」
+                var version = outcome.RemoteVersion?.Trim() ?? "";
+                _readyUpdateVersion = version;
+                SetUpdatePhase(UpdatePhase.Ready);
+                var label = version.Length > 0 ? $"v{version}" : "新しいバージョン";
+                var message = outcome.DownloadPending
+                    ? $"{label} が利用可能です。「更新して再起動」でダウンロードして適用します。"
+                    : $"{label} の準備ができました。「更新して再起動」で適用します。";
+                _log?.Info($"更新を確認しました: {label} (download_pending={outcome.DownloadPending})");
+                if (manual || !string.Equals(_announcedUpdateVersion, version, StringComparison.OrdinalIgnoreCase))
+                {
+                    _announcedUpdateVersion = version;
+                    _platform.NotifyTray("LiltSpace の新しいバージョン", message);
+                }
+                ShowUpdateStatus(message, isError: false);
+                break;
+            }
+            case UpdateCheckStatus.UpToDate:
+                _readyUpdateVersion = null;
+                SetUpdatePhase(UpdatePhase.Idle);
+                if (manual)
+                {
+                    var message = $"最新バージョンです (v{outcome.CurrentVersion})";
+                    _platform.NotifyTray("LiltSpace", message);
+                    ShowUpdateStatus(message, isError: false);
+                }
+                break;
+            case UpdateCheckStatus.NotAvailable:
+            {
+                SetUpdatePhase(_readyUpdateVersion is null ? UpdatePhase.Idle : UpdatePhase.Ready);
+                var message = outcome.ErrorMessage ?? "この版では更新を確認できません";
+                _log?.Info($"更新を確認できない入手経路です: {message}");
+                if (manual)
+                {
+                    _platform.NotifyTray("LiltSpace 更新", message);
+                    ShowUpdateStatus(message, isError: false);
+                }
+                break;
+            }
+            default:
+            {
+                SetUpdatePhase(_readyUpdateVersion is null ? UpdatePhase.Idle : UpdatePhase.Ready);
+                var error = outcome.ErrorMessage ?? "更新の確認に失敗しました";
+                _log?.Warn($"更新の確認に失敗しました: {error}");
+                if (manual)
+                {
+                    _platform.NotifyTray("LiltSpace 更新確認エラー", error, warning: true);
+                    ShowUpdateStatus(error, isError: true);
+                }
+                break;
+            }
         }
     }
 
     public void ApplyUpdateAndRestart()
     {
-        if (_prepareApplyUpdateHandler is null) return;
-        var (ok, msiPath, error) = _prepareApplyUpdateHandler();
-        if (!ok || string.IsNullOrWhiteSpace(msiPath))
+        if (_updateChannel is null || _shuttingDown || _updatePhase != UpdatePhase.Ready) return;
+
+        if (_updateChannel.ApplyMode == UpdateApplyMode.InstallerAfterExit)
         {
-            _platform.NotifyTray("LiltSpace 更新エラー", error ?? "更新インストーラの準備に失敗しました", warning: true);
+            var (ok, msiPath, error) = _updateChannel.PrepareInstallerForExit();
+            if (!ok || string.IsNullOrWhiteSpace(msiPath))
+            {
+                var message = error ?? "更新インストーラの準備に失敗しました";
+                _platform.NotifyTray("LiltSpace 更新エラー", message, warning: true);
+                ShowUpdateStatus(message, isError: true);
+                return;
+            }
+            PendingUpdateMsiPathAfterExit = msiPath;
+            Shutdown(saveSessionLayout: true);
+            _platform.RequestQuit();
             return;
         }
-        PendingUpdateMsiPathAfterExit = msiPath;
-        Shutdown(saveSessionLayout: true);
-        _platform.RequestQuit();
+
+        SetUpdatePhase(UpdatePhase.Applying);
+        var uptime = _uptime?.Invoke() ?? MinUptimeForRestartAfterUpdate;
+        var wait = MinUptimeForRestartAfterUpdate - uptime;
+        if (wait > TimeSpan.Zero)
+        {
+            var seconds = (int)Math.Ceiling(wait.TotalSeconds);
+            ShowUpdateStatus($"約 {seconds} 秒後に更新を始めます…", isError: false);
+            _platform.NotifyTray("LiltSpace", $"約 {seconds} 秒後に更新を始めます。始まると、隠しているウィンドウはいったんすべて画面に戻ります。");
+            _timers.SetOnce(TimerUpdateApply, (int)Math.Ceiling(wait.TotalMilliseconds), BeginInPlaceUpdate);
+            return;
+        }
+        BeginInPlaceUpdate();
     }
+
+    /// <summary>
+    /// Store の更新はインストール時に Windows がこのプロセスを終了させる。その前に、隠した窓を全部戻し、
+    /// 配置を記憶し、ジャーナルを空にしてから始める。更新が戻ってきたら（キャンセル・失敗）元の稼働に戻す。
+    /// </summary>
+    private void BeginInPlaceUpdate()
+    {
+        if (_updateChannel is null || _shuttingDown) return;
+        _log?.Info("Store の更新を適用します。隠したウィンドウを戻してから始めます");
+        ShowUpdateStatus("更新を適用しています…（終わると自動で開き直します）", isError: false);
+        _shuttingDown = true;
+        _suspendedForUpdate = true;
+        foreach (var name in ControllerTimers) _timers.Cancel(name);
+        ReleaseWindows(saveSessionLayout: true);
+        try { _beforeInPlaceUpdate?.Invoke(); }
+        catch (Exception ex) { _log?.Warn($"更新前の準備に失敗しました: {ex.Message}"); }
+        _updateChannel.InstallInPlace(outcome => _platform.PostUiAction(() => OnInPlaceUpdateReturned(outcome)));
+    }
+
+    private void OnInPlaceUpdateReturned(UpdateInstallOutcome outcome)
+    {
+        if (!_suspendedForUpdate) return;
+        _suspendedForUpdate = false;
+        try { _afterInPlaceUpdateReturned?.Invoke(); }
+        catch (Exception ex) { _log?.Warn($"更新後の後始末に失敗しました: {ex.Message}"); }
+        ResumeAfterUpdate();
+
+        switch (outcome.Status)
+        {
+            case UpdateInstallStatus.Completed:
+                _readyUpdateVersion = null;
+                SetUpdatePhase(UpdatePhase.Idle);
+                _log?.Info("更新のインストールが終わりましたが、アプリは終了されませんでした");
+                _platform.NotifyTray("LiltSpace", "更新をインストールしました。LiltSpace を終了して開き直すと新しいバージョンで動きます。");
+                ShowUpdateStatus("更新をインストールしました。開き直すと新しいバージョンになります", isError: false);
+                break;
+            case UpdateInstallStatus.Canceled:
+                SetUpdatePhase(UpdatePhase.Ready);
+                _log?.Info("更新はキャンセルされました");
+                _platform.NotifyTray("LiltSpace", "更新をキャンセルしました。スペースの状態を元に戻しました。");
+                ShowUpdateStatus("更新をキャンセルしました", isError: false);
+                break;
+            default:
+            {
+                SetUpdatePhase(UpdatePhase.Ready);
+                var error = outcome.ErrorMessage ?? "更新を適用できませんでした";
+                _log?.Warn($"更新の適用に失敗しました: {error}");
+                _platform.NotifyTray("LiltSpace 更新エラー", $"更新を適用できませんでした: {error}", warning: true);
+                ShowUpdateStatus($"更新を適用できませんでした: {error}", isError: true);
+                break;
+            }
+        }
+    }
+
+    /// <summary>更新前に戻した窓を、起動時と同じく記憶した構成でスペースへ振り分け直し、通常の稼働を再開する。</summary>
+    private void ResumeAfterUpdate()
+    {
+        _shuttingDown = false;
+        var failedHotkeys = RegisterAllHotkeys();
+        _currentTopologyKey = null;
+        _displayChangedSinceRestore = false;
+        ReconcileCore(showNotice: false, keepInPlace: null);
+        if (_displaySettling)
+        {
+            // 止める直前に表示が変わっていた。取り消した待ち時間を置き直し、落ち着いてから構成を戻す
+            _timers.SetOnce(TimerDisplay, DisplayDebounceMs, OnDisplaySettled);
+        }
+        _timers.SetInterval(TimerReconcile, ReconcileIntervalMs, OnReconcileTick);
+        _timers.SetInterval(TimerPendingRetry, PendingRetryIntervalMs, RetryPendingShowAndParkCheck);
+        ScheduleAutoUpdates(includeFirstCheck: false);
+        SyncPreCoverArmed();
+        if (failedHotkeys.Count > 0)
+        {
+            _platform.NotifyTray("ホットキー競合", $"一部ホットキーを登録できませんでした: {failedHotkeys[0]}", warning: true);
+        }
+    }
+
+    private void SetUpdatePhase(UpdatePhase phase)
+    {
+        _updatePhase = phase;
+        var version = (phase is UpdatePhase.Ready or UpdatePhase.Applying) && !string.IsNullOrEmpty(_readyUpdateVersion) ? _readyUpdateVersion : null;
+        _platform.SetUpdateState(new UpdateUiState(phase, version));
+    }
+
+    private void ShowUpdateStatus(string message, bool isError) =>
+        _platform.UpdateSettingsWindow(_settings, _isStartupEnabledQuery?.Invoke() ?? false, message, isError);
 
     private void LoadRememberedLayouts()
     {
@@ -476,11 +687,24 @@ public sealed class SpacesController
 
     public void Shutdown(bool saveSessionLayout = true)
     {
+        if (_suspendedForUpdate)
+        {
+            // 更新の適用前に窓は戻し終えている。遅れて戻ってくる更新結果では稼働を再開しない
+            _suspendedForUpdate = false;
+            _timers.CancelAll();
+            return;
+        }
         if (_shuttingDown) return;
         _shuttingDown = true;
 
-        CancelPendingFollow();
         _timers.CancelAll();
+        ReleaseWindows(saveSessionLayout);
+    }
+
+    /// <summary>隠した窓をすべて戻し、配置を記憶してジャーナルを空にし、ホットキーを外す。</summary>
+    private void ReleaseWindows(bool saveSessionLayout)
+    {
+        CancelPendingFollow();
         _platform.SetPreCoverArmed(false);
         _platform.CancelPreCover(keepCapture: false);
         _platform.CancelSpaceTransition();
@@ -489,16 +713,24 @@ public sealed class SpacesController
             _platform.CloseOverview(animate: false);
         }
 
+        try
+        {
+            var monitors = _platform.GetAllMonitors();
+            var key = TopologyKeyOf(monitors);
+            if (key is not null && !_displaySettling && string.Equals(key, _currentTopologyKey, StringComparison.Ordinal))
+            {
+                _topologyMemory.Put(CaptureTopology(key, monitors));
+            }
+        }
+        catch (Exception ex)
+        {
+            _log?.Warn($"スペース構成の記憶に失敗しました: {ex.Message}");
+        }
+
         if (saveSessionLayout && _settings.RestoreLayoutOnRestart && _sessionLayout is not null)
         {
             try
             {
-                var monitors = _platform.GetAllMonitors();
-                var key = TopologyKeyOf(monitors);
-                if (key is not null && !_displaySettling && string.Equals(key, _currentTopologyKey, StringComparison.Ordinal))
-                {
-                    _topologyMemory.Put(CaptureTopology(key, monitors));
-                }
                 _layoutDirty = true;
                 WriteRememberedLayouts();
                 _log?.Info($"モニター構成ごとのスペース記憶を保存しました（構成数={_topologyMemory.All.Count}、次回再起動時に自動復元）");
@@ -516,7 +748,10 @@ public sealed class SpacesController
         var plan = _manager.RestoreAll();
         var toRestore = plan.Show.Concat(_pendingShow).Distinct().ToList();
         _pendingShow.Clear();
-        RestoreWindowsAndUpdateJournal(toRestore);
+        foreach (var w in RestoreWindowsAndUpdateJournal(toRestore))
+        {
+            _pendingShow.Add(w);
+        }
 
         foreach (var id in HotkeyIds.Values)
         {
@@ -594,19 +829,28 @@ public sealed class SpacesController
         _platform.CancelPreCover(keepCapture: false);
         _platform.CancelSpaceTransition();
         _platform.ClearFullSpaceSnapshots();
-        _timers.SetOnce(TimerDisplay, DisplayDebounceMs, () =>
-        {
-            _displaySettling = false;
-            _displayChangedSinceRestore = true;
-            _platform.RefreshTaskbarRects();
-            Reconcile(showNotice: true);
-            RefreshOverviewIfVisible();
-            SyncPreCoverArmed();
-        });
+        _timers.SetOnce(TimerDisplay, DisplayDebounceMs, OnDisplaySettled);
+    }
+
+    private void OnDisplaySettled()
+    {
+        _displaySettling = false;
+        _displayChangedSinceRestore = true;
+        _platform.RefreshTaskbarRects();
+        Reconcile(showNotice: true);
+        RefreshOverviewIfVisible();
+        SyncPreCoverArmed();
     }
 
     public void HandleEndSession()
     {
+        if (_updatePhase == UpdatePhase.Applying && _shuttingDown)
+        {
+            // Store 更新のインストールでも Windows は終了要求を送ってくる（WM_QUERYENDSESSION と WM_ENDSESSION の 2 回）。
+            // 直前に保存した構成は更新後の再起動で使うので、ログオフのように消さない
+            Shutdown(saveSessionLayout: false);
+            return;
+        }
         ForgetRememberedLayouts();
         Shutdown(saveSessionLayout: false);
     }
@@ -696,11 +940,13 @@ public sealed class SpacesController
 
     public void OnNonTaskbarMouseDown()
     {
+        if (_shuttingDown) return;
         _platform.CancelPreCover(keepCapture: false);
     }
 
     public void OnWindowMinimized(long hwnd, long rootOwner)
     {
+        if (_shuttingDown) return;
         if (_platform.IsPreCoverActive)
         {
             _platform.CancelPreCover(keepCapture: false);
@@ -709,6 +955,7 @@ public sealed class SpacesController
 
     public void OnWindowRestored(long hwnd, long rootOwner)
     {
+        if (_shuttingDown) return;
         try
         {
             FollowRestoredWindow(hwnd, rootOwner);
@@ -997,7 +1244,7 @@ public sealed class SpacesController
     }
 
     public HashSet<long> Reconcile(bool showNotice = true, IEnumerable<long>? keepInPlace = null) =>
-        ReconcileCore(showNotice, keepInPlace).VisibleOnScreen;
+        _shuttingDown ? [] : ReconcileCore(showNotice, keepInPlace).VisibleOnScreen;
 
     private (HashSet<long> VisibleOnScreen, bool RestoredTopology) ReconcileCore(bool showNotice, IEnumerable<long>? keepInPlace)
     {
@@ -1134,6 +1381,7 @@ public sealed class SpacesController
 
     public void SwitchSpaceOnTargetMonitor(int delta)
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         var mon = ResolveTargetMonitor();
         if (mon is null) return;
@@ -1142,6 +1390,7 @@ public sealed class SpacesController
 
     public void SwitchSpace(MonitorInfo monitor, int delta, bool useSlide = true)
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         Reconcile(showNotice: false);
         var statusBefore = _manager.GetStatus(monitor.Id);
@@ -1248,6 +1497,7 @@ public sealed class SpacesController
 
     public void AddSpaceOnTargetMonitor(string? monitorId = null)
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -1297,6 +1547,7 @@ public sealed class SpacesController
 
     public void RemoveSpaceOnTargetMonitor(string? monitorId = null, int? spaceId = null)
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -1356,6 +1607,7 @@ public sealed class SpacesController
 
     public void MoveForegroundWindow(int delta)
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -1396,6 +1648,7 @@ public sealed class SpacesController
 
     public void RestoreEverything()
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -1430,6 +1683,7 @@ public sealed class SpacesController
 
     public void ToggleOverview()
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         if (_platform.IsOverviewVisible)
         {
@@ -1441,6 +1695,7 @@ public sealed class SpacesController
 
     public void OpenOverview()
     {
+        if (_shuttingDown) return;
         CancelPendingFollow();
         _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -1602,7 +1857,7 @@ public sealed class SpacesController
         var targetSpace = snap.Spaces.FirstOrDefault(s => s.SpaceId == targetSpaceId);
         if (targetSpace is null) return false;
 
-        _platform.CaptureWindowPreview(hwnd);
+        _platform.EnsureWindowPreview(hwnd);
 
         var monitors = _platform.GetAllMonitors();
         var before = _manager.SnapshotState();
@@ -1622,7 +1877,7 @@ public sealed class SpacesController
         var wref = FindTrackedWindow(hwnd);
         if (wref is null) return false;
 
-        _platform.CaptureWindowPreview(hwnd);
+        _platform.EnsureWindowPreview(hwnd);
 
         var monitors = _platform.GetAllMonitors();
         var before = _manager.SnapshotState();
@@ -1671,17 +1926,18 @@ public sealed class SpacesController
     private void ScheduleOverviewSyncTimers()
     {
         if (!_platform.IsOverviewVisible) return;
-        _timers.SetOnce(TimerMcRefocus, McRefocusDelayMs, () =>
+        // 吸い込み・出現アニメの途中で UI スレッドを止めないよう、どちらも終わってから実行する
+        _timers.SetOnce(TimerMcRefocus, McRefocusDelayMs, () => _platform.RunAfterOverviewAnimations(() =>
         {
-            if (_platform.IsOverviewVisible) _platform.RestoreOverviewFocus();
-        });
-        _timers.SetOnce(TimerMcThumbRefresh, McThumbRefreshDelayMs, () =>
+            if (!_shuttingDown && _platform.IsOverviewVisible) _platform.RestoreOverviewFocus();
+        }));
+        _timers.SetOnce(TimerMcThumbRefresh, McThumbRefreshDelayMs, () => _platform.RunAfterOverviewAnimations(() =>
         {
-            if (_platform.IsOverviewVisible && !_platform.IsOverviewInteracting)
+            if (!_shuttingDown && _platform.IsOverviewVisible && !_platform.IsOverviewInteracting)
             {
                 RefreshOverviewIfVisible();
             }
-        });
+        }));
     }
 
     private void RefreshOverviewIfVisible(string? activeMonitorId = null)
@@ -1849,6 +2105,11 @@ public sealed class SpacesController
 
     public void SetHideMode(string mode)
     {
+        if (_suspendedForUpdate)
+        {
+            ShowUpdateStatus(UpdatingBusyMessage, isError: true);
+            return;
+        }
         var normalized = AppSettings.NormalizeHideMode(mode);
         if (string.Equals(_settings.HideMode, normalized, StringComparison.Ordinal))
         {
@@ -1899,6 +2160,7 @@ public sealed class SpacesController
 
     public (bool Ok, string? Error) UpdateHotkey(HotkeyAction action, Hotkey newHotkey)
     {
+        if (_suspendedForUpdate) return (false, UpdatingBusyMessage);
         foreach (var (otherAction, otherHk) in _settings.Hotkeys)
         {
             if (otherAction != action && otherHk.Modifiers == newHotkey.Modifiers && otherHk.VirtualKey == newHotkey.VirtualKey)
@@ -1938,6 +2200,11 @@ public sealed class SpacesController
 
     public void ResetHotkeysToDefault()
     {
+        if (_suspendedForUpdate)
+        {
+            ShowUpdateStatus(UpdatingBusyMessage, isError: true);
+            return;
+        }
         var defaults = AppSettings.Defaults().Hotkeys;
         var failedCount = 0;
         foreach (var (action, id) in HotkeyIds)

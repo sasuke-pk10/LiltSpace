@@ -105,26 +105,90 @@ public sealed class SpaceAppearAnimation
         (int)Math.Round(a.Height + (b.Height - a.Height) * e));
 }
 
+/// <summary>アニメーションの緩急。</summary>
+public static class Easing
+{
+    /// <summary>CSS の cubic-bezier(x1, y1, x2, y2) と同じ曲線で、進み具合 t (0..1) を変換する。</summary>
+    public static double CubicBezier(double t, double x1, double y1, double x2, double y2)
+    {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+
+        // x(u) = t となる u をニュートン法で求め、収束しなければ二分法に切り替える
+        var u = t;
+        for (var i = 0; i < 8; i++)
+        {
+            var err = Sample(u, x1, x2) - t;
+            if (Math.Abs(err) < 1e-7) return Sample(u, y1, y2);
+            var d = SampleDerivative(u, x1, x2);
+            if (Math.Abs(d) < 1e-7) break;
+            u -= err / d;
+        }
+        double lo = 0, hi = 1;
+        u = t;
+        for (var i = 0; i < 60; i++)
+        {
+            var x = Sample(u, x1, x2);
+            if (Math.Abs(x - t) < 1e-7) break;
+            if (x < t) lo = u;
+            else hi = u;
+            u = (lo + hi) / 2;
+        }
+        return Sample(u, y1, y2);
+    }
+
+    /// <summary>素早く動き出して長くゆっくり止まる、macOS の Mission Control に近い減速。</summary>
+    public static double Settle(double t) => CubicBezier(t, 0.22, 1.0, 0.36, 1.0);
+
+    public static double SmoothStep(double edge0, double edge1, double x)
+    {
+        var t = Math.Clamp((x - edge0) / (edge1 - edge0), 0.0, 1.0);
+        return t * t * (3 - 2 * t);
+    }
+
+    private static double Sample(double u, double p1, double p2)
+    {
+        var v = 1 - u;
+        return 3 * v * v * u * p1 + 3 * v * u * u * p2 + u * u * u;
+    }
+
+    private static double SampleDerivative(double u, double p1, double p2)
+    {
+        var v = 1 - u;
+        return 3 * v * v * p1 + 6 * v * u * (p2 - p1) + 3 * u * u * (1 - p2);
+    }
+}
+
+/// <param name="Scale">飛び始めの大きさに対する倍率。</param>
 public readonly record struct GhostFlightFrame(double CenterX, double CenterY, double Scale, double Opacity);
 
-/// <summary>ドロップしたウィンドウのゴーストを、移動先スペースのプレビュー中心へ縮めながら吸い込ませる。</summary>
+/// <summary>
+/// ドロップしたウィンドウのゴーストを、移動先スペースのプレビュー中心へ縮めながら吸い込ませる。
+/// 位置と大きさは小数のまま返し、描画側で丸めない（中心が 1px 揺れないように）。
+/// </summary>
 public sealed class GhostFlight
 {
-    public const int DurationMs = 250;
-    private const double EndFitRatio = 0.6;
+    public const int DurationMs = 320;
 
-    private readonly double _fromX, _fromY, _fromScale;
-    private readonly double _toX, _toY, _toScale;
+    /// <summary>最後はプレビューのこの割合まで縮む。</summary>
+    public const double EndFitRatio = 0.5;
 
-    public GhostFlight(double fromCenterX, double fromCenterY, double fromScale, int fullWidth, int fullHeight, PixelRect target)
+    /// <summary>この進み具合まではくっきり見せ、残りで溶けるように消す。</summary>
+    public const double FadeStart = 0.42;
+
+    private readonly double _fromX, _fromY;
+    private readonly double _toX, _toY;
+
+    public double EndScale { get; }
+
+    public GhostFlight(double fromCenterX, double fromCenterY, double fromWidth, double fromHeight, PixelRect target)
     {
         _fromX = fromCenterX;
         _fromY = fromCenterY;
-        _fromScale = fromScale;
         _toX = target.Left + target.Width / 2.0;
         _toY = target.Top + target.Height / 2.0;
-        var fit = Math.Min(target.Width / (double)Math.Max(1, fullWidth), target.Height / (double)Math.Max(1, fullHeight));
-        _toScale = Math.Min(fromScale, fit) * EndFitRatio;
+        var fit = Math.Min(target.Width / Math.Max(1.0, fromWidth), target.Height / Math.Max(1.0, fromHeight));
+        EndScale = Math.Min(1.0, fit * EndFitRatio);
     }
 
     public bool IsFinished(double elapsedMs) => elapsedMs >= DurationMs;
@@ -132,11 +196,11 @@ public sealed class GhostFlight
     public GhostFlightFrame At(double elapsedMs)
     {
         var t = Math.Clamp(elapsedMs / DurationMs, 0.0, 1.0);
-        var e = SpaceAppearAnimation.Ease(t);
+        var e = Easing.Settle(t);
         return new GhostFlightFrame(
             _fromX + (_toX - _fromX) * e,
             _fromY + (_toY - _fromY) * e,
-            _fromScale + (_toScale - _fromScale) * e,
-            1.0 - t * t);
+            1.0 + (EndScale - 1.0) * e,
+            1.0 - Easing.SmoothStep(FadeStart, 1.0, t));
     }
 }

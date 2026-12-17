@@ -35,10 +35,15 @@ internal sealed class FloatingDragGhost : IDisposable
     private const byte SpaceAlphaNormal = 240;
     private const byte SpaceAlphaCancel = 184;
     private const string TimerShrink = "drag_ghost_shrink";
-    private const string TimerFly = "drag_ghost_fly";
+    private const string TimerFlightFailsafe = "drag_ghost_flight_failsafe";
+    private const string FlightClockKey = "drag_ghost_flight";
+    private const int InterpolationHighQualityBilinear = 6;
+    private const int PixelOffsetHalf = 4;
+    private const int FlushSync = 1;
 
     private readonly ITimerScheduler _scheduler;
     private readonly SpaceSnapshotCache _cache;
+    private readonly VsyncFrameClock _clock;
     private readonly NativeMethods.WndProc _wndProcDelegate;
     private readonly string _className;
     private nuint _gdipToken;
@@ -70,15 +75,21 @@ internal sealed class FloatingDragGhost : IDisposable
     private PixelRect _virtualBounds;
     private int _badgeMonitorNumber;
     private bool _badgeCancel;
+    private byte _lastBaseAlpha = WindowAlphaFull;
+
+    // 吸い込み中だけ使う。飛び始めに 1 回描いた絵（_flightMaster）を、固定サイズの描画面へ縮小して貼る
     private GhostFlight? _flight;
     private long _flightStartTicks;
-    private double _flightCx, _flightCy;
-    private double _opacity = 1.0;
+    private nint _flightMaster;
+    private nint _flightBitmap;
+    private nint _flightGraphics;
+    private byte _flightBaseAlpha;
 
-    public FloatingDragGhost(ITimerScheduler scheduler, SpaceSnapshotCache cache, string themeId)
+    public FloatingDragGhost(ITimerScheduler scheduler, SpaceSnapshotCache cache, string themeId, VsyncFrameClock clock)
     {
         _scheduler = scheduler;
         _cache = cache;
+        _clock = clock;
         _themeId = ThemeCatalog.Normalize(themeId);
         _wndProcDelegate = WndProc;
         _className = $"LiltSpace.DragGhost.{GetHashCode():x}";
@@ -240,50 +251,120 @@ internal sealed class FloatingDragGhost : IDisposable
         }
     }
 
-    /// <summary>移動が済んだウィンドウのゴーストを、移動先プレビュー（スクリーン座標）へ吸い込ませてから消す。</summary>
+    /// <summary>
+    /// 移動が済んだウィンドウのゴーストを、移動先プレビュー（スクリーン座標）へ吸い込ませてから消す。
+    /// 画面の更新ごとに進め、飛行中は描き直しも描画面の作り直しもしない。
+    /// </summary>
     public void FlyTo(PixelRect target)
     {
-        if (!_visible || _isSpaceMode || _hwnd == 0 || target.Width <= 0 || target.Height <= 0)
+        if (!_visible || _isSpaceMode || _hwnd == 0 || target.Width <= 0 || target.Height <= 0 || _flight is not null)
         {
             End();
             return;
         }
         _scheduler.Cancel(TimerShrink);
-        var (x, y, w, h) = ComputeBody();
-        _flight = new GhostFlight(x + w / 2.0, y + h / 2.0, _curScale, _fullW, _fullH, target);
-        _flightCx = x + w / 2.0;
-        _flightCy = y + h / 2.0;
-        _flightStartTicks = Stopwatch.GetTimestamp();
-        _scheduler.SetInterval(TimerFly, ShrinkTickMs, OnFlyTick);
-    }
 
-    private void OnFlyTick()
-    {
-        if (!_visible || _flight is null)
-        {
-            _scheduler.Cancel(TimerFly);
-            return;
-        }
-        var elapsedMs = (Stopwatch.GetTimestamp() - _flightStartTicks) * 1000.0 / Stopwatch.Frequency;
-        if (_flight.IsFinished(elapsedMs))
+        // いまの見た目をそのまま描いた描画面を、飛行の元絵として 1 回だけ写し取る
+        RenderAndPosition(show: false);
+        var (x, y, w, h) = ComputeBody();
+        if (!BeginFlightSurface())
         {
             End();
             return;
         }
-        var frame = _flight.At(elapsedMs);
-        _curScale = frame.Scale;
-        _flightCx = frame.CenterX;
-        _flightCy = frame.CenterY;
-        _opacity = frame.Opacity;
-        RenderAndPosition(show: false);
+        _flightBaseAlpha = _lastBaseAlpha;
+        _flight = new GhostFlight(x + w / 2.0, y + h / 2.0, w, h, target);
+        _flightStartTicks = 0;
+        _clock.Subscribe(FlightClockKey, OnFlightFrame, defersWork: true);
+        _scheduler.SetOnce(TimerFlightFailsafe, GhostFlight.DurationMs + 400, End);
+    }
+
+    /// <summary>飛び始めの絵を複製し、以降のフレームで使う GDI+ の描画先を固定の描画面に 1 度だけ用意する。</summary>
+    private bool BeginFlightSurface()
+    {
+        if (_memDc == 0 || _bits == 0 || _surfW <= 0 || _surfH <= 0) return false;
+        var stride = _surfW * 4;
+        if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _bits, out var view) != 0 || view == 0)
+        {
+            return false;
+        }
+        try
+        {
+            if (NativeMethods.GdipCloneBitmapAreaI(0, 0, _surfW, _surfH, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, view, out _flightMaster) != 0 || _flightMaster == 0)
+            {
+                _flightMaster = 0;
+                return false;
+            }
+        }
+        finally
+        {
+            NativeMethods.GdipDisposeImage(view);
+        }
+
+        if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _bits, out _flightBitmap) != 0 || _flightBitmap == 0 ||
+            NativeMethods.GdipGetImageGraphicsContext(_flightBitmap, out _flightGraphics) != 0 || _flightGraphics == 0)
+        {
+            FreeFlightSurface();
+            return false;
+        }
+        NativeMethods.GdipSetInterpolationMode(_flightGraphics, InterpolationHighQualityBilinear);
+        NativeMethods.GdipSetPixelOffsetMode(_flightGraphics, PixelOffsetHalf);
+        return true;
+    }
+
+    private bool OnFlightFrame(long nowTicks)
+    {
+        if (!_visible || _flight is null || _flightGraphics == 0) return false;
+        if (_flightStartTicks == 0) _flightStartTicks = nowTicks;
+        var elapsedMs = (nowTicks - _flightStartTicks) * 1000.0 / Stopwatch.Frequency;
+        if (_flight.IsFinished(elapsedMs))
+        {
+            End();
+            return false;
+        }
+        DrawFlightFrame(_flight.At(elapsedMs));
+        return true;
+    }
+
+    private void DrawFlightFrame(GhostFlightFrame frame)
+    {
+        // ウィンドウは整数位置にしか置けないので、端数は描画面の中で小数のまま吸収する
+        var originX = (int)Math.Floor(frame.CenterX - _surfW / 2.0);
+        var originY = (int)Math.Floor(frame.CenterY - _surfH / 2.0);
+        var drawW = _surfW * frame.Scale;
+        var drawH = _surfH * frame.Scale;
+        NativeMethods.GdipGraphicsClear(_flightGraphics, 0x00000000);
+        NativeMethods.GdipDrawImageRect(
+            _flightGraphics,
+            _flightMaster,
+            (float)(frame.CenterX - originX - drawW / 2.0),
+            (float)(frame.CenterY - originY - drawH / 2.0),
+            (float)drawW,
+            (float)drawH);
+        NativeMethods.GdipFlush(_flightGraphics, FlushSync);
+
+        var alpha = (byte)Math.Round(_flightBaseAlpha * Math.Clamp(frame.Opacity, 0.0, 1.0));
+        var dst = new NativeMethods.POINT(originX, originY);
+        var sz = new NativeMethods.SIZE(_surfW, _surfH);
+        var src = new NativeMethods.POINT(0, 0);
+        var blend = new NativeMethods.BLENDFUNCTION(NativeMethods.AC_SRC_OVER, 0, alpha, NativeMethods.AC_SRC_ALPHA);
+        NativeMethods.UpdateLayeredWindow(_hwnd, 0, ref dst, ref sz, _memDc, ref src, 0, ref blend, NativeMethods.ULW_ALPHA);
+    }
+
+    private void FreeFlightSurface()
+    {
+        if (_flightGraphics != 0) { NativeMethods.GdipDeleteGraphics(_flightGraphics); _flightGraphics = 0; }
+        if (_flightBitmap != 0) { NativeMethods.GdipDisposeImage(_flightBitmap); _flightBitmap = 0; }
+        if (_flightMaster != 0) { NativeMethods.GdipDisposeImage(_flightMaster); _flightMaster = 0; }
     }
 
     private void StopAnimations()
     {
         _scheduler.Cancel(TimerShrink);
-        _scheduler.Cancel(TimerFly);
+        _scheduler.Cancel(TimerFlightFailsafe);
+        _clock.Unsubscribe(FlightClockKey);
         _flight = null;
-        _opacity = 1.0;
+        FreeFlightSurface();
     }
 
     public void End()
@@ -302,10 +383,6 @@ internal sealed class FloatingDragGhost : IDisposable
     {
         var w = Math.Max(56, (int)Math.Round(_fullW * _curScale));
         var h = Math.Max(40, (int)Math.Round(_fullH * _curScale));
-        if (_flight is not null)
-        {
-            return ((int)Math.Round(_flightCx - w / 2.0), (int)Math.Round(_flightCy - h / 2.0), w, h);
-        }
         var rawX = _cursorX - (int)Math.Round(w * _anchorFracX);
         var rawY = _cursorY - (int)Math.Round(h * _anchorFracY);
         if (_virtualBounds.Width > w && _virtualBounds.Height > h)
@@ -361,7 +438,7 @@ internal sealed class FloatingDragGhost : IDisposable
             NativeMethods.GdipDisposeImage(gBmp);
         }
 
-        windowAlpha = (byte)Math.Round(windowAlpha * Math.Clamp(_opacity, 0.0, 1.0));
+        _lastBaseAlpha = windowAlpha;
         var posX = rawX - pad;
         var posY = rawY - pad;
 
@@ -560,7 +637,9 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     private readonly string _className;
     private readonly string _liveThumbTimerName;
     private readonly string _slideTimerName;
-    private readonly string _appearTimerName;
+    private readonly string _appearClockKey;
+    private readonly string _appearFailsafeTimerName;
+    private bool _liveThumbQueued;
     private nuint _gdipToken;
     private bool _gdipStarted;
     private bool _classRegistered;
@@ -599,6 +678,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     // スペース追加時の出現アニメーション（ドラッグ時のスライドとは独立）
     private SpaceAppearAnimation? _appear;
     private long _appearStartTicks;
+    private long _appearNowTicks;
 
     // 外部（ウィンドウ D&D）からのドロップ強調
     private WindowDropTarget _externalDrop = new("none");
@@ -645,7 +725,8 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         _className = $"LiltSpace.Overview.{GetHashCode():x}";
         _liveThumbTimerName = $"overview_livethumb_{GetHashCode():x}";
         _slideTimerName = $"overview_spaceslide_{GetHashCode():x}";
-        _appearTimerName = $"overview_spaceappear_{GetHashCode():x}";
+        _appearClockKey = $"overview_spaceappear_{GetHashCode():x}";
+        _appearFailsafeTimerName = $"overview_spaceappear_failsafe_{GetHashCode():x}";
 
         var input = new NativeMethods.GdiplusStartupInput { GdiplusVersion = 1 };
         _gdipStarted = NativeMethods.GdiplusStartup(out _gdipToken, ref input, 0) == 0;
@@ -761,8 +842,10 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
             _appear = SpaceAppearAnimation.TryStart(prevState, shownLayout, state, _layout);
             if (_appear is not null)
             {
-                _appearStartTicks = Stopwatch.GetTimestamp();
-                _scheduler.SetInterval(_appearTimerName, SlideTickMs, OnAppearTick);
+                // 次の画面更新から動かす。同じドロップで飛ぶゴーストと同じフレームで始まる
+                _appearStartTicks = 0;
+                _owner.Clock.Subscribe(_appearClockKey, OnAppearFrame, defersWork: true);
+                _scheduler.SetOnce(_appearFailsafeTimerName, SpaceAppearAnimation.DurationMs + 400, FinishAppearAnimation);
             }
         }
 
@@ -791,6 +874,18 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     private void CaptureActiveSpaceLiveThumbnail()
     {
         if (!_visible || _state is null || _animating) return;
+        if (_owner.Clock.IsDeferringWork)
+        {
+            // 全画面の撮影は重いので、吸い込み・出現アニメの途中では行わない
+            if (_liveThumbQueued) return;
+            _liveThumbQueued = true;
+            _owner.RunAfterFrameAnimations(() =>
+            {
+                _liveThumbQueued = false;
+                CaptureActiveSpaceLiveThumbnail();
+            });
+            return;
+        }
         var activeSpace = _state.Spaces.FirstOrDefault(s => s.IsActive);
         if (activeSpace is null) return;
         var wa = _state.Monitor.WorkArea;
@@ -920,6 +1015,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     {
         _scheduler.Cancel(_liveThumbTimerName);
         _scheduler.Cancel(_slideTimerName);
+        StopAppearAnimation();
         _animating = false;
         _animClosing = false;
         if (ResetDragState()) _owner.CancelAllDrags();
@@ -988,22 +1084,34 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     // --- スペースカード周囲の 16ms / tau=0.045s スライド補間 ---
 
     private double AppearProgress() =>
-        _appear is null ? 1.0 : (Stopwatch.GetTimestamp() - _appearStartTicks) * 1000.0 / Stopwatch.Frequency / SpaceAppearAnimation.DurationMs;
+        _appear is null ? 1.0
+        : _appearStartTicks == 0 ? 0.0
+        : (_appearNowTicks - _appearStartTicks) * 1000.0 / Stopwatch.Frequency / SpaceAppearAnimation.DurationMs;
 
-    private void OnAppearTick()
+    private bool OnAppearFrame(long nowTicks)
     {
-        if (!_visible || _appear is null || AppearProgress() >= 1.0)
+        if (!_visible || _appear is null)
         {
             FinishAppearAnimation();
-            return;
+            return false;
+        }
+        if (_appearStartTicks == 0) _appearStartTicks = nowTicks;
+        _appearNowTicks = nowTicks;
+        if (AppearProgress() >= 1.0)
+        {
+            FinishAppearAnimation();
+            return false;
         }
         Redraw();
+        return true;
     }
 
     private void StopAppearAnimation()
     {
-        _scheduler.Cancel(_appearTimerName);
+        _owner.Clock.Unsubscribe(_appearClockKey);
+        _scheduler.Cancel(_appearFailsafeTimerName);
         _appear = null;
+        _appearStartTicks = 0;
     }
 
     /// <summary>出現アニメーションを最終位置で確定し、外していたミニサムネイルを戻す。</summary>
@@ -2331,11 +2439,6 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
             }
             return 0;
         }
-        if (msg == NativeMethods.WM_MC_ANIM_VSYNC)
-        {
-            _owner.OnVsyncTick((int)wParam);
-            return 0;
-        }
         if (msg == NativeMethods.WM_DESTROY)
         {
             _visible = false;
@@ -2364,9 +2467,11 @@ public sealed class MultiMonitorOverview : IDisposable
     private const int OpenAnimMs = 230;
     private const int CloseAnimMs = 210;
     private const string TimerAnimFailsafe = "overview_anim_failsafe";
+    private const string OpenCloseClockKey = "overview_open_close";
 
     private readonly ITimerScheduler _scheduler;
     private readonly SpaceSnapshotCache _cache;
+    private readonly VsyncFrameClock _clock;
     private readonly FloatingDragGhost _ghost;
     private readonly Dictionary<string, Win32MonitorOverviewOverlay> _overlays = new(StringComparer.Ordinal);
     private string _themeId;
@@ -2377,16 +2482,11 @@ public sealed class MultiMonitorOverview : IDisposable
     private bool _windowDragging;
     private string _windowDragSourceMonitorId = "";
 
-    // 全モニター単一同期 VSync ループ
-    private readonly object _vsyncLock = new();
-    private volatile bool _closed;
-    private volatile bool _animActive;
+    // 全モニターの開閉を画面更新に合わせて同じフレームで進める
+    private bool _animActive;
     private bool _animClosing;
     private long _animStartTicks;
     private int _animDurationMs;
-    private int _animGen;
-    private ManualResetEventSlim _vsyncAck = new(true);
-    private Thread? _vsyncThread;
     private Action? _pendingBeforeHide;
 
     public OverviewCallbacks Callbacks { get; } = new();
@@ -2402,8 +2502,14 @@ public sealed class MultiMonitorOverview : IDisposable
         _scheduler = scheduler;
         _cache = cache;
         _themeId = ThemeCatalog.Normalize(themeId);
-        _ghost = new FloatingDragGhost(scheduler, cache, _themeId);
+        _clock = new VsyncFrameClock(scheduler);
+        _ghost = new FloatingDragGhost(scheduler, cache, _themeId, _clock);
     }
+
+    internal VsyncFrameClock Clock => _clock;
+
+    /// <summary>吸い込み・出現アニメが終わってから実行する。動いていなければすぐ実行する。</summary>
+    public void RunAfterFrameAnimations(Action action) => _clock.RunWhenIdle(action);
 
     public void SetTheme(string themeId)
     {
@@ -2591,17 +2697,6 @@ public sealed class MultiMonitorOverview : IDisposable
             return;
         }
 
-        int gen;
-        ManualResetEventSlim ack;
-        nint targetHwnd = anchorOv.Hwnd;
-        lock (_vsyncLock)
-        {
-            gen = ++_animGen;
-            _vsyncAck.Set();
-            ack = new ManualResetEventSlim(true);
-            _vsyncAck = ack;
-        }
-
         _animActive = true;
         _animClosing = closing;
         _animDurationMs = durationMs;
@@ -2609,75 +2704,27 @@ public sealed class MultiMonitorOverview : IDisposable
         _pendingBeforeHide = onBeforeHide;
 
         _scheduler.SetOnce(TimerAnimFailsafe, durationMs + 250, CompleteSyncAnimation);
-
-        _vsyncThread = new Thread(() =>
-        {
-            var periodSet = false;
-            try { periodSet = NativeMethods.timeBeginPeriod(1) == 0; } catch { }
-            try
-            {
-                while (!_closed && _animActive)
-                {
-                    if (!ack.Wait(40)) continue;
-                    lock (_vsyncLock) { if (_closed || !_animActive || _animGen != gen) return; }
-                    if (NativeMethods.DwmFlush() != 0) Thread.Sleep(8);
-                    lock (_vsyncLock)
-                    {
-                        if (_closed || !_animActive || _animGen != gen) return;
-                        ack.Reset();
-                        if (!NativeMethods.PostMessageW(targetHwnd, NativeMethods.WM_MC_ANIM_VSYNC, (nuint)gen, 0))
-                        {
-                            ack.Set();
-                            return;
-                        }
-                    }
-                }
-            }
-            catch (ObjectDisposedException) { }
-            finally
-            {
-                if (periodSet) { try { NativeMethods.timeEndPeriod(1); } catch { } }
-            }
-        })
-        {
-            IsBackground = true,
-            Name = "LiltSpace.McAnimVSync",
-        };
-        _vsyncThread.Start();
+        _clock.Subscribe(OpenCloseClockKey, OnOpenCloseFrame, defersWork: false);
     }
 
-    internal void OnVsyncTick(int gen)
+    private bool OnOpenCloseFrame(long nowTicks)
     {
-        ManualResetEventSlim ackRef;
-        lock (_vsyncLock)
+        if (!_animActive) return false;
+        var elapsedMs = (nowTicks - _animStartTicks) * 1000.0 / Stopwatch.Frequency;
+        var t = Math.Clamp(elapsedMs / Math.Max(1, _animDurationMs), 0.0, 1.0);
+        foreach (var ov in _overlays.Values.ToList())
         {
-            ackRef = _vsyncAck;
-            if (gen != _animGen || !_animActive)
+            if (ov.IsVisible && ov.IsAnimating)
             {
-                ackRef.Set();
-                return;
+                ov.ApplyAnimationFrame(t);
             }
         }
-        try
+        if (t >= 1.0)
         {
-            var elapsedMs = (Stopwatch.GetTimestamp() - _animStartTicks) * 1000.0 / Stopwatch.Frequency;
-            var t = Math.Clamp(elapsedMs / Math.Max(1, _animDurationMs), 0.0, 1.0);
-            foreach (var ov in _overlays.Values)
-            {
-                if (ov.IsVisible && ov.IsAnimating)
-                {
-                    ov.ApplyAnimationFrame(t);
-                }
-            }
-            if (t >= 1.0)
-            {
-                CompleteSyncAnimation();
-            }
+            CompleteSyncAnimation();
+            return false;
         }
-        finally
-        {
-            ackRef.Set();
-        }
+        return true;
     }
 
     private void CompleteSyncAnimation()
@@ -2709,11 +2756,7 @@ public sealed class MultiMonitorOverview : IDisposable
     private void StopSyncAnimation(bool invokeBeforeHide)
     {
         _scheduler.Cancel(TimerAnimFailsafe);
-        lock (_vsyncLock)
-        {
-            _animGen++;
-            _vsyncAck.Set();
-        }
+        _clock.Unsubscribe(OpenCloseClockKey);
         var cb = _pendingBeforeHide;
         _pendingBeforeHide = null;
         _animActive = false;
@@ -2950,17 +2993,11 @@ public sealed class MultiMonitorOverview : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        _closed = true;
         StopSyncAnimation(invokeBeforeHide: false);
-        var th = _vsyncThread;
-        _vsyncThread = null;
-        if (th is not null && th.IsAlive && th != Thread.CurrentThread)
-        {
-            th.Join(250);
-        }
         _ghost.Dispose();
         foreach (var ov in _overlays.Values) ov.Dispose();
         _overlays.Clear();
+        _clock.Dispose();
         OnAllHidden?.Invoke();
     }
 }

@@ -64,8 +64,8 @@ LiltSpace registers a low-level mouse hook strictly to detect mouse clicks over 
 3. Startup Task:
 The declared desktop:StartupTask ("LiltSpaceStartup") defaults to Enabled="false". Users can opt in via the in-app Settings window or Windows Settings > Apps > Startup, which launches LiltSpace silently to the system tray with "--background".
 
-4. Offline & Privacy / Store Policy 10.2.5 Compliance:
-When running as an MSIX / Microsoft Store package, LiltSpace completely disables its built-in GitHub updater and hides all self-update UI so that updates are handled exclusively by the Microsoft Store. The MSIX build performs zero external network communication and collects no telemetry or personal data.
+4. Updates:
+When running as an MSIX / Microsoft Store package, LiltSpace never downloads or installs code from outside the Store; its GitHub updater is not used. Updates come exclusively from the Microsoft Store through the official Windows.Services.Store.StoreContext API: the app checks for a Store package update, lets Windows download it in the background when allowed, and installs it only after the user presses "更新して再起動" (Update and restart) in the tray menu or Settings window. Before installing, LiltSpace restores every hidden window and registers itself for restart. The app makes no other network calls and collects no telemetry or personal data. Automatic checks can be turned off in Settings ("自動で更新を確認").
 
 5. How to test quickly:
 - Launch LiltSpace from the Start Menu (the Settings window and system tray icon appear).
@@ -83,5 +83,5 @@ Partner Center へ提出する前に手元の Windows PC で実機確認する�
 
 1. Windows の **「設定 → システム → 開発者向け」** で開発者モード（またはサイドロード）を有効にします。
 2. ダウンロードした `LiltSpace-v0.1.1-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
-3. `LiltSpace-v0.1.1-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューに「更新を確認」が表示されないこと）を確認します。
+3. `LiltSpace-v0.1.1-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューと設定画面の「更新を確認」を押すと、サイドロード版のため「Microsoft Store から入手した版ではない」旨の案内が出て異常終了しないこと）を確認します。
 4. 確認後、Windows の「設定 → アプリ → インストールされているアプリ」からアンインストールできます。

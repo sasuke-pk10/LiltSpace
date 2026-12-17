@@ -3,7 +3,7 @@
 **Application:** LiltSpace  
 **Publisher / Maintainer:** sasuke-pk10  
 **Repository:** https://github.com/sasuke-pk10/LiltSpace  
-**Last Updated:** 2026-12-14
+**Last Updated:** 2026-12-17
 
 ---
 
@@ -16,12 +16,19 @@ LiltSpace is a free, open-source virtual workspace utility for Windows 10 and Wi
 **LiltSpace does NOT collect, store on external servers, sell, or share any personal data, telemetry, analytics, crash reports, keyboard input, mouse activity, window titles, or screen contents.**
 
 ### 3. Network Communication (Optional Auto-Update Check)
-LiltSpace does not transfer any information to networked systems except when checking for and downloading official application updates from GitHub Releases:
+LiltSpace does not transfer any information to networked systems except when checking for and downloading official application updates. How this happens depends on how LiltSpace was installed.
+
+**Microsoft Store (MSIX) version:** LiltSpace only asks Windows, through the official Microsoft Store API (`Windows.Services.Store.StoreContext`), whether an update for LiltSpace is available, and asks Windows to download and install it. All communication is performed by Windows and the Microsoft Store under Microsoft's own privacy terms; LiltSpace itself contacts no other server, does not use GitHub Releases, and sends no data of its own. The download and installation are carried out by the Microsoft Store, and the app restarts only after you press "Update and restart".
+
+**MSI version (GitHub Releases):**
 
 - **Endpoints contacted:** Official GitHub hosts only (`api.github.com`, `github.com`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`, `github-releases.githubusercontent.com`) for the repository `sasuke-pk10/LiltSpace`.
 - **Data sent:** Standard HTTPS request headers and a minimal `User-Agent` header containing only the app name and version (e.g., `LiltSpace/0.1.0`). No personal identifiers, hardware IDs, or user data are transmitted.
 - **Integrity verification:** Downloaded MSI installers are verified against their published SHA-256 checksum before being offered to the user.
-- **Opt-out / Offline mode:** Automatic update checks can be completely disabled by setting `"auto_update": { "enabled": false }` in `%LOCALAPPDATA%\LiltSpace\settings.json`. When running in portable mode outside the standard MSI install directory, automatic background MSI staging is disabled.
+
+**Portable version** (run outside the standard MSI install directory): LiltSpace never checks for or downloads updates and makes no network connections.
+
+**Opt-out (all versions):** LiltSpace's own automatic update checks can be turned off with the "Check for updates automatically" switch in the Settings window, or by setting `"auto_update": { "enabled": false }` in `%LOCALAPPDATA%\LiltSpace\settings.json`. LiltSpace then checks only when you choose "Check for updates" yourself. For the Microsoft Store version, the Microsoft Store may still update the app on its own according to your Microsoft Store settings ("App updates"), independently of LiltSpace.
 
 ### 4. Local Data Storage
 LiltSpace stores its own operational files solely on your local machine under `%LOCALAPPDATA%\LiltSpace\`:
@@ -31,7 +38,7 @@ LiltSpace stores its own operational files solely on your local machine under `%
 - `recovery-session*.json` — Temporary crash-recovery journal used exclusively to restore hidden windows if the app terminates unexpectedly
 - `log.txt` — Local diagnostic log (rotated at 1 MB; never uploaded automatically)
 - `app.ico` / `app-<theme>.ico` — Locally generated theme icons
-- `updates/` — Temporary cache for SHA-256-verified update installers
+- `updates/` — Temporary cache for SHA-256-verified update installers (MSI version only)
 
 You may delete `%LOCALAPPDATA%\LiltSpace\` at any time to remove all locally stored settings and logs.
 
@@ -60,12 +67,19 @@ LiltSpace は、Windows 10 / 11 向けの無料・オープンソース仮想ス
 **LiltSpace は、個人情報・テレメトリ・利用統計・クラッシュレポート・キー入力・マウス操作履歴・ウィンドウタイトル・画面内容を外部サーバーへ収集・保存・送信・第三者提供することは一切ありません。**
 
 ### 3. ネットワーク通信について（任意・自動更新チェックのみ）
-LiltSpace が外部ネットワークへ通信するのは、公式 GitHub Releases からの新バージョン確認および更新インストーラの取得のみです。
+LiltSpace が外部ネットワークへ通信するのは、新しいバージョンの確認と取得のときだけです。方法は入手経路によって異なります。
+
+**Microsoft Store（MSIX）版:** Microsoft Store の公式 API（`Windows.Services.Store.StoreContext`）を通じて、LiltSpace の更新があるかを Windows に問い合わせ、ダウンロードとインストールを Windows に依頼するだけです。通信は Windows と Microsoft Store が Microsoft のプライバシー条件のもとで行い、LiltSpace 自身が他のサーバーへ接続したり、GitHub Releases を使ったり、独自にデータを送ったりすることはありません。ダウンロードとインストールは Microsoft Store が行い、アプリの再起動は「更新して再起動」を押したときだけです。
+
+**MSI 版（GitHub Releases）:**
 
 - **通信先:** 公式リポジトリ（`sasuke-pk10/LiltSpace`）に関する GitHub 公式ホストのみ（`api.github.com` / `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com` / `github-releases.githubusercontent.com`）
 - **送信内容:** 標準的な HTTPS リクエストと、アプリ名・バージョン番号のみの `User-Agent`（例: `LiltSpace/0.1.0`）。端末固有 ID や個人情報は一切送信しません。
 - **改ざん検証:** 取得した MSI インストーラは公開されている SHA-256 ハッシュと照合し、一致した場合のみユーザーへ更新を案内します。
-- **無効化（オプトアウト）:** `%LOCALAPPDATA%\LiltSpace\settings.json` にて `"auto_update": { "enabled": false }` を設定することで、自動更新通信を完全に無効化できます。なお、MSI インストール先以外からポータブル実行した場合はバックグラウンドでの自動更新準備を行いません。
+
+**ポータブル版**（MSI インストール先以外から実行した場合）: 更新の確認・取得を一切行わず、ネットワークへ接続しません。
+
+**無効化（オプトアウト・全版共通）:** 設定画面の「自動で更新を確認」をオフにするか、`%LOCALAPPDATA%\LiltSpace\settings.json` で `"auto_update": { "enabled": false }` を設定すると、LiltSpace 自身は自動で確認せず、「更新を確認」を自分で押したときだけ確認します。なお Microsoft Store 版では、LiltSpace の設定とは別に、Microsoft Store の設定（「アプリの更新」）に従って Store がアプリを更新することがあります。
 
 ### 4. ローカル保存データについて
 LiltSpace が作成する設定・一時ファイルはすべてユーザー端末内の `%LOCALAPPDATA%\LiltSpace\` にのみ保存されます。
@@ -75,7 +89,7 @@ LiltSpace が作成する設定・一時ファイルはすべてユーザー端�
 - `recovery-session*.json` — 異常終了時に非表示ウィンドウを確実に復元するための先書きジャーナル
 - `log.txt` — ローカル動作ログ（1 MB で自動ローテーション。自動送信は行いません）
 - `app.ico` / `app-<theme>.ico` — テーマ連動アイコン
-- `updates/` — SHA-256 検証済みの更新 MSI 一時保存先
+- `updates/` — SHA-256 検証済みの更新 MSI 一時保存先（MSI 版のみ）
 
 これらのファイルは `%LOCALAPPDATA%\LiltSpace\` フォルダを削除することでいつでも完全に消去できます。
 

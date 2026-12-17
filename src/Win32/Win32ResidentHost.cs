@@ -129,9 +129,10 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     private string _addSpaceShortcut = "Ctrl+Alt+N";
     private string _removeSpaceShortcut = "Ctrl+Alt+W";
     private bool _startupEnabled;
-    private string? _updateReadyVersion;
+    private UpdateUiState _updateState = UpdateUiState.Idle;
 
-    public bool ShowUpdateMenuItems { get; set; } = true;
+    /// <summary>ドラッグ開始時に撮ったウィンドウの画像を、ドロップ時に撮り直さず使える時間。</summary>
+    private const int WindowPreviewReuseMs = 10_000;
 
     public int OwnPid => Environment.ProcessId;
     public bool IsElevated => _processAccess.IsCurrentProcessElevated;
@@ -143,6 +144,9 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public bool IsOverviewInteracting => _overview.IsInteracting;
     public OverviewCallbacks OverviewCallbacks => _overview.Callbacks;
     public SettingsWindowCallbacks SettingsCallbacks => _settingsWindow.Callbacks;
+
+    /// <summary>自動更新を行わない版で、設定画面の「自動で更新を確認」の代わりに出す案内。</summary>
+    public void SetAutoUpdateUnavailable(string? message) => _settingsWindow.SetAutoUpdateUnavailable(message);
     public string LastTransitionBeginSource => _slide.LastBeginSource;
     public bool IsPreCoverActive => _slide.IsPreCoverActive;
 
@@ -855,6 +859,14 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         _snapshotCache.CaptureWindowThumbnail(hwnd, rect);
     }
 
+    public void EnsureWindowPreview(long hwnd)
+    {
+        if (hwnd <= 0 || _snapshotCache.HasFreshWindowThumbnail(hwnd, WindowPreviewReuseMs)) return;
+        CaptureWindowPreview(hwnd);
+    }
+
+    public void RunAfterOverviewAnimations(Action action) => _overview.RunAfterFrameAnimations(action);
+
     public void OpenOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null)
     {
         _windowControl.LockForeground(true);
@@ -919,7 +931,15 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
     public void SetStartupEnabled(bool enabled) => _startupEnabled = enabled;
 
-    public void SetUpdateReadyLabel(string? versionLabel) => _updateReadyVersion = versionLabel;
+    public void SetUpdateState(UpdateUiState state)
+    {
+        _updateState = state;
+        _settingsWindow.SetUpdateState(state);
+    }
+
+    /// <summary>Store の確認画面などの親。設定画面が開いていればそれ、なければ常駐用の隠しウィンドウ。</summary>
+    /// <summary>常駐用の隠しウィンドウ。アプリの終了まで破棄されない。</summary>
+    public nint Hwnd => _hwnd;
 
     public void NotifyTray(string title, string text, bool warning = false)
     {
@@ -1014,14 +1034,12 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             new("separator"),
         };
 
-        if (ShowUpdateMenuItems)
+        var (apply, check) = UpdateUiText.TrayItems(_updateState);
+        if (apply is not null)
         {
-            if (!string.IsNullOrWhiteSpace(_updateReadyVersion))
-            {
-                list.Add(new("action", CmdApplyUpdate, $"更新して再起動（v{_updateReadyVersion}）"));
-            }
-            list.Add(new("action", CmdCheckUpdates, "更新を確認"));
+            list.Add(new("action", CmdApplyUpdate, apply));
         }
+        list.Add(new("action", CmdCheckUpdates, check));
         list.Add(new("action", CmdQuit, "終了", Danger: true));
         return list;
     }
@@ -1074,14 +1092,12 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdRestoreAll, "すべてのウィンドウを戻す");
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdSettings, "設定...");
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_SEPARATOR, 0, null);
-            if (ShowUpdateMenuItems)
+            var (apply, check) = UpdateUiText.TrayItems(_updateState);
+            if (apply is not null)
             {
-                if (!string.IsNullOrWhiteSpace(_updateReadyVersion))
-                {
-                    NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdApplyUpdate, $"更新して再起動（v{_updateReadyVersion}）");
-                }
-                NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdCheckUpdates, "更新を確認");
+                NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdApplyUpdate, apply);
             }
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdCheckUpdates, check);
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdQuit, "終了");
 
             NativeMethods.SetForegroundWindow(_hwnd);
