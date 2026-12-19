@@ -13,9 +13,7 @@ public sealed class Win32SlideTransition : IDisposable
     public const int CaptureSettleMs = 75;
     public const int EmptyCaptureSettleMs = 45;
     private const int FallbackTickMs = 10;
-    private const int GapPx = 24;
     private const int MaxStripWidth = 8192;
-    private const uint GutterColorRef = 0x00120D0B; // #0B0D12 (COLORREF 0x00BBGGRR)
 
     private const string TimerCapture = "slide_capture";
     private const string TimerTick = "slide_tick";
@@ -186,7 +184,7 @@ public sealed class Win32SlideTransition : IDisposable
             _preCoverClassRegistered = true;
         }
 
-        _gutterBrush = NativeMethods.CreateSolidBrush(GutterColorRef);
+        _gutterBrush = NativeMethods.CreateSolidBrush(SpaceGutter.ColorRef);
     }
 
     private static SurfaceBuf? CreateFastSurface(nint sdc, int w, int h)
@@ -562,7 +560,7 @@ public sealed class Win32SlideTransition : IDisposable
             return;
         }
 
-        var gap = Math.Max(12, (int)Math.Round(GapPx * _dpiScale));
+        var gap = SpaceGutter.Width(_dpiScale);
         var fitsStrip = _workArea.Width * 2 + gap <= MaxStripWidth;
 
         // キャッシュヒット時は WDA_EXCLUDEFROMCAPTURE 成否に関わらず 0ms でストリップ開始
