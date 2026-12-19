@@ -473,6 +473,9 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
         {
             return popup;
         }
+        // 最小化から戻した直後などは持ち主自身が「最後に前面だった窓」になるので、手前にある操作可能な所有窓を探す
+        var owned = FrontmostEnabledOwnedWindow(hwnd);
+        if (owned != 0) return owned;
         // 持ち主のないダイアログで止まっている窓なら、同じスレッドの前面ダイアログを奪わない
         var fg = NativeMethods.GetForegroundWindow();
         if (fg != 0 && fg != hwnd && NativeMethods.IsWindowEnabled(fg) &&
@@ -481,6 +484,29 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
             return fg;
         }
         return hwnd;
+    }
+
+    /// <summary>持ち主チェーンに <paramref name="owner"/> を含む、表示中で操作可能な窓のうち最も手前のもの。</summary>
+    private static nint FrontmostEnabledOwnedWindow(nint owner)
+    {
+        nint found = 0;
+        try
+        {
+            NativeMethods.EnumWindows((w, _) =>
+            {
+                if (w == owner || !NativeMethods.IsWindowVisible(w) || !NativeMethods.IsWindowEnabled(w)) return true;
+                // ツールチップなど前面にならない窓は除く
+                if (((uint)NativeMethods.GetWindowLongW(w, NativeMethods.GWL_EXSTYLE) & NativeMethods.WS_EX_NOACTIVATE) != 0) return true;
+                if (!OwnerChain(w).Contains(owner)) return true;
+                found = w;
+                return false;
+            }, 0);
+        }
+        catch
+        {
+            return 0;
+        }
+        return found;
     }
 
     public static IReadOnlyList<long> OwnerChain(long hwnd)

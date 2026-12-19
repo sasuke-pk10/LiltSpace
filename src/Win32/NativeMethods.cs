@@ -655,6 +655,7 @@ public static unsafe class NativeMethods
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(nint ho);
     [DllImport("gdi32.dll")] public static extern nint CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
     [DllImport("gdi32.dll")] public static extern int SelectClipRgn(nint hdc, nint hrgn);
+    [DllImport("gdi32.dll")] public static extern int ExcludeClipRect(nint hdc, int left, int top, int right, int bottom);
     [DllImport("gdi32.dll")] public static extern nint CreateSolidBrush(uint color);
     [DllImport("gdi32.dll")] public static extern int SetStretchBltMode(nint hdc, int mode);
     [DllImport("gdi32.dll")] public static extern bool SetBrushOrgEx(nint hdc, int x, int y, nint lppt);

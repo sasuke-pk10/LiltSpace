@@ -563,7 +563,15 @@ internal sealed partial class Win32MonitorOverviewOverlay
         var h = _bufH;
         var e = ExpandCloseGeometry.Ease(progress);
         var face = ExpandCloseGeometry.FaceRect(expand.From, w, h, e);
+        var radius = ExpandCloseGeometry.CornerRadius(expand.StartRadius, e);
 
+        // 面の下に隠れる範囲は描かない（1 フレームが重いと、ライブサムネイルの移動が面から遅れて見える）
+        var inset = (int)Math.Ceiling(radius) + 1;
+        var faceOpaque = expand.Levels.Count > 0 || expand.FillBrush != 0;
+        if (faceOpaque && face.Width > inset * 2 && face.Height > inset * 2)
+        {
+            NativeMethods.ExcludeClipRect(_blendDc, face.X + inset, face.Y + inset, face.Right - inset, face.Bottom - inset);
+        }
         if (_bgDc != 0 && _bgW == w && _bgH == h)
         {
             NativeMethods.BitBlt(_blendDc, 0, 0, w, h, _bgDc, 0, 0, NativeMethods.SRCCOPY);
@@ -584,7 +592,8 @@ internal sealed partial class Win32MonitorOverviewOverlay
         }
 
         DrawExpandShadow(expand, face, e);
-        DrawExpandFace(expand, face, ExpandCloseGeometry.CornerRadius(expand.StartRadius, e));
+        NativeMethods.SelectClipRgn(_blendDc, 0);
+        DrawExpandFace(expand, face, radius);
 
         var hdc = NativeMethods.GetDC(_hwnd);
         if (hdc != 0)
