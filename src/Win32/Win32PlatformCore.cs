@@ -458,7 +458,43 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
         {
             return false;
         }
-        return NativeMethods.SetForegroundWindow(hwnd);
+        return NativeMethods.SetForegroundWindow(ActivationTarget(hwnd));
+    }
+
+    /// <summary>
+    /// モーダルなダイアログ待ちで入力を受け付けない窓は、タスクバーのクリックと同じくそのダイアログを前面にする。
+    /// 操作できない窓を前面にすると、ダイアログを開いたまま戻ったときにキー入力がどこにも届かない。
+    /// </summary>
+    private static nint ActivationTarget(nint hwnd)
+    {
+        if (NativeMethods.IsWindowEnabled(hwnd)) return hwnd;
+        var popup = NativeMethods.GetLastActivePopup(hwnd);
+        if (popup != 0 && popup != hwnd && NativeMethods.IsWindowVisible(popup) && NativeMethods.IsWindowEnabled(popup))
+        {
+            return popup;
+        }
+        // 持ち主のないダイアログで止まっている窓なら、同じスレッドの前面ダイアログを奪わない
+        var fg = NativeMethods.GetForegroundWindow();
+        if (fg != 0 && fg != hwnd && NativeMethods.IsWindowEnabled(fg) &&
+            NativeMethods.GetWindowThreadProcessId(fg, out _) == NativeMethods.GetWindowThreadProcessId(hwnd, out _))
+        {
+            return fg;
+        }
+        return hwnd;
+    }
+
+    public static IReadOnlyList<long> OwnerChain(long hwnd)
+    {
+        var chain = new List<long>();
+        if (hwnd <= 0) return chain;
+        var cur = (nint)hwnd;
+        for (var i = 0; i < 8; i++)
+        {
+            cur = NativeMethods.GetWindow(cur, NativeMethods.GW_OWNER);
+            if (cur == 0 || chain.Contains(cur)) break;
+            chain.Add(cur);
+        }
+        return chain;
     }
 
     public static (int x, int y, int w, int h) FitRectToWorkArea(PixelRect? current, PixelRect wa, PixelRect? saved)
@@ -827,6 +863,9 @@ public sealed unsafe class ShowWindowHider : IWindowHider
             var owned = VisibleOwnedWindow(handle);
             if (owned != 0)
             {
+                // 前面のダイアログの持ち主は最小化しない。最小化するとダイアログごと隠れて前面が他スペースの窓へ移り、
+                // 前面化の追従でこの窓のスペースへ切り替わる前にダイアログが消える
+                if (OwnsForeground(handle)) continue;
                 MinimizeUnparkable(window, hwnd, home, entry, OwnedReason(owned));
                 continue;
             }
@@ -1444,6 +1483,12 @@ public sealed unsafe class ShowWindowHider : IWindowHider
         {
             WriteLog($"隠したウィンドウから前面をタスクバーへ移せませんでした: {ex.Message}");
         }
+    }
+
+    private static bool OwnsForeground(long handle)
+    {
+        var fg = (long)NativeMethods.GetForegroundWindow();
+        return fg > 0 && fg != handle && Win32WindowControl.OwnerChain(fg).Contains(handle);
     }
 
     private long VisibleOwnedWindow(long handle) =>

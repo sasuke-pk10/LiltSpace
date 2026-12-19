@@ -621,7 +621,7 @@ internal sealed class FloatingDragGhost : IDisposable
 /// <summary>
 /// 1 モニター分の「スペース一覧（Spaces Overview）」フルスクリーンオーバーレイ（Python v1.4.1 完全準拠）。
 /// </summary>
-internal sealed class Win32MonitorOverviewOverlay : IDisposable
+internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 {
     private const int OpenAnimMs = 230;
     private const int CloseAnimMs = 210;
@@ -757,7 +757,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         _hwnd = NativeMethods.CreateWindowExW(ex, _className, "LiltSpace Overview", NativeMethods.WS_POPUP, -10000, -10000, 320, 240, 0, 0, hinst, 0);
         if (_hwnd != 0)
         {
-            try { NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE); } catch { }
+            try { _excludedFromCapture = NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE); } catch { }
         }
     }
 
@@ -770,6 +770,9 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     public void OpenPrepared(OverviewState state, bool focusWindow, bool animate)
     {
         if (!_gdipStarted || _hwnd == 0) return;
+        FinishSpaceSlide(present: false);
+        FreeExpandClose();
+        _sharpBgStale = false;
         _state = state;
         _layout = OverviewLayoutCalculator.Compute(state);
         _hover = new HitTarget("background", 0);
@@ -818,6 +821,9 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     public void UpdateState(OverviewState state)
     {
         if (!_visible) return;
+        var slideDirection = SpaceSlideDirection(state);
+        if (slideDirection == 0) FinishSpaceSlide(present: false);
+        else PrepareOutgoingSpaceFace();
         _animating = false;
         _animClosing = false;
         _animAlpha = 1.0;
@@ -849,10 +855,11 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
             }
         }
 
-        // スペース切替直後は旧シャープ背景のフラッシュを防ぐためクローズ時クロスフェードを無効化
+        // 開いたときの画面は切替前のスペースなので、閉じる直前に切替先の画面へ撮り直すまでクロスフェードに使わない
         if (activeSpaceChanged)
         {
             _crossfadeEnabled = false;
+            _sharpBgStale = true;
         }
 
         var wa = state.Monitor.WorkArea;
@@ -866,6 +873,12 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         _scheduler.SetOnce(_liveThumbTimerName, LiveThumbCaptureDelayMs, CaptureActiveSpaceLiveThumbnail);
 
         SyncThumbnails();
+        if (slideDirection != 0 && StartSpaceSlide(slideDirection))
+        {
+            SyncMiniThumbnails();
+            return;
+        }
+        FinishSpaceSlide(present: false);
         PositionThumbnailsAtLayout(opacity: 255);
         SyncMiniThumbnails();
         Redraw();
@@ -909,10 +922,14 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     public bool PrepareCloseAnimation(long focusHwnd)
     {
         if (!_visible || _layout is null || _state is null) return false;
+        FinishSpaceSlide(present: false);
+        FreeExpandClose();
         if (ResetDragState()) _owner.CancelAllDrags();
         ClearSpaceSlideState();
         StopAppearAnimation();
         UnregisterMiniThumbnails();
+        RefreshCrossfadeSourceAfterSwitch();
+        AnimationDurationMs = CloseAnimMs;
 
         _closingFocusHwnd = focusHwnd;
         if (focusHwnd != 0 && _thumbs.ContainsKey(focusHwnd))
@@ -972,6 +989,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         }
 
         _crossfadeEnabled = _sharpBgDc != 0;
+        AnimationDurationMs = OpenAnimMs;
         _animating = true;
         _animClosing = false;
         _animAlpha = 0.0;
@@ -982,6 +1000,11 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     public void ApplyAnimationFrame(double progress)
     {
         if (!_visible || !_animating) return;
+        if (_expandClose is not null)
+        {
+            ApplyExpandCloseFrame(progress);
+            return;
+        }
         var eased = Win32SlideTransition.CubicBezier(progress, 0.25, 0.08, 0.22, 1.0);
         _animAlpha = _animClosing ? (1.0 - eased) : eased;
 
@@ -1013,6 +1036,8 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
 
     public void HideImmediate()
     {
+        FinishSpaceSlide(present: false);
+        FreeExpandClose();
         _scheduler.Cancel(_liveThumbTimerName);
         _scheduler.Cancel(_slideTimerName);
         StopAppearAnimation();
@@ -1362,12 +1387,14 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         }
     }
 
-    private static void UpdateDwmThumbnailDirect(nint thumb, LayoutRect dstRect, byte opacity, bool visible)
+    private static void UpdateDwmThumbnailDirect(nint thumb, LayoutRect dstRect, byte opacity, bool visible, LayoutRect? source = null)
     {
         var props = new NativeMethods.DWM_THUMBNAIL_PROPERTIES
         {
-            dwFlags = NativeMethods.DWM_TNP_RECTDESTINATION | NativeMethods.DWM_TNP_OPACITY | NativeMethods.DWM_TNP_VISIBLE | NativeMethods.DWM_TNP_SOURCECLIENTAREAONLY,
+            dwFlags = NativeMethods.DWM_TNP_RECTDESTINATION | NativeMethods.DWM_TNP_OPACITY | NativeMethods.DWM_TNP_VISIBLE | NativeMethods.DWM_TNP_SOURCECLIENTAREAONLY
+                      | (source is null ? 0 : NativeMethods.DWM_TNP_RECTSOURCE),
             rcDestination = new NativeMethods.RECT(dstRect.X, dstRect.Y, dstRect.Right, dstRect.Bottom),
+            rcSource = source is { } src ? new NativeMethods.RECT(src.X, src.Y, src.Right, src.Bottom) : default,
             opacity = opacity,
             fVisible = visible ? 1 : 0,
             fSourceClientAreaOnly = 0,
@@ -1447,9 +1474,12 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         NativeMethods.StretchBlt(dstDc, 0, 0, dw, dh, srcDc, 0, 0, sw, sh, NativeMethods.SRCCOPY);
     }
 
-    private static bool AllocDibSurface(nint sdc, int w, int h, out nint dc, out nint bmp, out nint oldBmp)
+    private static bool AllocDibSurface(nint sdc, int w, int h, out nint dc, out nint bmp, out nint oldBmp) =>
+        AllocDibSurface(sdc, w, h, out dc, out bmp, out oldBmp, out _);
+
+    private static bool AllocDibSurface(nint sdc, int w, int h, out nint dc, out nint bmp, out nint oldBmp, out nint bits)
     {
-        dc = bmp = oldBmp = 0;
+        dc = bmp = oldBmp = bits = 0;
         dc = NativeMethods.CreateCompatibleDC(sdc);
         if (dc == 0) return false;
         var bmi = new NativeMethods.BITMAPINFO();
@@ -1459,7 +1489,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 32;
         bmi.bmiHeader.biCompression = NativeMethods.BI_RGB;
-        bmp = NativeMethods.CreateDIBSection(dc, ref bmi, NativeMethods.DIB_RGB_COLORS, out _, 0, 0);
+        bmp = NativeMethods.CreateDIBSection(dc, ref bmi, NativeMethods.DIB_RGB_COLORS, out bits, 0, 0);
         if (bmp == 0) { NativeMethods.DeleteDC(dc); dc = 0; return false; }
         oldBmp = NativeMethods.SelectObject(dc, bmp);
         if (oldBmp == 0) { NativeMethods.DeleteObject(bmp); NativeMethods.DeleteDC(dc); dc = bmp = 0; return false; }
@@ -1525,6 +1555,12 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     private void Redraw()
     {
         if (!_visible || _hwnd == 0 || _layout is null || _state is null) return;
+        if (_spaceSlide is not null)
+        {
+            // 横スライド中は描き直さない（ホバーなどは止まってから反映する）
+            _redrawAfterSlide = true;
+            return;
+        }
         RenderUiBuffer();
         PresentBufferWithCrossfade();
     }
@@ -1654,7 +1690,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         }
     }
 
-    private void RenderUiBuffer()
+    private void RenderUiBuffer(bool drawHint = true)
     {
         if (_layout is null || _state is null) return;
         var w = _state.Monitor.WorkArea.Width;
@@ -1830,7 +1866,10 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
             }
 
             // 8. 下部動的コンテキストヒント帯
-            GdiPlusHelper.DrawText(g, family, BuildContextualHint(activeNum), _layout.HintRect, 11.5f * s, theme.TextSecondaryArgb, bold: false, align: 1);
+            if (drawHint)
+            {
+                GdiPlusHelper.DrawText(g, family, BuildContextualHint(activeNum), _layout.HintRect, 11.5f * s, theme.TextSecondaryArgb, bold: false, align: 1);
+            }
         }
         finally
         {
@@ -2088,6 +2127,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
         }
         if (vk == NativeMethods.VK_ESCAPE || vk == NativeMethods.VK_RETURN)
         {
+            FinishSpaceSlide(present: true);
             _owner.Callbacks.OnRequestClose?.Invoke();
         }
         else if (vk == NativeMethods.VK_LEFT)
@@ -2104,6 +2144,7 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
     {
         if (!_visible || _layout is null || _state is null) return;
         if (_animating && _animClosing) return;
+        FinishSpaceSlide(present: true);
         if (_animating && !_animClosing)
         {
             _owner.SnapOpenAnimation();
@@ -2377,7 +2418,11 @@ internal sealed class Win32MonitorOverviewOverlay : IDisposable
             {
                 if (hdc != 0 && _bufDc != 0)
                 {
-                    if (_animating && _crossfadeEnabled && _blendDc != 0 && _animAlpha < 0.999)
+                    if ((_spaceSlide is not null || _expandClose is not null) && _blendDc != 0)
+                    {
+                        NativeMethods.BitBlt(hdc, 0, 0, _blendW, _blendH, _blendDc, 0, 0, NativeMethods.SRCCOPY);
+                    }
+                    else if (_animating && _crossfadeEnabled && _blendDc != 0 && _animAlpha < 0.999)
                     {
                         NativeMethods.BitBlt(hdc, 0, 0, _blendW, _blendH, _blendDc, 0, 0, NativeMethods.SRCCOPY);
                     }
@@ -2648,6 +2693,39 @@ public sealed class MultiMonitorOverview : IDisposable
         StartSyncAnimation(closing: true, durationMs: CloseAnimMs, onBeforeHide: onBeforeHide);
     }
 
+    /// <summary>
+    /// クリックしたスペースのカードから、そのスペースの画面全体へ広げて閉じる。ほかのモニターは同時に通常どおり閉じる。
+    /// <paramref name="states"/> は切替後の状態。
+    /// </summary>
+    public void CloseIntoSpace(IReadOnlyList<OverviewState> states, string monitorId, int spaceId, long focusHwnd, Action? onBeforeHide)
+    {
+        var state = states.FirstOrDefault(st => string.Equals(st.Monitor.Id, monitorId, StringComparison.Ordinal));
+        if (state is null || !_overlays.TryGetValue(monitorId, out var target) || !target.IsVisible || (_animActive && _animClosing))
+        {
+            Close(animate: true, focusHwnd, onBeforeHide);
+            return;
+        }
+
+        _ghost.End();
+        _windowDragging = false;
+        ClearAllExternalHighlights();
+        StopSyncAnimation(invokeBeforeHide: false);
+        if (!target.PrepareExpandClose(state, spaceId))
+        {
+            // 広げられないときは切替後の状態を映してから通常どおり閉じる
+            Update(states, monitorId);
+            Close(animate: true, focusHwnd, onBeforeHide);
+            return;
+        }
+
+        var durationMs = target.AnimationDurationMs;
+        foreach (var ov in _overlays.Values.Where(o => o.IsVisible && !ReferenceEquals(o, target)).ToList())
+        {
+            if (ov.PrepareCloseAnimation(focusHwnd)) durationMs = Math.Max(durationMs, ov.AnimationDurationMs);
+        }
+        StartSyncAnimation(closing: true, durationMs: durationMs, onBeforeHide: onBeforeHide);
+    }
+
     public void RestoreFocus()
     {
         if (_activeMonitorId is not null && _overlays.TryGetValue(_activeMonitorId, out var ov) && ov.IsVisible)
@@ -2711,15 +2789,15 @@ public sealed class MultiMonitorOverview : IDisposable
     {
         if (!_animActive) return false;
         var elapsedMs = (nowTicks - _animStartTicks) * 1000.0 / Stopwatch.Frequency;
-        var t = Math.Clamp(elapsedMs / Math.Max(1, _animDurationMs), 0.0, 1.0);
         foreach (var ov in _overlays.Values.ToList())
         {
             if (ov.IsVisible && ov.IsAnimating)
             {
-                ov.ApplyAnimationFrame(t);
+                // カードから広げる面だけ少し長いので、モニターごとの長さで進める
+                ov.ApplyAnimationFrame(Math.Clamp(elapsedMs / Math.Max(1, ov.AnimationDurationMs), 0.0, 1.0));
             }
         }
-        if (t >= 1.0)
+        if (elapsedMs >= _animDurationMs)
         {
             CompleteSyncAnimation();
             return false;

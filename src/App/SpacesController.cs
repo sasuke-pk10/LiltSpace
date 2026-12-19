@@ -1089,10 +1089,13 @@ public sealed class SpacesController
         }
 
         var activatedAt = _manager.CurrentTimestamp;
-        _timers.SetOnce(TimerFollowForeground, TransitionTimings.FollowForegroundDelayMs, () => FollowForeground(hwnd, rootOwner, activatedAt));
+        // 前面化の時点でまだ管理していない持ち主なしの窓か（後の整理で今のスペースへ取り込まれる前に判定しておく）
+        var newUnownedWindow = hwnd > 0 && _manager.LocateWindow(hwnd) is null && _platform.GetOwnerChain(hwnd).Count == 0;
+        _timers.SetOnce(TimerFollowForeground, TransitionTimings.FollowForegroundDelayMs,
+            () => FollowForeground(hwnd, rootOwner, activatedAt, newUnownedWindow));
     }
 
-    private void FollowForeground(long hwnd, long rootOwner, long activatedAt)
+    private void FollowForeground(long hwnd, long rootOwner, long activatedAt, bool newUnownedWindow = false)
     {
         var candidates = _followCandidates.ToList();
         _followCandidates.Clear();
@@ -1101,7 +1104,11 @@ public sealed class SpacesController
         if (_platform.GetForegroundWindow() != hwnd) return;
 
         var before = LocateHiddenForeground(hwnd, rootOwner);
-        if (before is null) return;
+        if (before is null)
+        {
+            if (newUnownedWindow) FollowModalDialogOwner(hwnd, activatedAt);
+            return;
+        }
         if (HiddenJustNow(before.Value.Handle, activatedAt)) return;
 
         var (beforeHandle, beforeMonId, beforeIndex) = before.Value;
@@ -1146,11 +1153,65 @@ public sealed class SpacesController
         }
     }
 
+    /// <summary>
+    /// 持ち主のない新しいダイアログが前面に出て、同じスレッドの窓が別スペースで操作不能（モーダル待ち）になっていれば、
+    /// その窓のスペースへ切り替え、ダイアログも連れていく。誤って切り替えないよう、該当する窓がちょうど 1 つのときだけ追う。
+    /// </summary>
+    private void FollowModalDialogOwner(long hwnd, long activatedAt)
+    {
+        var peer = LocateModalDialogOwner(hwnd);
+        if (peer is null) return;
+        var (handle, monId, index) = peer.Value;
+        if (HiddenJustNow(handle, activatedAt)) return;
+
+        var mon = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monId);
+        if (mon is null) return;
+
+        NoteLastUsedInActiveSpace(monId, excludeA: handle, excludeB: hwnd);
+        _manager.SetSpaceFocus(monId, index, handle);
+        _log?.Info($"前面に出たダイアログ hwnd=0x{hwnd:X} の待ち先 hwnd=0x{handle:X} を追ってスペース {index + 1} へ切り替えます（{monId}）");
+        // 今の画面にはダイアログが映っているので、切替元の画像は撮り直さない
+        if (!SwitchToIndex(mon, index, useSlide: true, cacheSourceSnapshot: false, preferCachedSource: true)) return;
+        // ダイアログはまだ管理外なので切替で隠れない。ここで切替先のスペースへ取り込む
+        Reconcile(showNotice: false);
+    }
+
+    private (long Handle, string MonitorId, int SpaceIndex)? LocateModalDialogOwner(long hwnd)
+    {
+        if (!_platform.IsWindowEnabled(hwnd)) return null;
+        var thread = _platform.GetWindowThreadId(hwnd);
+        if (thread == 0) return null;
+
+        (long Handle, string MonitorId, int SpaceIndex)? found = null;
+        foreach (var handle in _manager.TrackedHandles())
+        {
+            if (handle == hwnd || _platform.GetWindowThreadId(handle) != thread || _platform.IsWindowEnabled(handle)) continue;
+            var loc = _manager.LocateWindow(handle);
+            if (loc is null) continue;
+            // 今のスペースにも待たされている窓があれば、ダイアログはこちらのものかもしれないので追わない
+            if (loc.Value.SpaceIndex == _manager.GetStatus(loc.Value.MonitorId).Current - 1) return null;
+            if (found is not null) return null;
+            found = (handle, loc.Value.MonitorId, loc.Value.SpaceIndex);
+        }
+        return found;
+    }
+
+    private IEnumerable<long> ForegroundCandidates(long hwnd, long rootOwner)
+    {
+        var seen = new HashSet<long>();
+        if (hwnd > 0 && seen.Add(hwnd)) yield return hwnd;
+        // GA_ROOTOWNER は WS_POPUP を持たない所有窓の持ち主へ届かないため、持ち主を 1 段ずつたどる
+        foreach (var owner in _platform.GetOwnerChain(hwnd))
+        {
+            if (owner > 0 && seen.Add(owner)) yield return owner;
+        }
+        if (rootOwner > 0 && seen.Add(rootOwner)) yield return rootOwner;
+    }
+
     private (long Handle, string MonitorId, int SpaceIndex)? LocateHiddenForeground(long hwnd, long rootOwner)
     {
-        foreach (var candidate in new[] { hwnd, rootOwner })
+        foreach (var candidate in ForegroundCandidates(hwnd, rootOwner))
         {
-            if (candidate <= 0) continue;
             var loc = _manager.LocateWindow(candidate);
             if (loc is null) continue;
             var status = _manager.GetStatus(loc.Value.MonitorId);
@@ -1409,7 +1470,8 @@ public sealed class SpacesController
         bool useSlide,
         bool cacheSourceSnapshot = true,
         bool preferCachedSource = false,
-        bool transitionAlreadyBegun = false)
+        bool transitionAlreadyBegun = false,
+        bool refreshOverview = true)
     {
         _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -1479,8 +1541,11 @@ public sealed class SpacesController
         {
             if (_platform.IsOverviewVisible)
             {
-                RefreshOverviewIfVisible(monitor.Id);
-                ScheduleOverviewSyncTimers();
+                if (refreshOverview)
+                {
+                    RefreshOverviewIfVisible(monitor.Id);
+                    ScheduleOverviewSyncTimers();
+                }
             }
             else
             {
@@ -1718,7 +1783,8 @@ public sealed class SpacesController
         SyncPreCoverArmed();
     }
 
-    public void CloseOverview(bool animate = true, long focusHwnd = 0, bool explicitWindowClick = false, string? focusMonitorId = null)
+    public void CloseOverview(
+        bool animate = true, long focusHwnd = 0, bool explicitWindowClick = false, string? focusMonitorId = null, int expandSpaceId = 0)
     {
         CancelPendingFollow();
         _timers.Cancel(TimerMcThumbRefresh);
@@ -1735,13 +1801,22 @@ public sealed class SpacesController
             }
         }
 
-        _platform.CloseOverview(animate, targetHwnd, onBeforeHide: () =>
+        void Activate()
         {
             if (targetHwnd > 0)
             {
                 _platform.TryActivateWindow(targetHwnd, restoreMinimized: explicitWindowClick);
             }
-        });
+        }
+
+        if (animate && expandSpaceId > 0 && focusMonitorId is not null)
+        {
+            _platform.CloseOverviewIntoSpace(BuildOverviewStates(), focusMonitorId, expandSpaceId, targetHwnd, Activate);
+        }
+        else
+        {
+            _platform.CloseOverview(animate, targetHwnd, onBeforeHide: Activate);
+        }
         _overviewWarningMessage = null;
         SyncPreCoverArmed();
     }
@@ -1776,11 +1851,12 @@ public sealed class SpacesController
             return;
         }
 
-        if (!SwitchToIndex(mon, target.Index, useSlide: false))
+        // 一覧の中では切り替えて見せず、クリックしたカードからそのスペースへ広げて閉じる
+        if (!SwitchToIndex(mon, target.Index, useSlide: false, refreshOverview: false))
         {
             return;
         }
-        CloseOverview(animate: true, focusMonitorId: monitorId);
+        CloseOverview(animate: true, focusMonitorId: monitorId, expandSpaceId: spaceId);
     }
 
     public void OnOverviewReorderSpace(string monitorId, int spaceId, int targetIndex)

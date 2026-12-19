@@ -69,6 +69,7 @@ public static unsafe class NativeMethods
     public const uint SHCNF_IDLIST = 0x0000;
     public const uint SHCNF_PATHW = 0x0005;
     public const uint DWM_TNP_RECTDESTINATION = 0x00000001;
+    public const uint DWM_TNP_RECTSOURCE = 0x00000002;
     public const uint DWM_TNP_OPACITY = 0x00000004;
     public const uint DWM_TNP_VISIBLE = 0x00000008;
     public const uint DWM_TNP_SOURCECLIENTAREAONLY = 0x00000010;
@@ -175,7 +176,9 @@ public static unsafe class NativeMethods
     public const uint BI_RGB = 0;
     public const uint DIB_RGB_COLORS = 0;
     public const uint SRCCOPY = 0x00CC0020;
+    public const uint BLACKNESS = 0x00000042;
     public const int HALFTONE = 4;
+    public const int COLORONCOLOR = 3;
     public const int INTERPOLATION_HIGH_QUALITY_BICUBIC = 7;
     public const int PIXEL_FORMAT_32BPP_RGB = 0x00022009;
     public const int PIXEL_FORMAT_32BPP_PARGB = 0x000E200B;
@@ -396,6 +399,8 @@ public static unsafe class NativeMethods
     [DllImport("user32.dll")] public static extern bool IsZoomed(nint hwnd);
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern nint GetWindow(nint hwnd, uint uCmd);
+    [DllImport("user32.dll")] public static extern bool IsWindowEnabled(nint hwnd);
+    [DllImport("user32.dll")] public static extern nint GetLastActivePopup(nint hwnd);
     [DllImport("user32.dll")] public static extern nint GetAncestor(nint hwnd, uint gaFlags);
     [DllImport("user32.dll")] public static extern bool LockSetForegroundWindow(uint uLockCode);
     [DllImport("user32.dll")] public static extern nint SetWinEventHook(uint eventMin, uint eventMax, nint hmodWinEventProc, WinEventProc lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
@@ -648,12 +653,15 @@ public static unsafe class NativeMethods
     [DllImport("gdi32.dll")] public static extern nint CreateBitmap(int nWidth, int nHeight, uint nPlanes, uint nBitCount, nint lpBits);
     [DllImport("gdi32.dll")] public static extern nint SelectObject(nint hdc, nint h);
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(nint ho);
+    [DllImport("gdi32.dll")] public static extern nint CreateRoundRectRgn(int x1, int y1, int x2, int y2, int w, int h);
+    [DllImport("gdi32.dll")] public static extern int SelectClipRgn(nint hdc, nint hrgn);
     [DllImport("gdi32.dll")] public static extern nint CreateSolidBrush(uint color);
     [DllImport("gdi32.dll")] public static extern int SetStretchBltMode(nint hdc, int mode);
     [DllImport("gdi32.dll")] public static extern bool SetBrushOrgEx(nint hdc, int x, int y, nint lppt);
     [DllImport("gdi32.dll")] public static extern bool GdiFlush();
     [DllImport("gdi32.dll")] public static extern bool GdiAlphaBlend(nint hdcDest, int xoriginDest, int yoriginDest, int wDest, int hDest, nint hdcSrc, int xoriginSrc, int yoriginSrc, int wSrc, int hSrc, BLENDFUNCTION ftn);
     [DllImport("gdi32.dll")] public static extern bool BitBlt(nint hdc, int x, int y, int cx, int cy, nint hdcSrc, int x1, int y1, uint rop);
+    [DllImport("gdi32.dll")] public static extern bool PatBlt(nint hdc, int x, int y, int w, int h, uint rop);
     [DllImport("gdi32.dll")] public static extern bool StretchBlt(nint hdcDest, int xDest, int yDest, int wDest, int hDest, nint hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
 
     // --- gdiplus.dll ---

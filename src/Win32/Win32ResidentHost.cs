@@ -792,6 +792,13 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
     public long GetForegroundWindow() => _windowControl.Foreground();
 
+    public IReadOnlyList<long> GetOwnerChain(long hwnd) => Win32WindowControl.OwnerChain(hwnd);
+
+    public bool IsWindowEnabled(long hwnd) => hwnd > 0 && NativeMethods.IsWindowEnabled((nint)hwnd);
+
+    public int GetWindowThreadId(long hwnd) =>
+        hwnd > 0 ? (int)NativeMethods.GetWindowThreadProcessId((nint)hwnd, out _) : 0;
+
     public bool TryActivateWindow(long hwnd, bool restoreMinimized = true, bool behindOverlay = false)
     {
         _windowControl.LockForeground(false);
@@ -882,6 +889,15 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public void CloseOverview(bool animate = false, long focusHwnd = 0, Action? onBeforeHide = null)
     {
         _overview.Close(animate, focusHwnd, () =>
+        {
+            _windowControl.LockForeground(false);
+            onBeforeHide?.Invoke();
+        });
+    }
+
+    public void CloseOverviewIntoSpace(IReadOnlyList<OverviewState> states, string monitorId, int spaceId, long focusHwnd, Action? onBeforeHide)
+    {
+        _overview.CloseIntoSpace(states, monitorId, spaceId, focusHwnd, () =>
         {
             _windowControl.LockForeground(false);
             onBeforeHide?.Invoke();
