@@ -624,8 +624,14 @@ internal sealed partial class Win32MonitorOverviewOverlay
         if (expand.ShadowDc == 0 || e >= 1.0) return;
         var s = expand.DpiScale;
         var fade = 1 - e;
-        Shadow((int)Math.Round(face.X - 3 * s), (int)Math.Round(face.Y + 5 * s), (int)Math.Round(face.Width + 6 * s), (int)Math.Round(face.Height + 5 * s), 0x20);
-        Shadow(face.X, (int)Math.Round(face.Y + 2 * s), face.Width, face.Height, 0x36);
+        // 面の外にはみ出す帯だけを描く（内側は直後に面で覆われるので、広い面積を合成しない）
+        var spread = (int)Math.Round(3 * s);
+        var top = (int)Math.Round(face.Y + 5 * s);
+        var bottom = (int)Math.Round(face.Bottom + 10 * s);
+        Shadow(face.X - spread, top, spread, bottom - top, 0x20);
+        Shadow(face.Right, top, spread, bottom - top, 0x20);
+        Shadow(face.X, face.Bottom, face.Width, bottom - face.Bottom, 0x20);
+        Shadow(face.X, face.Bottom, face.Width, (int)Math.Round(2 * s), 0x36);
 
         void Shadow(int x, int y, int sw, int sh, int alpha)
         {
