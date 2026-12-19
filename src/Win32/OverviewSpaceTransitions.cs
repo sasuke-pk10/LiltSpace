@@ -53,15 +53,52 @@ internal sealed partial class Win32MonitorOverviewOverlay
     {
         if (_spaceSlide is not null)
         {
-            if (_spaceFaces.TryGetValue(_spaceSlide.TargetSlot, out var current)) AdoptLiveThumbnails(current);
+            if (_spaceFaces.TryGetValue(_spaceSlide.TargetSlot, out var current)) AdoptLiveThumbnails(current, DrawHiddenWindows(current));
             return;
         }
         FreeOutgoingFace();
         _hover = new HitTarget("background", 0);
         var face = RenderSpaceFace();
         if (face is null) return;
-        AdoptLiveThumbnails(face);
+        AdoptLiveThumbnails(face, DrawHiddenWindows(face));
         _outgoingFace = face;
+    }
+
+    /// <summary>
+    /// 隠し方が「タスクバーからも隠す」だと、切替元の窓は切替の時点で非表示になり、ライブサムネイルが空になる。
+    /// そうなった窓は、スペースの画面の記録から窓の範囲を切り出して面に描く。返すのはライブサムネイルを使わない窓。
+    /// </summary>
+    private HashSet<long> DrawHiddenWindows(SpaceFace face)
+    {
+        var hidden = new HashSet<long>();
+        if (_layout is null || _state is null) return hidden;
+        foreach (var card in _layout.WindowCards)
+        {
+            if (_thumbs.ContainsKey(card.Hwnd) && !NativeMethods.IsWindowVisible(new nint(card.Hwnd))) hidden.Add(card.Hwnd);
+        }
+        if (hidden.Count == 0) return hidden;
+
+        var space = _state.Spaces.FirstOrDefault(s => s.IsActive);
+        if (space is null) return hidden;
+        var wa = _state.Monitor.WorkArea;
+        var imageDc = _cache.GetFreshFullDc(space.SpaceId, _state.Monitor.Id, wa, space.WindowHandles ?? _state.Windows.Select(w => w.Hwnd).ToList());
+        if (imageDc == 0) return hidden;
+
+        NativeMethods.SetStretchBltMode(face.Dc, NativeMethods.HALFTONE);
+        NativeMethods.SetBrushOrgEx(face.Dc, 0, 0, 0);
+        foreach (var card in _layout.WindowCards)
+        {
+            if (!hidden.Contains(card.Hwnd)) continue;
+            var win = _state.Windows.FirstOrDefault(w => w.Hwnd == card.Hwnd);
+            if (win is null || win.IsMinimized || win.ScreenRect is not { Width: > 0, Height: > 0 } r) continue;
+            var fit = FitForThumbnail(card.Hwnd, card.ThumbRect);
+            var inImage = new LayoutRect(r.Left - wa.Left, r.Top - wa.Top, r.Width, r.Height);
+            if (ThumbnailClip.Clip(inImage, fit.Width, fit.Height, new LayoutRect(0, 0, wa.Width, wa.Height)) is not { } clip) continue;
+            var (crop, part) = clip;
+            NativeMethods.StretchBlt(face.Dc, fit.X + part.X, fit.Y + part.Y - _faceTop, part.Width, part.Height,
+                imageDc, crop.X, crop.Y, crop.Width, crop.Height, NativeMethods.SRCCOPY);
+        }
+        return hidden;
     }
 
     /// <summary>状態を差し替え、新しいサムネイルを登録したあとに呼ぶ。始められなければ false。</summary>
@@ -179,14 +216,14 @@ internal sealed partial class Win32MonitorOverviewOverlay
         return face;
     }
 
-    /// <summary>今のレイアウトのライブサムネイルを面へ移す。移したものは _thumbs から外す。</summary>
-    private void AdoptLiveThumbnails(SpaceFace face)
+    /// <summary>今のレイアウトのライブサムネイルを面へ移す。移したものは _thumbs から外し、使わないものは解放する。</summary>
+    private void AdoptLiveThumbnails(SpaceFace face, IReadOnlySet<long> skip)
     {
         if (_layout is not null)
         {
             foreach (var card in _layout.WindowCards)
             {
-                if (!_thumbs.TryGetValue(card.Hwnd, out var thumb)) continue;
+                if (skip.Contains(card.Hwnd) || !_thumbs.TryGetValue(card.Hwnd, out var thumb)) continue;
                 var size = _thumbSourceSizes.GetValueOrDefault(card.Hwnd);
                 face.Thumbs.Add(new FaceThumb(thumb, FitForThumbnail(card.Hwnd, card.ThumbRect), size.W, size.H));
                 _thumbs.Remove(card.Hwnd);
@@ -595,17 +632,8 @@ internal sealed partial class Win32MonitorOverviewOverlay
         NativeMethods.SelectClipRgn(_blendDc, 0);
         DrawExpandFace(expand, face, radius);
 
-        var hdc = NativeMethods.GetDC(_hwnd);
-        if (hdc != 0)
-        {
-            try { NativeMethods.BitBlt(hdc, 0, 0, w, h, _blendDc, 0, 0, NativeMethods.SRCCOPY); }
-            finally { NativeMethods.ReleaseDC(_hwnd, hdc); }
-        }
-
-        foreach (var t in expand.Thumbs)
-        {
-            PlaceClippedThumbnail(t.Thumb, ExpandCloseGeometry.ProjectWindow(t.Window, expand.WorkArea, face), t.SourceWidth, t.SourceHeight, face);
-        }
+        // 旧スペースのサムネイルを先に薄めておく。DWM は呼び出しの途中でも合成するため、
+        // 面を出してから薄めると、広がった面の上に旧スペースの窓が 1 コマ残ることがある。
         var outgoing = ExpandCloseGeometry.OutgoingThumbnailOpacity(e);
         foreach (var thumb in _thumbs.Values)
         {
@@ -616,6 +644,18 @@ internal sealed partial class Win32MonitorOverviewOverlay
                 fVisible = outgoing > 0 ? 1 : 0,
             };
             NativeMethods.DwmUpdateThumbnailProperties(thumb, ref props);
+        }
+
+        var hdc = NativeMethods.GetDC(_hwnd);
+        if (hdc != 0)
+        {
+            try { NativeMethods.BitBlt(hdc, 0, 0, w, h, _blendDc, 0, 0, NativeMethods.SRCCOPY); }
+            finally { NativeMethods.ReleaseDC(_hwnd, hdc); }
+        }
+
+        foreach (var t in expand.Thumbs)
+        {
+            PlaceClippedThumbnail(t.Thumb, ExpandCloseGeometry.ProjectWindow(t.Window, expand.WorkArea, face), t.SourceWidth, t.SourceHeight, face);
         }
     }
 
