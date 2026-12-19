@@ -81,24 +81,62 @@ internal sealed partial class Win32MonitorOverviewOverlay
         var space = _state.Spaces.FirstOrDefault(s => s.IsActive);
         if (space is null) return hidden;
         var wa = _state.Monitor.WorkArea;
-        var imageDc = _cache.GetFreshFullDc(space.SpaceId, _state.Monitor.Id, wa, space.WindowHandles ?? _state.Windows.Select(w => w.Hwnd).ToList());
-        if (imageDc == 0) return hidden;
-
-        NativeMethods.SetStretchBltMode(face.Dc, NativeMethods.HALFTONE);
-        NativeMethods.SetBrushOrgEx(face.Dc, 0, 0, 0);
-        foreach (var card in _layout.WindowCards)
+        var handles = space.WindowHandles ?? _state.Windows.Select(w => w.Hwnd).ToList();
+        var imageDc = _cache.GetFreshFullDc(space.SpaceId, _state.Monitor.Id, wa, handles);
+        int imageW = wa.Width, imageH = wa.Height;
+        nint smallDc = 0, smallBmp = 0, smallOld = 0;
+        try
         {
-            if (!hidden.Contains(card.Hwnd)) continue;
-            var win = _state.Windows.FirstOrDefault(w => w.Hwnd == card.Hwnd);
-            if (win is null || win.IsMinimized || win.ScreenRect is not { Width: > 0, Height: > 0 } r) continue;
-            var fit = FitForThumbnail(card.Hwnd, card.ThumbRect);
-            var inImage = new LayoutRect(r.Left - wa.Left, r.Top - wa.Top, r.Width, r.Height);
-            if (ThumbnailClip.Clip(inImage, fit.Width, fit.Height, new LayoutRect(0, 0, wa.Width, wa.Height)) is not { } clip) continue;
-            var (crop, part) = clip;
-            NativeMethods.StretchBlt(face.Dc, fit.X + part.X, fit.Y + part.Y - _faceTop, part.Width, part.Height,
-                imageDc, crop.X, crop.Y, crop.Width, crop.Height, NativeMethods.SRCCOPY);
+            // 等倍の記録がなければ（一覧の中で切り替えると縮小版だけになる）、縮小版から切り出す。
+            // 縮小版は一覧の表示中に撮るので、一覧が撮影から除外できていないと一覧そのものが写っている。
+            if (imageDc == 0 && _excludedFromCapture && _cache.GetFreshThumbnail(space.SpaceId, _state.Monitor.Id, wa, handles) is { } small)
+            {
+                var sdc = NativeMethods.GetDC(0);
+                if (sdc != 0)
+                {
+                    try
+                    {
+                        if (AllocDibSurface(sdc, small.Width, small.Height, out smallDc, out smallBmp, out smallOld))
+                        {
+                            DrawDibStretched(smallDc, small.Width, small.Height, small);
+                            (imageDc, imageW, imageH) = (smallDc, small.Width, small.Height);
+                        }
+                    }
+                    finally
+                    {
+                        NativeMethods.ReleaseDC(0, sdc);
+                    }
+                }
+            }
+            if (imageDc == 0) return hidden;
+
+            NativeMethods.SetStretchBltMode(face.Dc, NativeMethods.HALFTONE);
+            NativeMethods.SetBrushOrgEx(face.Dc, 0, 0, 0);
+            double sx = imageW / (double)wa.Width, sy = imageH / (double)wa.Height;
+            foreach (var card in _layout.WindowCards)
+            {
+                if (!hidden.Contains(card.Hwnd)) continue;
+                var win = _state.Windows.FirstOrDefault(w => w.Hwnd == card.Hwnd);
+                if (win is null || win.IsMinimized || win.ScreenRect is not { Width: > 0, Height: > 0 } r) continue;
+                var fit = FitForThumbnail(card.Hwnd, card.ThumbRect);
+                var inWorkArea = new LayoutRect(r.Left - wa.Left, r.Top - wa.Top, r.Width, r.Height);
+                if (ThumbnailClip.Clip(inWorkArea, fit.Width, fit.Height, new LayoutRect(0, 0, wa.Width, wa.Height)) is not { } clip) continue;
+                var (crop, part) = clip;
+                var x0 = (int)Math.Round(crop.X * sx);
+                var y0 = (int)Math.Round(crop.Y * sy);
+                var cw = Math.Max(1, (int)Math.Round(crop.Right * sx) - x0);
+                var ch = Math.Max(1, (int)Math.Round(crop.Bottom * sy) - y0);
+                NativeMethods.StretchBlt(face.Dc, fit.X + part.X, fit.Y + part.Y - _faceTop, part.Width, part.Height,
+                    imageDc, x0, y0, cw, ch, NativeMethods.SRCCOPY);
+            }
+            return hidden;
         }
-        return hidden;
+        finally
+        {
+            if (smallDc != 0 && smallOld != 0) NativeMethods.SelectObject(smallDc, smallOld);
+            if (smallBmp != 0) NativeMethods.DeleteObject(smallBmp);
+            if (smallDc != 0) NativeMethods.DeleteDC(smallDc);
+        }
     }
 
     /// <summary>状態を差し替え、新しいサムネイルを登録したあとに呼ぶ。始められなければ false。</summary>
