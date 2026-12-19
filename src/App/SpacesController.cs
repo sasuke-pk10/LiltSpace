@@ -858,6 +858,8 @@ public sealed class SpacesController
     private void OnReconcileTick()
     {
         if (_shuttingDown || _displaySettling || _platform.IsOverviewInteracting) return;
+        // 前面化への追従を待つ間は取り込まない（新しいダイアログが今のスペースに入ると、追従の切替で隠れてしまう）
+        if (_followCandidates.Count > 0) return;
         Reconcile(showNotice: true);
     }
 
@@ -1106,7 +1108,7 @@ public sealed class SpacesController
         var before = LocateHiddenForeground(hwnd, rootOwner);
         if (before is null)
         {
-            if (newUnownedWindow) FollowModalDialogOwner(hwnd, activatedAt);
+            if (newUnownedWindow) FollowBlockedPeer(hwnd, activatedAt);
             return;
         }
         if (HiddenJustNow(before.Value.Handle, activatedAt)) return;
@@ -1157,9 +1159,9 @@ public sealed class SpacesController
     /// 持ち主のない新しいダイアログが前面に出て、同じスレッドの窓が別スペースで操作不能（モーダル待ち）になっていれば、
     /// その窓のスペースへ切り替え、ダイアログも連れていく。誤って切り替えないよう、該当する窓がちょうど 1 つのときだけ追う。
     /// </summary>
-    private void FollowModalDialogOwner(long hwnd, long activatedAt)
+    private void FollowBlockedPeer(long hwnd, long activatedAt)
     {
-        var peer = LocateModalDialogOwner(hwnd);
+        var peer = LocateBlockedPeer(hwnd);
         if (peer is null) return;
         var (handle, monId, index) = peer.Value;
         if (HiddenJustNow(handle, activatedAt)) return;
@@ -1176,7 +1178,7 @@ public sealed class SpacesController
         Reconcile(showNotice: false);
     }
 
-    private (long Handle, string MonitorId, int SpaceIndex)? LocateModalDialogOwner(long hwnd)
+    private (long Handle, string MonitorId, int SpaceIndex)? LocateBlockedPeer(long hwnd)
     {
         if (!_platform.IsWindowEnabled(hwnd)) return null;
         var thread = _platform.GetWindowThreadId(hwnd);

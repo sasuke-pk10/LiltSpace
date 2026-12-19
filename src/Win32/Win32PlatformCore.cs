@@ -446,19 +446,20 @@ public sealed class Win32WindowControl(Win32WindowEnumerator enumerator, Win32Pr
         {
             if (!restoreMinimized) return false;
             NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_RESTORE);
+            return NativeMethods.SetForegroundWindow(ActivationTarget(hwnd));
         }
-        else if (behindOverlay)
+        if (behindOverlay && !NativeMethods.IsWindowVisible(hwnd)) return false;
+
+        // 操作不能な窓の代わりに前面化するダイアログにも、同じ除外を掛ける
+        var target = ActivationTarget(hwnd);
+        if (NativeMethods.IsHungAppWindow(target)) return false;
+        if (behindOverlay)
         {
             // スライド背後の先行アクティブ化専用: SW_SHOWNA 未反映・応答なし・WS_EX_TOPMOST を除外
-            if (!NativeMethods.IsWindowVisible(hwnd) || NativeMethods.IsHungAppWindow(hwnd)) return false;
-            var exStyle = (uint)NativeMethods.GetWindowLongW(hwnd, NativeMethods.GWL_EXSTYLE);
+            var exStyle = (uint)NativeMethods.GetWindowLongW(target, NativeMethods.GWL_EXSTYLE);
             if ((exStyle & NativeMethods.WS_EX_TOPMOST) != 0) return false;
         }
-        else if (NativeMethods.IsHungAppWindow(hwnd))
-        {
-            return false;
-        }
-        return NativeMethods.SetForegroundWindow(ActivationTarget(hwnd));
+        return NativeMethods.SetForegroundWindow(target);
     }
 
     /// <summary>

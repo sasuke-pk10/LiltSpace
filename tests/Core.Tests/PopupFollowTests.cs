@@ -153,3 +153,89 @@ public sealed partial class SpacesControllerTests
         Assert.Equal(new SpaceStatus(2, 2), rig.Manager.GetStatus("M1"));
     }
 }
+
+public sealed partial class SpacesControllerTests
+{
+    [Fact]
+    public void Unowned_Dialog_Still_Joins_The_Blocked_Window_When_A_Periodic_Reconcile_Runs_While_Waiting()
+    {
+        using var rig = NewPopupRig();
+        var dialog = new WindowRef(906, 40, "#32770");
+        rig.Platform.ThreadIds[rig.App.Handle] = 7;
+        rig.Platform.ThreadIds[dialog.Handle] = 7;
+        rig.Platform.DisabledHandles.Add(rig.App.Handle);
+        rig.Platform.AllWindows.Add(new(dialog, "M1"));
+
+        rig.Platform.ForegroundHwnd = dialog.Handle;
+        rig.Ctrl.OnForegroundChanged(dialog.Handle, dialog.Handle);
+        // 追従を待つ間に 2 秒周期の整理が走っても、ダイアログを今のスペースへ取り込んで切替で隠さない
+        rig.Timers.Intervals["ctrl_reconcile"]();
+        rig.Timers.FireOnce(FollowTimer);
+
+        Assert.Equal(new SpaceStatus(1, 2), rig.Manager.GetStatus("M1"));
+        Assert.DoesNotContain(dialog.Handle, rig.Hider.HiddenHandles);
+        Assert.Equal(("M1", 0), rig.Manager.LocateWindow(dialog.Handle));
+    }
+}
+
+public sealed partial class SpacesControllerTests
+{
+    [Fact]
+    public void Unowned_Dialog_Does_Not_Switch_When_Blocked_Windows_Of_Its_Thread_Wait_In_Two_Other_Spaces()
+    {
+        using var rig = NewPopupRig();
+        // スペース 3 にも同じスレッドの待たされた窓を置き、表示はスペース 2 に戻す
+        rig.Ctrl.AddSpaceOnTargetMonitor("M1");
+        var app2 = new WindowRef(803, 40, "AppSecond");
+        rig.Platform.AllWindows.Add(new(app2, "M1"));
+        rig.Platform.ForegroundHwnd = app2.Handle;
+        rig.Ctrl.Reconcile(showNotice: false);
+        rig.Ctrl.SwitchSpace(rig.Platform.Monitors[0], -1, useSlide: false);
+        Assert.Equal(new SpaceStatus(2, 3), rig.Manager.GetStatus("M1"));
+        rig.Clock.AdvanceSeconds(3.0);
+
+        var dialog = new WindowRef(906, 40, "#32770");
+        foreach (var h in new[] { rig.App.Handle, app2.Handle, dialog.Handle }) rig.Platform.ThreadIds[h] = 7;
+        rig.Platform.DisabledHandles.Add(rig.App.Handle);
+        rig.Platform.DisabledHandles.Add(app2.Handle);
+        rig.Platform.AllWindows.Add(new(dialog, "M1"));
+
+        BringToFront(rig, dialog.Handle, rootOwner: dialog.Handle);
+
+        Assert.Equal(new SpaceStatus(2, 3), rig.Manager.GetStatus("M1"));
+    }
+
+    [Fact]
+    public void Unowned_Window_That_Is_Itself_Disabled_Does_Not_Switch()
+    {
+        using var rig = NewPopupRig();
+        var dialog = new WindowRef(906, 40, "#32770");
+        rig.Platform.ThreadIds[rig.App.Handle] = 7;
+        rig.Platform.ThreadIds[dialog.Handle] = 7;
+        rig.Platform.DisabledHandles.Add(rig.App.Handle);
+        rig.Platform.DisabledHandles.Add(dialog.Handle);
+        rig.Platform.AllWindows.Add(new(dialog, "M1"));
+
+        BringToFront(rig, dialog.Handle, rootOwner: dialog.Handle);
+
+        Assert.Equal(new SpaceStatus(2, 2), rig.Manager.GetStatus("M1"));
+    }
+
+    [Fact]
+    public void Owned_Popup_Of_An_Unmanaged_Window_Does_Not_Switch_To_A_Blocked_Window_Of_Its_Thread()
+    {
+        // 持ち主のいるポップアップは、持ち主チェーンだけで追う。同じスレッドの待たされた窓を推測で追わない
+        using var rig = NewPopupRig();
+        var popup = new WindowRef(906, 40, "#32770");
+        const long unmanagedOwner = 950;
+        rig.Platform.ThreadIds[rig.App.Handle] = 7;
+        rig.Platform.ThreadIds[popup.Handle] = 7;
+        rig.Platform.DisabledHandles.Add(rig.App.Handle);
+        rig.Platform.OwnerChains[popup.Handle] = [unmanagedOwner];
+        rig.Platform.AllWindows.Add(new(popup, "M1"));
+
+        BringToFront(rig, popup.Handle, rootOwner: unmanagedOwner);
+
+        Assert.Equal(new SpaceStatus(2, 2), rig.Manager.GetStatus("M1"));
+    }
+}

@@ -82,3 +82,40 @@ public sealed partial class SpacesControllerTests
         }
     }
 }
+
+public sealed partial class SpacesControllerTests
+{
+    [Fact]
+    public void Switching_Spaces_Inside_The_Overview_Updates_It_To_The_New_Space_Without_Closing()
+    {
+        // 一覧の中で ←/→ で切り替えると一覧を新しいスペースの状態へ更新する（横スライドの起点）
+        var dir = NewTempDir();
+        try
+        {
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var manager = new SpaceManager();
+            platform.AllWindows.Add(new(new WindowRef(731, 30, "One"), "M1"));
+            var ctrl = new SpacesController(
+                manager, platform, hider, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")), AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            var spaces = manager.GetMonitorSnapshot("M1").Spaces;
+            ctrl.OpenOverview();
+            var updatesBefore = platform.OverviewUpdateCount;
+
+            ctrl.OnOverviewNavigateSpace("M1", -1);
+
+            Assert.Equal(new SpaceStatus(1, 2), manager.GetStatus("M1"));
+            Assert.True(platform.OverviewUpdateCount > updatesBefore);
+            Assert.True(platform.IsOverviewVisible);
+            Assert.Empty(platform.ExpandCloses);
+            Assert.Equal(spaces[0].SpaceId, platform.LastOverviewStates!.Single(s => s.Monitor.Id == "M1").Spaces.Single(s => s.IsActive).SpaceId);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+}

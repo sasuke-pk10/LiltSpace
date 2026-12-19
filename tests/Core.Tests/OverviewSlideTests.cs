@@ -85,6 +85,40 @@ public sealed class OverviewSlideTests
     }
 
     [Fact]
+    public void Switching_Again_Mid_Slide_Keeps_The_Current_Speed()
+    {
+        // 連打しても、押した瞬間に減速して脈打たない
+        var slide = new OverviewSpaceSlide(W, 38, direction: +1, nowMs: 0);
+        var speedBefore = slide.CameraAt(120) - slide.CameraAt(119);
+
+        slide.Retarget(+1, nowMs: 120);
+
+        var speedAfter = slide.CameraAt(121) - slide.CameraAt(120);
+        Assert.InRange(speedAfter, speedBefore * 0.9, speedBefore * 1.1);
+        var prev = slide.CameraAt(120);
+        for (var ms = 125; ms <= 120 + OverviewSpaceSlide.DurationMs; ms += 5)
+        {
+            var c = slide.CameraAt(ms);
+            Assert.InRange(c, prev, 2.0);
+            prev = c;
+        }
+        Assert.Equal(2.0, slide.CameraAt(120 + OverviewSpaceSlide.DurationMs));
+    }
+
+    [Fact]
+    public void Switching_Again_Starts_From_The_Position_Last_Shown_On_Screen()
+    {
+        // 描き直しで遅れたフレームのあとでも、画面に出ていた位置から動き直して飛ばない
+        var slide = new OverviewSpaceSlide(W, 38, direction: +1, nowMs: 0);
+
+        slide.Retarget(+1, nowMs: 150, fromCamera: 0.3);
+
+        Assert.Equal(0.3, slide.CameraAt(150), 9);
+        Assert.True(slide.CameraAt(160) > 0.3);
+        Assert.Equal(2.0, slide.CameraAt(150 + OverviewSpaceSlide.DurationMs));
+    }
+
+    [Fact]
     public void Reversing_Mid_Slide_Heads_Back_To_The_Face_Still_On_Screen()
     {
         var slide = new OverviewSpaceSlide(W, 38, direction: +1, nowMs: 0);

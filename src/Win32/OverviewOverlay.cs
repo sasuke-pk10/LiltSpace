@@ -623,8 +623,8 @@ internal sealed class FloatingDragGhost : IDisposable
 /// </summary>
 internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 {
-    private const int OpenAnimMs = 230;
-    private const int CloseAnimMs = 210;
+    internal const int OpenAnimMs = 230;
+    internal const int CloseAnimMs = 210;
     private const int SlideTickMs = 16;
     private const double SlideTauSec = 0.045;
     private const int MaxMiniThumbs = 6;
@@ -2509,8 +2509,6 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 /// </summary>
 public sealed class MultiMonitorOverview : IDisposable
 {
-    private const int OpenAnimMs = 230;
-    private const int CloseAnimMs = 210;
     private const string TimerAnimFailsafe = "overview_anim_failsafe";
     private const string OpenCloseClockKey = "overview_open_close";
 
@@ -2595,7 +2593,7 @@ public sealed class MultiMonitorOverview : IDisposable
             _overlays[st.Monitor.Id].OpenPrepared(st, focusWindow: isFocus, animate: true);
         }
 
-        StartSyncAnimation(closing: false, durationMs: OpenAnimMs, onBeforeHide: null);
+        StartSyncAnimation(closing: false, durationMs: Win32MonitorOverviewOverlay.OpenAnimMs, onBeforeHide: null);
     }
 
     public void Update(IReadOnlyList<OverviewState> states, string? activeMonitorId = null)
@@ -2690,7 +2688,7 @@ public sealed class MultiMonitorOverview : IDisposable
             ov.PrepareCloseAnimation(focusHwnd);
         }
         // 収束アニメーション完了直後・HideImmediate 実行直前に onBeforeHide（ウィンドウ前面化）を実行
-        StartSyncAnimation(closing: true, durationMs: CloseAnimMs, onBeforeHide: onBeforeHide);
+        StartSyncAnimation(closing: true, durationMs: Win32MonitorOverviewOverlay.CloseAnimMs, onBeforeHide: onBeforeHide);
     }
 
     /// <summary>

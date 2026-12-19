@@ -2,7 +2,7 @@ using System.Diagnostics;
 
 namespace LiltSpace.Win32;
 
-/// <summary>一覧表示中のスペース切替（横スライド）。</summary>
+/// <summary>一覧表示中のスペース切替（横スライド）と、カードから広げて閉じる動き・閉じる前のクロスフェード下地の撮り直し。</summary>
 internal sealed partial class Win32MonitorOverviewOverlay
 {
     /// <summary>上部バーより下の、1 つのスペースの見た目。</summary>
@@ -28,8 +28,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
     private string SpaceSlideClockKey => $"overview_space_pan_{GetHashCode():x}";
     private string SpaceSlideFailsafeTimer => $"overview_space_pan_failsafe_{GetHashCode():x}";
 
-    public bool IsSpaceSliding => _spaceSlide is not null;
-
     private static double NowMs() => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency;
 
     /// <summary>同じモニターのまま表示中のスペースが変わるなら、その向き（+1 / -1）。横スライドしないなら 0。</summary>
@@ -44,6 +42,8 @@ internal sealed partial class Win32MonitorOverviewOverlay
         var from = _state.Spaces.FirstOrDefault(s => s.IsActive);
         var to = next.Spaces.FirstOrDefault(s => s.IsActive);
         if (from is null || to is null || from.SpaceId == to.SpaceId) return 0;
+        // 追加したばかりのスペースへ移るときは、バーの新カードの出現アニメを見せるため横スライドしない
+        if (_state.Spaces.All(s => s.SpaceId != to.SpaceId)) return 0;
         var fromNow = next.Spaces.FirstOrDefault(s => s.SpaceId == from.SpaceId);
         return fromNow is null ? 0 : Math.Sign(to.Index - fromNow.Index);
     }

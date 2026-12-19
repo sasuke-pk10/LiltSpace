@@ -229,6 +229,8 @@ public sealed class OverviewSpaceSlide
     private double _from;
     private double _to;
     private double _startMs;
+    /// <summary>続けて切り替えたときの出だしの傾き（進み具合の初速）。最初の切替では NaN（既定の曲線）。</summary>
+    private double _startSlope = double.NaN;
 
     /// <summary>隣の面までの距離（面の幅＋黒帯の幅）。</summary>
     public int Travel { get; }
@@ -245,10 +247,19 @@ public sealed class OverviewSpaceSlide
 
     public static double Ease(double t) => Easing.CubicBezier(t, 0.32, 0.04, 0.28, 1.0);
 
+    /// <summary>出だしの傾き <paramref name="slope"/> で動き出し、傾き 0 で着く 3 次曲線。0〜3 の傾きなら行き過ぎない。</summary>
+    public static double ContinueEase(double slope, double t)
+    {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        return ((slope - 2) * t + (3 - 2 * slope)) * t * t + slope * t;
+    }
+
     public double CameraAt(double nowMs)
     {
         var t = Math.Clamp((nowMs - _startMs) / DurationMs, 0.0, 1.0);
-        return _from + (_to - _from) * Ease(t);
+        var eased = double.IsNaN(_startSlope) ? Ease(t) : ContinueEase(_startSlope, t);
+        return _from + (_to - _from) * eased;
     }
 
     public bool IsFinished(double nowMs) => nowMs - _startMs >= DurationMs;
@@ -259,10 +270,14 @@ public sealed class OverviewSpaceSlide
     /// </summary>
     public int Retarget(int direction, double nowMs, double? fromCamera = null)
     {
+        // 今の速さ（枠/ms）を出だしに引き継ぎ、押すたびに減速して脈打たないようにする。逆向きなら止まってから戻る
+        var speed = CameraAt(nowMs) - CameraAt(nowMs - 1);
         _from = fromCamera ?? CameraAt(nowMs);
         TargetSlot += Math.Sign(direction);
         _to = TargetSlot;
         _startMs = nowMs;
+        var distance = _to - _from;
+        _startSlope = Math.Abs(distance) < 1e-6 ? 0 : Math.Clamp(speed * DurationMs / distance, 0.0, 3.0);
         return TargetSlot;
     }
 
