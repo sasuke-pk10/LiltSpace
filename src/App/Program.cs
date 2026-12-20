@@ -229,6 +229,13 @@ public static class Program
             host.SetSettingsIconResolver(WindowsInstaller.GetThemeIconResource);
 
             SpacesController? controller = null;
+            IAppUpdateChannel updateChannel = storeUpdater is not null
+                ? storeUpdater
+                : new GitHubUpdateChannel(
+                    githubUpdater,
+                    isInstalledInstance,
+                    WindowsInstaller.AppVersion,
+                    () => controller?.Settings.EffectiveAutoUpdate.Repo ?? AutoUpdateSettings.DefaultRepo);
             controller = new SpacesController(
                 manager,
                 host,
@@ -245,13 +252,7 @@ public static class Program
                 logonLuid: logonLuid,
                 currentExePath: AppPaths.GetCurrentExePath(),
                 applyThemeIconsHandler: themeId => WindowsInstaller.ApplyThemeIcons(themeId, log),
-                updateChannel: storeUpdater is not null
-                    ? storeUpdater
-                    : new GitHubUpdateChannel(
-                        githubUpdater,
-                        isInstalledInstance,
-                        WindowsInstaller.AppVersion,
-                        () => controller?.Settings.EffectiveAutoUpdate.Repo ?? AutoUpdateSettings.DefaultRepo),
+                updateChannel: updateChannel,
                 initialPendingShow: bootRecovery.RemainingWindows,
                 beforeInPlaceUpdate: () =>
                 {
@@ -271,6 +272,7 @@ public static class Program
             // ホスト → コントローラーのイベント結線
             host.OnHotkey = controller.HandleHotkey;
             host.OnDisplayChange = controller.HandleDisplayChange;
+            host.OnPowerResume = controller.OnPowerResume;
             host.OnEndSession = controller.HandleEndSession;
             host.OnForegroundChanged = controller.OnForegroundChanged;
             host.OnWindowMinimized = controller.OnWindowMinimized;
@@ -302,9 +304,12 @@ public static class Program
             host.SettingsCallbacks.OnOpenSettingsFolder = () => host.OpenFolder(AppPaths.DataDir);
             host.SettingsCallbacks.OnRestartApp = controller.RestartApp;
             host.SettingsCallbacks.OnCheckUpdates = () => controller.CheckForUpdates(manual: true);
-            host.SetAutoUpdateUnavailable(isPackaged || isInstalledInstance ? null : GitHubUpdateChannel.PortableMessage);
+            host.SetAutoUpdateUnavailable(updateChannel.AllowsBackgroundChecks
+                ? null
+                : (isPackaged ? StorePackageUpdater.NotFromStoreMessage : GitHubUpdateChannel.PortableMessage));
             host.SettingsCallbacks.OnApplyUpdate = controller.ApplyUpdateAndRestart;
             host.SettingsCallbacks.OnSetAutoUpdate = controller.SetAutoUpdateEnabled;
+            host.SettingsCallbacks.OnSetAutoUpdateInterval = controller.SetAutoUpdateIntervalHours;
 
             host.OverviewCallbacks.OnSelectSpace = controller.OnOverviewSelectSpace;
             host.OverviewCallbacks.OnOpenSpace = controller.OnOverviewOpenSpace;

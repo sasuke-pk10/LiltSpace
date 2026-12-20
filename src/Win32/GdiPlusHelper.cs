@@ -201,4 +201,44 @@ internal static class GdiPlusHelper
             if (img != 0) NativeMethods.GdipDisposeImage(img);
         }
     }
+
+    /// <summary>角丸矩形いっぱいにアスペクト比を維持してカバー描画する（スペース小窓の壁紙下地用）。</summary>
+    public static bool DrawRoundedDibCover(
+        nint graphics, LayoutRect container, nint bitsPtr, int srcW, int srcH, float radius,
+        uint borderArgb = 0, float borderWidth = 1f)
+    {
+        if (container.Width <= 0 || container.Height <= 0 || bitsPtr == 0 || srcW <= 0 || srcH <= 0) return false;
+        var scale = Math.Max(container.Width / (double)srcW, container.Height / (double)srcH);
+        var dw = Math.Max(container.Width, (int)Math.Round(srcW * scale));
+        var dh = Math.Max(container.Height, (int)Math.Round(srcH * scale));
+        var dx = container.X + (container.Width - dw) / 2;
+        var dy = container.Y + (container.Height - dh) / 2;
+
+        nint img = 0, clipPath = 0;
+        var clipped = false;
+        try
+        {
+            if (NativeMethods.GdipCreateBitmapFromScan0(srcW, srcH, srcW * 4, NativeMethods.PIXEL_FORMAT_32BPP_RGB, bitsPtr, out img) != 0 || img == 0)
+            {
+                return false;
+            }
+            NativeMethods.GdipCreatePath(0, out clipPath);
+            if (clipPath == 0 || !AddRoundedRect(clipPath, container.X, container.Y, container.Width, container.Height, radius)) return false;
+            NativeMethods.GdipSetClipPath(graphics, clipPath, 0);
+            clipped = true;
+            NativeMethods.GdipSetInterpolationMode(graphics, NativeMethods.INTERPOLATION_HIGH_QUALITY_BICUBIC);
+            if (NativeMethods.GdipDrawImageRectI(graphics, img, dx, dy, dw, dh) != 0) return false;
+        }
+        finally
+        {
+            if (clipped) NativeMethods.GdipResetClip(graphics);
+            if (clipPath != 0) NativeMethods.GdipDeletePath(clipPath);
+            if (img != 0) NativeMethods.GdipDisposeImage(img);
+        }
+        if (borderArgb != 0)
+        {
+            DrawRoundedBox(graphics, container, radius, 0, borderArgb, borderWidth);
+        }
+        return true;
+    }
 }

@@ -22,7 +22,8 @@ public static class PackageIdentity
     public const int StartupStateDisabledByPolicy = 3;
     public const int StartupStateEnabledByPolicy = 4;
 
-    private static readonly nint HKEY_CURRENT_USER = unchecked((nint)0x80000001);
+    // Windows 64bit では事前定義 HKEY は 32bit 符号付き値を符号拡張した 0xFFFFFFFF80000001
+    internal static readonly nint HKEY_CURRENT_USER = new(unchecked((int)0x80000001));
     private const uint KEY_READ = 0x20019;
     private const uint KEY_READ_WRITE = 0x2001F;
     private const uint REG_DWORD = 4;

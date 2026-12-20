@@ -22,6 +22,11 @@ public sealed partial class SpacesControllerTests
         {
             if (PendingOnce.Remove(name, out var cb)) cb();
         }
+
+        public void FireInterval(string name)
+        {
+            if (Intervals.TryGetValue(name, out var cb)) cb();
+        }
     }
 
     private sealed class FakeWindowHider : IWindowHider
@@ -32,6 +37,7 @@ public sealed partial class SpacesControllerTests
         public readonly HashSet<long> KeptMinimizedHandles = [];
         public readonly List<long> HideCalls = [];
         public readonly List<long> ShowCalls = [];
+        public Action<long>? OnHideCallback { get; set; }
         public bool ParkEnabled { get; set; } = true;
         public string HideMode { get; private set; } = AppSettings.DefaultHideMode;
 
@@ -40,6 +46,7 @@ public sealed partial class SpacesControllerTests
         public bool Hide(WindowRef window)
         {
             HideCalls.Add(window.Handle);
+            OnHideCallback?.Invoke(window.Handle);
             HiddenHandles.Add(window.Handle);
             if (HideMode == AppSettings.HideModeMinimize && ParkEnabled) ParkedHandles.Add(window.Handle);
             else ParkedHandles.Remove(window.Handle);
@@ -85,6 +92,7 @@ public sealed partial class SpacesControllerTests
         public string LastTransitionBeginSource { get; set; } = "";
         public List<UpdateUiState> UpdateStates { get; } = [];
         public UpdateUiState UpdateState => UpdateStates.Count > 0 ? UpdateStates[^1] : UpdateUiState.Idle;
+        public DateTimeOffset? LastUpdateCheckTime { get; private set; }
         public HashSet<int> RegisteredHotkeyIds { get; } = [];
         public bool QuitRequested { get; private set; }
         public int SlideBeginCount { get; private set; }
@@ -191,7 +199,11 @@ public sealed partial class SpacesControllerTests
         public void PruneSpaceSnapshots(HashSet<int> validSpaceIds, HashSet<long>? validWindowHandles = null) { }
         public void ClearFullSpaceSnapshots() { }
         public void InvalidateSpaceSnapshot(int spaceId) { }
-        public void CaptureWindowPreview(long hwnd) => CapturedPreviews.Add(hwnd);
+        public void CaptureWindowPreview(long hwnd)
+        {
+            CapturedPreviews.Add(hwnd);
+            Events.Add($"capture_preview:{hwnd}");
+        }
         public void OpenOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null)
         {
             LastOverviewStates = states;
@@ -226,6 +238,7 @@ public sealed partial class SpacesControllerTests
         }
         public void SetStartupEnabled(bool enabled) => StartupEnabled = enabled;
         public void SetUpdateState(UpdateUiState state) => UpdateStates.Add(state);
+        public void SetLastUpdateCheckTime(DateTimeOffset? checkedAt) => LastUpdateCheckTime = checkedAt;
         public void NotifyTray(string title, string text, bool warning = false) => Notifications.Add((title, text, warning));
         public void ShowMessageBox(string title, string text, bool warning = false) { }
         public void OpenFolder(string directory) { }
@@ -1221,6 +1234,156 @@ public sealed partial class SpacesControllerTests
             var reloaded = SettingsStore.Load(settingsPath).Settings;
             Assert.Equal(AppSettings.MonitorModeActiveWindow, reloaded.TargetMonitorMode);
             Assert.Equal("Ctrl+Alt+M", reloaded.Hotkeys[HotkeyAction.AddSpace].DisplayText);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Overview_Prefers_NonMinimized_Window_For_FrontWindow_And_WindowRects()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var wLive = new WindowRef(101, 1, "LiveApp");
+            var wMin = new WindowRef(102, 2, "MinApp");
+            platform.AllWindows.Add(new(wLive, "M1"));
+            platform.AllWindows.Add(new(wMin, "M1"));
+            platform.WindowRects[wLive.Handle] = new PixelRect(100, 100, 900, 700);
+            platform.WindowRects[wMin.Handle] = new PixelRect(200, 120, 1000, 720);
+            platform.ForegroundHwnd = wMin.Handle;
+
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+
+            // wMin を前面フォーカスとして記録したうえで最小化し、スペース 2 を作成して移動
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            hider.KeptMinimizedHandles.Add(wMin.Handle);
+            platform.MinimizedHandles.Add(wMin.Handle);
+            ctrl.OpenOverview();
+
+            var m1Overview = platform.LastOverviewStates!.First(s => s.Monitor.Id == "M1");
+            var sp1 = m1Overview.Spaces[0];
+            Assert.Equal(wLive.Handle, sp1.FrontWindowHwnd);
+            Assert.NotNull(sp1.WindowRects);
+            Assert.Contains(sp1.WindowRects!, r => r.Hwnd == wLive.Handle);
+            Assert.DoesNotContain(sp1.WindowRects!, r => r.Hwnd == wMin.Handle);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Overview_Move_To_Space_And_New_Space_Captures_Preview_Before_Hiding_And_Populates_Card()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            hider.OnHideCallback = hwnd => platform.Events.Add($"hide:{hwnd}");
+            var w1 = new WindowRef(201, 1, "App1");
+            var w2 = new WindowRef(202, 2, "App2");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.AllWindows.Add(new(w2, "M1"));
+            platform.WindowRects[w1.Handle] = new PixelRect(80, 80, 960, 680);
+            platform.WindowRects[w2.Handle] = new PixelRect(120, 120, 1020, 720);
+
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+            ctrl.OpenOverview();
+
+            // 1. + ドロップ新規スペースへ移動: 隠蔽より前にプレビュー撮影され、新スペースカードに前面/矩形が載る
+            platform.Events.Clear();
+            Assert.True(ctrl.OnOverviewMoveWindowToNewSpace(w1.Handle, "M1"));
+            var capNew = platform.Events.IndexOf($"capture_preview:{w1.Handle}");
+            var hideNew = platform.Events.IndexOf($"hide:{w1.Handle}");
+            Assert.True(capNew >= 0 && hideNew > capNew, $"Expected capture before hide, got: {string.Join(", ", platform.Events)}");
+
+            var afterNew = platform.LastOverviewStates!.First(s => s.Monitor.Id == "M1");
+            Assert.Equal(2, afterNew.Spaces.Count);
+            var newSpaceCard = afterNew.Spaces[1];
+            Assert.Equal(w1.Handle, newSpaceCard.FrontWindowHwnd);
+            Assert.Contains(newSpaceCard.WindowRects!, r => r.Hwnd == w1.Handle);
+
+            // 2. 既存スペースへ移動: 隠蔽より前にプレビュー撮影され、移動先スペースカードに前面/矩形が載る
+            platform.Events.Clear();
+            Assert.True(ctrl.OnOverviewMoveWindowToSpace(w2.Handle, "M1", newSpaceCard.SpaceId));
+            var capMove = platform.Events.IndexOf($"capture_preview:{w2.Handle}");
+            var hideMove = platform.Events.IndexOf($"hide:{w2.Handle}");
+            Assert.True(capMove >= 0 && hideMove > capMove, $"Expected capture before hide, got: {string.Join(", ", platform.Events)}");
+
+            var afterMove = platform.LastOverviewStates!.First(s => s.Monitor.Id == "M1");
+            var targetCard = afterMove.Spaces.First(s => s.SpaceId == newSpaceCard.SpaceId);
+            Assert.Equal(w2.Handle, targetCard.FrontWindowHwnd);
+            Assert.Contains(targetCard.WindowRects!, r => r.Hwnd == w2.Handle);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void HideMode_Session_Restore_Captures_Inactive_NonMinimized_Window_Previews_Before_Hiding()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+            var settings = AppSettings.Defaults() with { HideMode = AppSettings.HideModeHide };
+            var wActive = new WindowRef(301, 1, "ActiveApp");
+            var wInactiveLive = new WindowRef(302, 2, "InactiveLiveApp");
+            var wInactiveMin = new WindowRef(303, 3, "InactiveMinApp");
+
+            // 1 回目の起動で 2 スペース構成を保存して終了（復元状態を作る）
+            var hider1 = new FakeWindowHider();
+            var platform1 = new FakePlatform(hider1);
+            platform1.AllWindows.Add(new(wActive, "M1"));
+            platform1.AllWindows.Add(new(wInactiveLive, "M1"));
+            platform1.AllWindows.Add(new(wInactiveMin, "M1"));
+            var ctrl1 = new SpacesController(
+                new SpaceManager(), platform1, hider1, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                settings, Path.Combine(dir, "settings.json"), store, sessionId: 7);
+            ctrl1.Start();
+            ctrl1.AddSpaceOnTargetMonitor("M1");
+            var sp2Id = ctrl1.Manager.GetMonitorSnapshot("M1").Spaces[1].SpaceId;
+            ctrl1.SwitchSpace(platform1.Monitors[0], -1, useSlide: false);
+            Assert.True(ctrl1.OnOverviewMoveWindowToSpace(wInactiveLive.Handle, "M1", sp2Id));
+            Assert.True(ctrl1.OnOverviewMoveWindowToSpace(wInactiveMin.Handle, "M1", sp2Id));
+            ctrl1.Shutdown();
+
+            // 2 回目の起動（HideModeHide で復元）: 非アクティブスペースの非最小化窓のみ Hide より前にプレビュー撮影される
+            var hider2 = new FakeWindowHider();
+            var platform2 = new FakePlatform(hider2);
+            hider2.OnHideCallback = hwnd => platform2.Events.Add($"hide:{hwnd}");
+            platform2.AllWindows.Add(new(wActive, "M1"));
+            platform2.AllWindows.Add(new(wInactiveLive, "M1"));
+            platform2.AllWindows.Add(new(wInactiveMin, "M1"));
+            platform2.MinimizedHandles.Add(wInactiveMin.Handle);
+            var ctrl2 = new SpacesController(
+                new SpaceManager(), platform2, hider2, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                settings, Path.Combine(dir, "settings.json"), store, sessionId: 7);
+            ctrl2.Start();
+
+            var capIdx = platform2.Events.IndexOf($"capture_preview:{wInactiveLive.Handle}");
+            var hideIdx = platform2.Events.IndexOf($"hide:{wInactiveLive.Handle}");
+            Assert.True(capIdx >= 0 && hideIdx > capIdx, $"Expected pre-capture before hide, got: {string.Join(", ", platform2.Events)}");
+            Assert.DoesNotContain(wInactiveMin.Handle, platform2.CapturedPreviews);
         }
         finally
         {

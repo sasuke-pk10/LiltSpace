@@ -83,8 +83,8 @@ public sealed class GitHubReleaseUpdater : IDisposable
     private readonly CancellationTokenSource _disposeCts = new();
     private volatile bool _disposed;
     private readonly object _gate = new();
-    private int _checkInFlight;
-    private int _pendingManualEscalation;
+    private bool _checkInFlight;
+    private bool _pendingManualEscalation;
     private string? _readyVersion;
     private string? _readyMsiPath;
     private string? _readyExpectedSha256;
@@ -265,10 +265,17 @@ public sealed class GitHubReleaseUpdater : IDisposable
         {
             return false;
         }
-        using var fs = File.OpenRead(filePath);
-        var hash = SHA256.HashData(fs);
-        var actual = Convert.ToHexString(hash).ToLowerInvariant();
-        return string.Equals(actual, expectedHex.ToLowerInvariant(), StringComparison.Ordinal);
+        try
+        {
+            using var fs = File.OpenRead(filePath);
+            var hash = SHA256.HashData(fs);
+            var actual = Convert.ToHexString(hash).ToLowerInvariant();
+            return string.Equals(actual, expectedHex.ToLowerInvariant(), StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     public static void CleanupOldMsiFiles(string updatesDir, string? keepFileName = null)
@@ -297,14 +304,18 @@ public sealed class GitHubReleaseUpdater : IDisposable
 
     public void CheckInBackground(string repo, string currentVersion, bool manual, Action<UpdateCheckOutcome, bool> onCompleted)
     {
-        if (_disposed) return;
-        if (Interlocked.CompareExchange(ref _checkInFlight, 1, 0) != 0)
+        lock (_gate)
         {
-            // 自動確認の実行中に手動確認が来た場合は、完了通知を手動扱いに昇格する
-            if (manual) Interlocked.Exchange(ref _pendingManualEscalation, 1);
-            return;
+            if (_disposed) return;
+            if (_checkInFlight)
+            {
+                // 自動確認の実行中に手動確認が来た場合は、完了通知を手動扱いに昇格する
+                if (manual) _pendingManualEscalation = true;
+                return;
+            }
+            _checkInFlight = true;
+            _pendingManualEscalation = manual;
         }
-        Interlocked.Exchange(ref _pendingManualEscalation, manual ? 1 : 0);
 
         _ = Task.Run(async () =>
         {
@@ -333,9 +344,12 @@ public sealed class GitHubReleaseUpdater : IDisposable
             }
             finally
             {
-                // 次の確認が開始される前に必ず _pendingManualEscalation を回収してから _checkInFlight を解放する
-                effectiveManual = Interlocked.Exchange(ref _pendingManualEscalation, 0) != 0 || manual;
-                Interlocked.Exchange(ref _checkInFlight, 0);
+                lock (_gate)
+                {
+                    effectiveManual = _pendingManualEscalation || manual;
+                    _pendingManualEscalation = false;
+                    _checkInFlight = false;
+                }
             }
 
             if (_disposed) return;
@@ -462,22 +476,20 @@ public sealed class GitHubReleaseUpdater : IDisposable
 
     public (bool Ok, string? InstallerPath, string? Error) PrepareReadyInstaller()
     {
-        string? path;
-        string? sha;
         lock (_gate)
         {
-            path = _readyMsiPath;
-            sha = _readyExpectedSha256;
+            var path = _readyMsiPath;
+            var sha = _readyExpectedSha256;
+            if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(sha) || !File.Exists(path))
+            {
+                return (false, null, "準備済みの更新インストーラが見つかりません。もう一度「更新を確認」をお試しください。");
+            }
+            if (!VerifyFileSha256(path, sha))
+            {
+                return (false, null, "更新インストーラの整合性検証に失敗しました。もう一度ダウンロードしてください。");
+            }
+            return (true, path, null);
         }
-        if (string.IsNullOrWhiteSpace(path) || string.IsNullOrWhiteSpace(sha) || !File.Exists(path))
-        {
-            return (false, null, "準備済みの更新インストーラが見つかりません。もう一度「更新を確認」をお試しください。");
-        }
-        if (!VerifyFileSha256(path, sha))
-        {
-            return (false, null, "更新インストーラの整合性検証に失敗しました。もう一度ダウンロードしてください。");
-        }
-        return (true, path, null);
     }
 
     private async Task<HttpResponseMessage> SendWithValidatedRedirectsAsync(string initialUrl, bool isApi, CancellationToken ct)

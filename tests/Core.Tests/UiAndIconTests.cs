@@ -265,6 +265,17 @@ public sealed class UiAndIconTests
         Assert.Equal(new SettingsHit("startup"), SettingsWindowCalculator.HitTest(layout, layout.StartupToggleRect.CenterX, layout.StartupToggleRect.CenterY));
         Assert.Equal(new SettingsHit("restore"), SettingsWindowCalculator.HitTest(layout, layout.RestoreToggleRect.CenterX, layout.RestoreToggleRect.CenterY));
         Assert.Equal(new SettingsHit("auto_update"), SettingsWindowCalculator.HitTest(layout, layout.AutoUpdateToggleRect.CenterX, layout.AutoUpdateToggleRect.CenterY));
+        Assert.Equal(3, layout.AutoUpdateIntervalPills.Count);
+        foreach (var ip in layout.AutoUpdateIntervalPills)
+        {
+            Assert.True(layout.GeneralCards[4].Contains(ip.Rect.CenterX, ip.Rect.CenterY));
+            Assert.True(ip.Rect.Right < layout.AutoUpdateToggleRect.X);
+            Assert.Equal(new SettingsHit("auto_update_interval", ip.Hours.ToString()),
+                SettingsWindowCalculator.HitTest(layout, ip.Rect.CenterX, ip.Rect.CenterY));
+        }
+        Assert.Contains("6時間ごとに確認", SettingsWindowCalculator.BuildAutoUpdateDescription(AutoUpdateSettings.Default, null, null));
+        Assert.Contains("最終確認", SettingsWindowCalculator.BuildAutoUpdateDescription(AutoUpdateSettings.Default, new DateTimeOffset(2026, 12, 20, 12, 34, 0, TimeSpan.Zero), null));
+        Assert.Contains("自動で更新を確認しません", SettingsWindowCalculator.BuildAutoUpdateDescription(AutoUpdateSettings.Default, null, "unavailable"));
         Assert.Equal(new SettingsHit("update"), SettingsWindowCalculator.HitTest(layout, layout.UpdateBtnRect.CenterX, layout.UpdateBtnRect.CenterY));
         Assert.True(layout.GeneralCards[4].Contains(layout.AutoUpdateToggleRect.CenterX, layout.AutoUpdateToggleRect.CenterY));
         Assert.Equal(new SettingsHit("monitor_mode", AppSettings.MonitorModeCursor), SettingsWindowCalculator.HitTest(layout, layout.MonitorCursorPillRect.CenterX, layout.MonitorCursorPillRect.CenterY));

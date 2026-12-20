@@ -32,6 +32,8 @@
     <Compile Include="../../src/Win32/ThemeCatalog.cs" Link="Win32/ThemeCatalog.cs" />
     <Compile Include="../../src/Win32/AppIconRenderer.cs" Link="Win32/AppIconRenderer.cs" />
     <Compile Include="../../src/Win32/GdiPlusHelper.cs" Link="Win32/GdiPlusHelper.cs" />
+    <Compile Include="../../src/Win32/DesktopWallpaper.cs" Link="Win32/DesktopWallpaper.cs" />
+    <Compile Include="../../src/Win32/SpaceSnapshotCache.cs" Link="Win32/SpaceSnapshotCache.cs" />
     <Compile Include="../../src/Win32/OverviewLayout.cs" Link="Win32/OverviewLayout.cs" />
     <Compile Include="../../src/Win32/OverviewAnimations.cs" Link="Win32/OverviewAnimations.cs" />
     <Compile Include="../../src/Win32/TrayFlyoutMenu.cs" Link="Win32/TrayFlyoutMenu.cs" />

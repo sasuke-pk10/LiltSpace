@@ -17,10 +17,12 @@ public sealed class SettingsWindowCallbacks
     public Action? OnCheckUpdates { get; set; }
     public Action? OnApplyUpdate { get; set; }
     public Action<bool>? OnSetAutoUpdate { get; set; }
+    public Action<int>? OnSetAutoUpdateInterval { get; set; }
 }
 
 public sealed record SettingsThemeCard(string ThemeId, string DisplayName, LayoutRect Rect);
 public sealed record SettingsHotkeyRow(HotkeyAction Action, string Label, LayoutRect RowRect, LayoutRect PillRect);
+public sealed record SettingsIntervalPill(int Hours, string Label, LayoutRect Rect);
 
 public sealed record SettingsWindowLayout(
     int Width,
@@ -35,6 +37,7 @@ public sealed record SettingsWindowLayout(
     LayoutRect StartupToggleRect,
     LayoutRect RestoreToggleRect,
     LayoutRect AutoUpdateToggleRect,
+    IReadOnlyList<SettingsIntervalPill> AutoUpdateIntervalPills,
     LayoutRect MonitorCursorPillRect,
     LayoutRect MonitorActivePillRect,
     LayoutRect HideModeMinimizePillRect,
@@ -58,6 +61,25 @@ public static class SettingsWindowCalculator
     public const int ThemeCols = 3;
     public const int GeneralCardCount = 5;
     public const double MinLayoutScale = 0.6;
+
+    public static readonly IReadOnlyList<(int Hours, string Label, int WidthPx)> AutoUpdateIntervalOptions =
+    [
+        (1, "1時間", 48),
+        (6, "6時間", 48),
+        (24, "24時間", 56),
+    ];
+
+    public static string BuildAutoUpdateDescription(AutoUpdateSettings au, DateTimeOffset? lastCheckedAt, string? unavailable)
+    {
+        if (unavailable is not null) return "この版では自動で更新を確認しません";
+        if (!au.Enabled) return "自動で更新を確認しません（手動で確認できます）";
+        var hours = Math.Clamp(au.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours);
+        if (lastCheckedAt is { } ts)
+        {
+            return $"{hours}時間ごとに確認 · 最終確認 {ts.ToLocalTime():HH:mm}";
+        }
+        return $"{hours}時間ごとに確認して準備します";
+    }
 
     public static readonly IReadOnlyList<(HotkeyAction Action, string Label)> HotkeyDefinitions =
     [
@@ -129,6 +151,20 @@ public static class SettingsWindowCalculator
         var restoreToggle = new LayoutRect(toggleX, restoreCard.Y + (cardH - toggleH) / 2, toggleW, toggleH);
         var autoUpdateToggle = new LayoutRect(toggleX, autoUpdateCard.Y + (cardH - toggleH) / 2, toggleW, toggleH);
 
+        var intervalPillH = Px(26, s);
+        var intervalPillGap = Px(4, s);
+        var intervalPillY = autoUpdateCard.Y + (cardH - intervalPillH) / 2;
+        var intervalPills = new SettingsIntervalPill[AutoUpdateIntervalOptions.Count];
+        var rightEdge = autoUpdateToggle.X - Px(12, s);
+        for (var i = AutoUpdateIntervalOptions.Count - 1; i >= 0; i--)
+        {
+            var (hours, label, widthPx) = AutoUpdateIntervalOptions[i];
+            var pw = Px(widthPx, s);
+            var px = rightEdge - pw;
+            intervalPills[i] = new SettingsIntervalPill(hours, label, new LayoutRect(px, intervalPillY, pw, intervalPillH));
+            rightEdge = px - intervalPillGap;
+        }
+
         var pillH = Px(30, s);
         var pillGap = Px(6, s);
         var activePillW = Px(150, s);
@@ -173,7 +209,7 @@ public static class SettingsWindowCalculator
         return new SettingsWindowLayout(
             w, h, s, headerRect, updateBtn, themeTitleRect, themeCards,
             generalTitleRect, cards,
-            startupToggle, restoreToggle, autoUpdateToggle, cursorPill, activePill,
+            startupToggle, restoreToggle, autoUpdateToggle, intervalPills, cursorPill, activePill,
             minimizePill, hidePill,
             hotkeyTitleRect, hkRows, statusRect,
             resetBtn, folderBtn, restartBtn, closeBtn);
@@ -209,6 +245,10 @@ public static class SettingsWindowCalculator
         if (layout.StartupToggleRect.Contains(x, y)) return new SettingsHit("startup");
         if (layout.RestoreToggleRect.Contains(x, y)) return new SettingsHit("restore");
         if (layout.AutoUpdateToggleRect.Contains(x, y)) return new SettingsHit("auto_update");
+        foreach (var ip in layout.AutoUpdateIntervalPills)
+        {
+            if (ip.Rect.Contains(x, y)) return new SettingsHit("auto_update_interval", ip.Hours.ToString());
+        }
         if (layout.MonitorCursorPillRect.Contains(x, y)) return new SettingsHit("monitor_mode", AppSettings.MonitorModeCursor);
         if (layout.MonitorActivePillRect.Contains(x, y)) return new SettingsHit("monitor_mode", AppSettings.MonitorModeActiveWindow);
         if (layout.HideModeMinimizePillRect.Contains(x, y)) return new SettingsHit("hide_mode", AppSettings.HideModeMinimize);
@@ -262,6 +302,7 @@ public sealed class Win32SettingsWindow : IDisposable
     private string _statusMessage = "";
     private bool _statusIsError;
     private UpdateUiState _updateState = UpdateUiState.Idle;
+    private DateTimeOffset? _lastUpdateCheckAt;
     private string? _autoUpdateUnavailable;
 
     public SettingsWindowCallbacks Callbacks { get; } = new();
@@ -278,6 +319,13 @@ public sealed class Win32SettingsWindow : IDisposable
     {
         if (_updateState == state) return;
         _updateState = state;
+        if (_visible) Redraw();
+    }
+
+    public void SetLastUpdateCheckTime(DateTimeOffset? checkedAt)
+    {
+        if (_lastUpdateCheckAt == checkedAt) return;
+        _lastUpdateCheckAt = checkedAt;
         if (_visible) Redraw();
     }
 
@@ -660,14 +708,33 @@ public sealed class Win32SettingsWindow : IDisposable
             DrawSegmentPill(g, fam, l.HideModeHidePillRect, "タスクバーからも隠す", !isMinimizeMode,
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeHide, theme, s);
 
+            var au = _settings.EffectiveAutoUpdate;
+            var autoDesc = SettingsWindowCalculator.BuildAutoUpdateDescription(au, _lastUpdateCheckAt, _autoUpdateUnavailable);
+            var autoRightLimit = l.AutoUpdateIntervalPills.Count > 0 ? l.AutoUpdateIntervalPills[0].Rect.X : l.AutoUpdateToggleRect.X;
+            CardText(autoUpdateCard, "自動で更新を確認", autoDesc, autoRightLimit);
+
+            var intervalInteractive = _autoUpdateUnavailable is null && au.Enabled;
+            foreach (var ip in l.AutoUpdateIntervalPills)
+            {
+                if (intervalInteractive)
+                {
+                    var active = au.IntervalHours == ip.Hours;
+                    var hov = _hover.Kind == "auto_update_interval" && _hover.Value == ip.Hours.ToString();
+                    DrawSegmentPill(g, fam, ip.Rect, ip.Label, active, hov, theme, s);
+                }
+                else
+                {
+                    GdiPlusHelper.DrawRoundedBox(g, ip.Rect, 4f * s, ThemeCatalog.SurfaceCardArgb, ThemeCatalog.HairlineArgb, 1f);
+                    GdiPlusHelper.DrawText(g, fam, ip.Label, ip.Rect, 10.5f * s, 0xFF6E6E72u, align: 1, lineAlign: 1);
+                }
+            }
+
             if (_autoUpdateUnavailable is null)
             {
-                CardText(autoUpdateCard, "自動で更新を確認", "新しいバージョンが出たら知らせて準備します", l.AutoUpdateToggleRect.X);
-                DrawToggleSwitch(g, l.AutoUpdateToggleRect, _settings.EffectiveAutoUpdate.Enabled, _hover.Kind == "auto_update", theme);
+                DrawToggleSwitch(g, l.AutoUpdateToggleRect, au.Enabled, _hover.Kind == "auto_update", theme);
             }
             else
             {
-                CardText(autoUpdateCard, "自動で更新を確認", "この版（ポータブル版）では自動で更新しません", l.AutoUpdateToggleRect.X);
                 DrawToggleSwitch(g, l.AutoUpdateToggleRect, on: false, hover: false, theme);
             }
 
@@ -966,6 +1033,27 @@ public sealed class Win32SettingsWindow : IDisposable
                     return;
                 }
                 _statusMessage = nextAuto ? "新しいバージョンを自動で確認するようにしました" : "新しいバージョンの自動確認をオフにしました";
+                _statusIsError = false;
+                Redraw();
+                break;
+            }
+            case "auto_update_interval":
+            {
+                if (_autoUpdateUnavailable is not null)
+                {
+                    _statusMessage = _autoUpdateUnavailable;
+                    _statusIsError = false;
+                    Redraw();
+                    break;
+                }
+                if (!_settings.EffectiveAutoUpdate.Enabled) break;
+                if (!int.TryParse(hit.Value, out var hours)) break;
+                if (Callbacks.OnSetAutoUpdateInterval is not null)
+                {
+                    Callbacks.OnSetAutoUpdateInterval(hours);
+                    return;
+                }
+                _statusMessage = $"自動更新の確認間隔を {hours} 時間ごとに変更しました";
                 _statusIsError = false;
                 Redraw();
                 break;

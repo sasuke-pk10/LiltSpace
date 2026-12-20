@@ -39,8 +39,11 @@ public sealed class SpacesController
     private const string TimerMcThumbRefresh = "ctrl_mc_thumb_refresh";
     private const string TimerUpdateStartup = "ctrl_update_startup";
     private const string TimerUpdatePeriodic = "ctrl_update_periodic";
+    private const string TimerUpdateResume = "ctrl_update_resume";
     private const string TimerUpdateApply = "ctrl_update_apply";
     private const int AutoUpdateFirstCheckDelayMs = 15_000;
+    private const int AutoUpdateResumeDelayMs = 20_000;
+    private const int AutoUpdatePollIntervalMs = 5 * 60_000;
     private const string UpdatingBusyMessage = "更新の適用中は変更できません";
 
     /// <summary>
@@ -53,7 +56,7 @@ public sealed class SpacesController
     [
         TimerReconcile, TimerPendingRetry, TimerDisplay, TimerLayoutSave, TimerPostJournal, TimerPreFocus,
         TimerDelayedFocus, TimerParkCheck, TimerFollowForeground, TimerMcRefocus, TimerMcThumbRefresh,
-        TimerUpdateStartup, TimerUpdatePeriodic, TimerUpdateApply,
+        TimerUpdateStartup, TimerUpdatePeriodic, TimerUpdateResume, TimerUpdateApply,
     ];
 
     private static readonly Dictionary<HotkeyAction, int> HotkeyIds = new()
@@ -88,6 +91,7 @@ public sealed class SpacesController
     private readonly Action? _beforeInPlaceUpdate;
     private readonly Action? _afterInPlaceUpdateReturned;
     private readonly Func<TimeSpan>? _uptime;
+    private readonly Func<DateTimeOffset> _utcNow;
 
     private AppSettings _settings;
     private readonly Dictionary<(long Hwnd, string MonitorId), PixelRect> _savedWindowRects = [];
@@ -111,8 +115,17 @@ public sealed class SpacesController
     private string? _readyUpdateVersion;
     private string? _announcedUpdateVersion;
     private UpdatePhase _updatePhase = UpdatePhase.Idle;
+    private bool _updateCheckInFlight;
+    private bool _applyAfterCheckCompletes;
     private bool _manualCheckPending;
     private bool _suspendedForUpdate;
+    private DateTimeOffset? _lastUpdateCheckUtc;
+    private DateTimeOffset _updateCheckStartedUtc;
+    private long _updateCheckStartedTicks;
+    private int _consecutiveUpdateFailures;
+    private DateTimeOffset? _updateRetryAfterUtc;
+    private TimeSpan _updateRetryDuration;
+    private DateTimeOffset? _resumeGraceUntilUtc;
 
     public SpaceManager Manager => _manager;
     public AppSettings Settings => _settings;
@@ -141,7 +154,8 @@ public sealed class SpacesController
         IEnumerable<WindowRef>? initialPendingShow = null,
         Action? beforeInPlaceUpdate = null,
         Action? afterInPlaceUpdateReturned = null,
-        Func<TimeSpan>? uptime = null)
+        Func<TimeSpan>? uptime = null,
+        Func<DateTimeOffset>? utcNow = null)
     {
         _manager = manager;
         _platform = platform;
@@ -162,6 +176,7 @@ public sealed class SpacesController
         _beforeInPlaceUpdate = beforeInPlaceUpdate;
         _afterInPlaceUpdateReturned = afterInPlaceUpdateReturned;
         _uptime = uptime;
+        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
         if (initialPendingShow is not null)
         {
             foreach (var w in initialPendingShow) _pendingShow.Add(w);
@@ -225,27 +240,107 @@ public sealed class SpacesController
     // --- 更新（確認・準備・適用）---
 
     public UpdatePhase UpdatePhase => _updatePhase;
+    public DateTimeOffset? LastUpdateCheckUtc => _lastUpdateCheckUtc;
+
+    private static readonly int[] UpdateFailureBackoffMinutes = [15, 30, 60, 180, 360];
+
+    private void ResetUpdateBackoff()
+    {
+        _consecutiveUpdateFailures = 0;
+        _updateRetryAfterUtc = null;
+        _updateRetryDuration = TimeSpan.Zero;
+    }
+
+    private bool IsUpdateCheckDue(bool ignoreFailureBackoff = false)
+    {
+        var now = _utcNow();
+        if (!ignoreFailureBackoff && _updateRetryAfterUtc is { } retryAfter)
+        {
+            var remaining = retryAfter - now;
+            if (remaining > TimeSpan.Zero && remaining <= _updateRetryDuration + TimeSpan.FromMinutes(5))
+            {
+                return false;
+            }
+        }
+        if (_lastUpdateCheckUtc is not { } last) return true;
+        var elapsed = now - last;
+        // システム時刻が大幅に過去へ巻き戻った場合も確認が停止しないよう再確認対象とする
+        if (elapsed < -TimeSpan.FromMinutes(5)) return true;
+        var hours = Math.Clamp(_settings.EffectiveAutoUpdate.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours);
+        return elapsed >= TimeSpan.FromHours(hours);
+    }
 
     private void ScheduleAutoUpdates(bool includeFirstCheck)
     {
         _timers.Cancel(TimerUpdateStartup);
         _timers.Cancel(TimerUpdatePeriodic);
-        if (_updateChannel is not { AllowsBackgroundChecks: true }) return;
+        _timers.Cancel(TimerUpdateResume);
+        if (_updateChannel is not { AllowsBackgroundChecks: true })
+        {
+            _log?.Info($"自動更新スケジュールをスキップしました (allows_bg={_updateChannel?.AllowsBackgroundChecks ?? false})");
+            return;
+        }
         var au = _settings.EffectiveAutoUpdate;
-        if (!au.Enabled) return;
+        if (!au.Enabled)
+        {
+            _log?.Info("自動更新がオフのためスケジュールしません");
+            return;
+        }
+
+        var intervalHours = Math.Clamp(au.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours);
+        var intervalMs = intervalHours * 3_600_000;
+        var pollMs = Math.Min(intervalMs, AutoUpdatePollIntervalMs);
+        _log?.Info($"自動更新を予約しました (interval_hours={intervalHours}, poll_ms={pollMs}, first_check={includeFirstCheck})");
 
         if (includeFirstCheck)
         {
-            _timers.SetOnce(TimerUpdateStartup, AutoUpdateFirstCheckDelayMs, () => CheckForUpdates(manual: false));
+            _timers.SetOnce(TimerUpdateStartup, AutoUpdateFirstCheckDelayMs, () =>
+            {
+                _log?.Info("起動後の初回自動更新タイマーが発火しました");
+                CheckForUpdates(manual: false);
+            });
         }
-        var intervalMs = Math.Clamp(au.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours) * 3_600_000;
-        _timers.SetInterval(TimerUpdatePeriodic, intervalMs, () => CheckForUpdates(manual: false));
+        _timers.SetInterval(TimerUpdatePeriodic, pollMs, OnPeriodicUpdateTick);
+    }
+
+    private void OnPeriodicUpdateTick()
+    {
+        if (_shuttingDown || _suspendedForUpdate || !_settings.EffectiveAutoUpdate.Enabled) return;
+        if (_resumeGraceUntilUtc is { } graceUntil)
+        {
+            var remaining = graceUntil - _utcNow();
+            if (remaining > TimeSpan.Zero && remaining <= TimeSpan.FromMinutes(5)) return;
+            _resumeGraceUntilUtc = null;
+        }
+        if (!IsUpdateCheckDue()) return;
+        _log?.Info("定期自動更新の間隔に達したため更新を確認します");
+        CheckForUpdates(manual: false);
+    }
+
+    /// <summary>スリープ復帰時（WM_POWERBROADCAST）に実時計で間隔経過していれば、ネットワーク復帰を待ってから確認する。</summary>
+    public void OnPowerResume()
+    {
+        if (_shuttingDown || _suspendedForUpdate || _updateChannel is not { AllowsBackgroundChecks: true }) return;
+        if (!_settings.EffectiveAutoUpdate.Enabled) return;
+        if (!IsUpdateCheckDue(ignoreFailureBackoff: true)) return;
+        ResetUpdateBackoff();
+        _resumeGraceUntilUtc = _utcNow().AddMilliseconds(AutoUpdateResumeDelayMs);
+        _log?.Info($"スリープ復帰を検知し、前回確認から指定間隔を超えているため {AutoUpdateResumeDelayMs / 1000} 秒後に更新を確認します");
+        _timers.SetOnce(TimerUpdateResume, AutoUpdateResumeDelayMs, () =>
+        {
+            _resumeGraceUntilUtc = null;
+            if (_shuttingDown || _suspendedForUpdate || !_settings.EffectiveAutoUpdate.Enabled) return;
+            if (!IsUpdateCheckDue(ignoreFailureBackoff: true)) return;
+            _log?.Info("スリープ復帰後の自動更新確認を実行します");
+            CheckForUpdates(manual: false);
+        });
     }
 
     public void SetAutoUpdateEnabled(bool enabled)
     {
         _settings = _settings with { AutoUpdate = _settings.EffectiveAutoUpdate with { Enabled = enabled } };
         var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        ResetUpdateBackoff();
         if (!_shuttingDown) ScheduleAutoUpdates(includeFirstCheck: enabled);
         _platform.UpdateSettingsWindow(
             _settings,
@@ -254,23 +349,58 @@ public sealed class SpacesController
             statusIsError: !saved);
     }
 
+    public void SetAutoUpdateIntervalHours(int hours)
+    {
+        var clamped = Math.Clamp(hours, 1, AutoUpdateSettings.MaxIntervalHours);
+        _settings = _settings with { AutoUpdate = _settings.EffectiveAutoUpdate with { IntervalHours = clamped } };
+        var saved = SettingsStore.SaveAll(_settingsPath, _settings);
+        ResetUpdateBackoff();
+        if (!_shuttingDown)
+        {
+            // 初回確認前（起動直後 15 秒以内）なら初回確認タイマーを維持し、既に経過超過していればすぐ確認する
+            var needInitial = _lastUpdateCheckUtc is null;
+            ScheduleAutoUpdates(includeFirstCheck: needInitial);
+            if (!needInitial && _settings.EffectiveAutoUpdate.Enabled && IsUpdateCheckDue())
+            {
+                _log?.Info("確認間隔の短縮により次回確認時刻を過ぎているため確認を実行します");
+                CheckForUpdates(manual: false);
+            }
+        }
+        _platform.UpdateSettingsWindow(
+            _settings,
+            _isStartupEnabledQuery?.Invoke() ?? false,
+            statusMessage: saved ? $"自動更新の確認間隔を {clamped} 時間ごとに変更しました" : "設定の保存に失敗しました",
+            statusIsError: !saved);
+    }
+
     public void CheckForUpdates(bool manual)
     {
         if (_updateChannel is null || _shuttingDown || _updatePhase == UpdatePhase.Applying) return;
+        if (manual) ResetUpdateBackoff();
         if (manual && _updateChannel.ManualCheckUnavailableMessage is { } unavailable)
         {
             _platform.NotifyTray("LiltSpace 更新", unavailable);
             ShowUpdateStatus(unavailable, isError: false);
             return;
         }
-        if (_updatePhase == UpdatePhase.Checking)
+        if (_updateCheckInFlight)
         {
             _manualCheckPending |= manual;
+            if (manual)
+            {
+                SetUpdatePhase(UpdatePhase.Checking);
+                ShowUpdateStatus("新しいバージョンを確認しています…", isError: false);
+            }
+            _log?.Info($"更新確認がすでに進行中のため合流します (manual={manual})");
             return;
         }
         if (!manual && !_updateChannel.AllowsBackgroundChecks) return;
 
+        _updateCheckInFlight = true;
         _manualCheckPending = manual;
+        _updateCheckStartedUtc = _utcNow();
+        _updateCheckStartedTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        _log?.Info($"更新確認を開始します (manual={manual}, phase={_updatePhase})");
         // 準備済みの版がある間の定期確認では、ボタンを「確認中」に戻さない
         if (manual || _updatePhase != UpdatePhase.Ready) SetUpdatePhase(UpdatePhase.Checking);
         if (manual) ShowUpdateStatus("新しいバージョンを確認しています…", isError: false);
@@ -280,9 +410,39 @@ public sealed class SpacesController
 
     private void OnUpdateCheckCompleted(UpdateCheckOutcome outcome, bool manual)
     {
+        _updateCheckInFlight = false;
         manual |= _manualCheckPending;
         _manualCheckPending = false;
+        var applyQueued = _applyAfterCheckCompletes;
+        _applyAfterCheckCompletes = false;
         if (_shuttingDown || _updatePhase == UpdatePhase.Applying) return;
+
+        var elapsedMs = _updateCheckStartedTicks > 0
+            ? (int)Math.Round((System.Diagnostics.Stopwatch.GetTimestamp() - _updateCheckStartedTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency)
+            : 0;
+        if (outcome.Status is UpdateCheckStatus.ReadyToInstall or UpdateCheckStatus.UpToDate)
+        {
+            ResetUpdateBackoff();
+            _lastUpdateCheckUtc = _updateCheckStartedUtc != default ? _updateCheckStartedUtc : _utcNow();
+            _platform.SetLastUpdateCheckTime(_lastUpdateCheckUtc);
+        }
+        else if (outcome.Status == UpdateCheckStatus.NotAvailable)
+        {
+            var hours = Math.Clamp(_settings.EffectiveAutoUpdate.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours);
+            _updateRetryDuration = TimeSpan.FromHours(hours);
+            _updateRetryAfterUtc = _utcNow() + _updateRetryDuration;
+        }
+        else
+        {
+            _consecutiveUpdateFailures++;
+            var idx = Math.Clamp(_consecutiveUpdateFailures - 1, 0, UpdateFailureBackoffMinutes.Length - 1);
+            var maxMinutes = Math.Clamp(_settings.EffectiveAutoUpdate.IntervalHours, 1, AutoUpdateSettings.MaxIntervalHours) * 60;
+            var backoffMin = Math.Min(UpdateFailureBackoffMinutes[idx], maxMinutes);
+            _updateRetryDuration = TimeSpan.FromMinutes(backoffMin);
+            _updateRetryAfterUtc = _utcNow() + _updateRetryDuration;
+            _log?.Info($"更新確認の失敗に伴い次回自動確認まで {backoffMin} 分バックオフします (failures={_consecutiveUpdateFailures})");
+        }
+        _log?.Info($"更新確認が完了しました (status={outcome.Status}, manual={manual}, elapsed_ms={elapsedMs})");
 
         switch (outcome.Status)
         {
@@ -297,9 +457,15 @@ public sealed class SpacesController
                     ? $"{label} が利用可能です。「更新して再起動」でダウンロードして適用します。"
                     : $"{label} の準備ができました。「更新して再起動」で適用します。";
                 _log?.Info($"更新を確認しました: {label} (download_pending={outcome.DownloadPending})");
+                if (applyQueued)
+                {
+                    ApplyUpdateAndRestart();
+                    return;
+                }
                 if (manual || !string.Equals(_announcedUpdateVersion, version, StringComparison.OrdinalIgnoreCase))
                 {
                     _announcedUpdateVersion = version;
+                    _log?.Info($"更新通知を送出します: {message}");
                     _platform.NotifyTray("LiltSpace の新しいバージョン", message);
                 }
                 ShowUpdateStatus(message, isError: false);
@@ -308,7 +474,7 @@ public sealed class SpacesController
             case UpdateCheckStatus.UpToDate:
                 _readyUpdateVersion = null;
                 SetUpdatePhase(UpdatePhase.Idle);
-                if (manual)
+                if (manual || applyQueued)
                 {
                     var message = $"最新バージョンです (v{outcome.CurrentVersion})";
                     _platform.NotifyTray("LiltSpace", message);
@@ -318,6 +484,11 @@ public sealed class SpacesController
             case UpdateCheckStatus.NotAvailable:
             {
                 SetUpdatePhase(_readyUpdateVersion is null ? UpdatePhase.Idle : UpdatePhase.Ready);
+                if (applyQueued && _updatePhase == UpdatePhase.Ready)
+                {
+                    ApplyUpdateAndRestart();
+                    return;
+                }
                 var message = outcome.ErrorMessage ?? "この版では更新を確認できません";
                 _log?.Info($"更新を確認できない入手経路です: {message}");
                 if (manual)
@@ -330,6 +501,11 @@ public sealed class SpacesController
             default:
             {
                 SetUpdatePhase(_readyUpdateVersion is null ? UpdatePhase.Idle : UpdatePhase.Ready);
+                if (applyQueued && _updatePhase == UpdatePhase.Ready)
+                {
+                    ApplyUpdateAndRestart();
+                    return;
+                }
                 var error = outcome.ErrorMessage ?? "更新の確認に失敗しました";
                 _log?.Warn($"更新の確認に失敗しました: {error}");
                 if (manual)
@@ -345,6 +521,14 @@ public sealed class SpacesController
     public void ApplyUpdateAndRestart()
     {
         if (_updateChannel is null || _shuttingDown || _updatePhase != UpdatePhase.Ready) return;
+        if (_updateCheckInFlight)
+        {
+            // 裏で定期確認（MSI ダウンロードや Store 照会）が進行中なら、完了直後に安全に適用へ進める
+            _applyAfterCheckCompletes = true;
+            _log?.Info("進行中の更新確認が完了次第、更新を適用します");
+            ShowUpdateStatus("確認の完了を待ってから更新を始めます…", isError: false);
+            return;
+        }
 
         if (_updateChannel.ApplyMode == UpdateApplyMode.InstallerAfterExit)
         {
@@ -552,6 +736,24 @@ public sealed class SpacesController
         if (alreadyPlaced.Count > 0)
         {
             plan = plan with { Relocate = plan.EffectiveRelocate.Where(r => !alreadyPlaced.Contains(r.Window)).ToList() };
+        }
+
+        // 「タスクバーからも隠す」モードでは SW_HIDE 後にミニ DWM が使えないため、UI を固めない予算内で事前撮影する
+        if (_settings.HideMode == AppSettings.HideModeHide && plan.Hide.Count > 0)
+        {
+            const int maxRestorePreviews = 6;
+            const double previewBudgetMs = 80.0;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var captured = 0;
+            foreach (var w in plan.Hide)
+            {
+                if (captured >= maxRestorePreviews || sw.Elapsed.TotalMilliseconds >= previewBudgetMs) break;
+                if (!_platform.IsWindowMinimized(w.Handle))
+                {
+                    _platform.EnsureWindowPreview(w.Handle);
+                    captured++;
+                }
+            }
         }
 
         if (!ApplyPlan(plan, before, monitors, deferPostJournal: false, placements: placements)) return false;
@@ -2056,15 +2258,18 @@ public sealed class SpacesController
             var spaces = snap.Spaces
                 .Select(s =>
                 {
-                    var front = s.LastFocusedHandle is long lf && s.Windows.Any(w => w.Handle == lf)
+                    var nonMinimized = s.Windows.Where(w => !IsLeftMinimized(w.Handle)).ToList();
+                    var sourceWins = nonMinimized.Count > 0 ? nonMinimized : s.Windows.ToList();
+                    var front = s.LastFocusedHandle is long lf && sourceWins.Any(w => w.Handle == lf)
                         ? lf
-                        : (s.Windows.Count > 0 ? s.Windows[0].Handle : 0L);
-                    var winRects = new List<(long Hwnd, PixelRect Rect)>();
-                    foreach (var w in s.Windows)
+                        : (sourceWins.Count > 0 ? sourceWins[0].Handle : 0L);
+                    var rawWinRects = new List<(long Hwnd, PixelRect Rect)>();
+                    foreach (var w in sourceWins)
                     {
                         var r = ResolveOverviewWindowRect(w.Handle, mon.Id);
-                        if (r.HasValue) winRects.Add((w.Handle, r.Value));
+                        if (r.HasValue) rawWinRects.Add((w.Handle, r.Value));
                     }
+                    var winRects = OverviewPreviewPlanner.OrderSpaceWindowRects(rawWinRects, front, mon.WorkArea);
                     return new SpaceCardInfo(
                         s.SpaceId,
                         s.Index,

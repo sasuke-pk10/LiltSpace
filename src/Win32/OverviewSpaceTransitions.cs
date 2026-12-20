@@ -535,6 +535,10 @@ internal sealed partial class Win32MonitorOverviewOverlay
         }
         if (fullDc == 0 && thumb is null)
         {
+            thumb = _owner.Wallpapers.GetMiniPreview(next.Monitor.Id);
+        }
+        if (fullDc == 0 && thumb is null)
+        {
             expand.FillBrush = NativeMethods.CreateSolidBrush(EmptyFaceColorRef);
             return;
         }
