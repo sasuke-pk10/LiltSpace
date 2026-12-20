@@ -136,6 +136,12 @@ public sealed partial class SpacesControllerTests
             return true;
         }
         public long GetForegroundWindow() => ForegroundHwnd;
+        public Dictionary<long, List<long>> OwnerChains { get; } = [];
+        public HashSet<long> DisabledHandles { get; } = [];
+        public Dictionary<long, int> ThreadIds { get; } = [];
+        public IReadOnlyList<long> GetOwnerChain(long hwnd) => OwnerChains.TryGetValue(hwnd, out var chain) ? chain : [];
+        public bool IsWindowEnabled(long hwnd) => !DisabledHandles.Contains(hwnd);
+        public int GetWindowThreadId(long hwnd) => ThreadIds.TryGetValue(hwnd, out var tid) ? tid : 0;
         public bool TryActivateWindow(long hwnd, bool restoreMinimized = true, bool behindOverlay = false)
         {
             ActivatedHandles.Add(hwnd);
@@ -191,11 +197,22 @@ public sealed partial class SpacesControllerTests
             LastOverviewStates = states;
             IsOverviewVisible = true;
         }
-        public void UpdateOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null) => LastOverviewStates = states;
+        public int OverviewUpdateCount { get; private set; }
+        public List<(string MonitorId, int SpaceId, long FocusHwnd, IReadOnlyList<OverviewState> States)> ExpandCloses { get; } = [];
+        public void UpdateOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null)
+        {
+            OverviewUpdateCount++;
+            LastOverviewStates = states;
+        }
         public void CloseOverview(bool animate = false, long focusHwnd = 0, Action? onBeforeHide = null)
         {
             onBeforeHide?.Invoke();
             IsOverviewVisible = false;
+        }
+        public void CloseOverviewIntoSpace(IReadOnlyList<OverviewState> states, string monitorId, int spaceId, long focusHwnd, Action? onBeforeHide)
+        {
+            ExpandCloses.Add((monitorId, spaceId, focusHwnd, states));
+            CloseOverview(animate: true, focusHwnd, onBeforeHide);
         }
         public void OpenSettingsWindow(AppSettings settings, bool startupEnabled) { }
         public void UpdateSettingsWindow(AppSettings settings, bool startupEnabled, string? statusMessage = null, bool statusIsError = false) =>

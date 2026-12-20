@@ -129,6 +129,15 @@ public interface IPlatformAdapter
     /// <param name="maximized">記憶した最大化状態。null なら現在の状態を保つ。</param>
     bool MoveWindowToMonitor(WindowRef window, MonitorInfo targetMonitor, PixelRect? savedRect, string? hideMode, bool? maximized);
     long GetForegroundWindow();
+    /// <summary>
+    /// 持ち主（GW_OWNER）を近い順に最大 8 段たどった列。WS_POPUP を持たない所有窓（WPF・Electron 型のダイアログなど）は
+    /// GA_ROOTOWNER では持ち主へ届かないため、こちらで 1 段ずつたどる。
+    /// </summary>
+    IReadOnlyList<long> GetOwnerChain(long hwnd) => [];
+    /// <summary>モーダルなダイアログ待ちなどで入力を受け付けない窓なら false。</summary>
+    bool IsWindowEnabled(long hwnd) => true;
+    /// <summary>窓を作ったスレッドの ID。取れなければ 0。</summary>
+    int GetWindowThreadId(long hwnd) => 0;
     bool TryActivateWindow(long hwnd, bool restoreMinimized = true, bool behindOverlay = false);
     bool LockForeground(bool locked) => false;
     int RegisterHotkey(int hotkeyId, Hotkey hotkey);
@@ -170,6 +179,12 @@ public interface IPlatformAdapter
     void OpenOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null);
     void UpdateOverview(IReadOnlyList<OverviewState> states, string? activeMonitorId = null);
     void CloseOverview(bool animate = false, long focusHwnd = 0, Action? onBeforeHide = null);
+    /// <summary>
+    /// クリックしたスペースのカードを起点に、そのスペースの画面全体へ広げながら一覧を閉じる。
+    /// <paramref name="states"/> は切替後の状態。広げられないモニターや環境では通常の閉じ方になる。
+    /// </summary>
+    void CloseOverviewIntoSpace(IReadOnlyList<OverviewState> states, string monitorId, int spaceId, long focusHwnd, Action? onBeforeHide) =>
+        CloseOverview(true, focusHwnd, onBeforeHide);
     void RestoreOverviewFocus() { }
     void CancelOverviewCloseAnimation() { }
     /// <summary>スペース一覧の吸い込み・出現アニメが動いている間は処理を後ろへ回し、終わってから実行する。</summary>

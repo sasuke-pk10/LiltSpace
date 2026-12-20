@@ -204,3 +204,170 @@ public sealed class GhostFlight
             1.0 - Easing.SmoothStep(FadeStart, 1.0, t));
     }
 }
+
+/// <summary>スペースどうしの境目に挟む黒い縦帯。一覧の中でも通常の切替でも同じ見た目にする。</summary>
+public static class SpaceGutter
+{
+    public const int BasePx = 38;
+    public const int MinPx = 24;
+
+    /// <summary>#000000（COLORREF 0x00BBGGRR）。</summary>
+    public const uint ColorRef = 0x00000000;
+
+    public static int Width(double dpiScale) => Math.Max(MinPx, (int)Math.Round(BasePx * dpiScale));
+}
+
+/// <summary>
+/// 一覧表示中の横スライド。各スペースの面を横一列の「枠」に並べ、カメラ（枠の番号を小数で表した位置）を動かして表示する。
+/// 最初の面は枠 0、切替先は ±1、続けて切り替えるたびに今の行き先から 1 枠ずつ伸ばす。
+/// 切替の途中で次の切替が来ても、その時点のカメラ位置から動き直すので途切れない。
+/// </summary>
+public sealed class OverviewSpaceSlide
+{
+    public const int DurationMs = 300;
+
+    private double _from;
+    private double _to;
+    private double _startMs;
+    /// <summary>続けて切り替えたときの出だしの傾き（進み具合の初速）。最初の切替では NaN（既定の曲線）。</summary>
+    private double _startSlope = double.NaN;
+
+    /// <summary>隣の面までの距離（面の幅＋黒帯の幅）。</summary>
+    public int Travel { get; }
+    public int TargetSlot { get; private set; }
+
+    public OverviewSpaceSlide(int faceWidth, int gutterWidth, int direction, double nowMs)
+    {
+        Travel = faceWidth + gutterWidth;
+        _from = 0;
+        TargetSlot = Math.Sign(direction);
+        _to = TargetSlot;
+        _startMs = nowMs;
+    }
+
+    public static double Ease(double t) => Easing.CubicBezier(t, 0.32, 0.04, 0.28, 1.0);
+
+    /// <summary>出だしの傾き <paramref name="slope"/> で動き出し、傾き 0 で着く 3 次曲線。0〜3 の傾きなら行き過ぎない。</summary>
+    public static double ContinueEase(double slope, double t)
+    {
+        if (t <= 0) return 0;
+        if (t >= 1) return 1;
+        return ((slope - 2) * t + (3 - 2 * slope)) * t * t + slope * t;
+    }
+
+    public double CameraAt(double nowMs)
+    {
+        var t = Math.Clamp((nowMs - _startMs) / DurationMs, 0.0, 1.0);
+        var eased = double.IsNaN(_startSlope) ? Ease(t) : ContinueEase(_startSlope, t);
+        return _from + (_to - _from) * eased;
+    }
+
+    public bool IsFinished(double nowMs) => nowMs - _startMs >= DurationMs;
+
+    /// <summary>
+    /// 今のカメラ位置から、行き先の隣の枠へ向けて動き直す。新しい行き先の枠を返す。
+    /// <paramref name="fromCamera"/> には最後に画面へ出した位置を渡す（描き直しで遅れた分だけ飛ばないように）。
+    /// </summary>
+    public int Retarget(int direction, double nowMs, double? fromCamera = null)
+    {
+        // 今の速さ（枠/ms）を出だしに引き継ぎ、押すたびに減速して脈打たないようにする。逆向きなら止まってから戻る
+        var speed = CameraAt(nowMs) - CameraAt(nowMs - 1);
+        _from = fromCamera ?? CameraAt(nowMs);
+        TargetSlot += Math.Sign(direction);
+        _to = TargetSlot;
+        _startMs = nowMs;
+        var distance = _to - _from;
+        _startSlope = Math.Abs(distance) < 1e-6 ? 0 : Math.Clamp(speed * DurationMs / distance, 0.0, 3.0);
+        return TargetSlot;
+    }
+
+    /// <summary>枠の左端の画面 X。隣り合う枠の差が常にちょうど Travel になるよう、四捨五入は切り捨て基準で行う。</summary>
+    public int FaceX(int slot, double camera) => (int)Math.Floor((slot - camera) * Travel + 0.5);
+
+    /// <summary>カメラ位置で画面に掛かる枠（1 つか 2 つ）。</summary>
+    public static IReadOnlyList<int> VisibleSlots(double camera)
+    {
+        var lo = (int)Math.Floor(camera);
+        var hi = (int)Math.Ceiling(camera);
+        return lo == hi ? [lo] : [lo, hi];
+    }
+
+    /// <summary>これからの動きで画面に掛かりうる枠の範囲。範囲外の面は解放してよい。</summary>
+    public (int Min, int Max) ReachableSlots(double nowMs)
+    {
+        var c = CameraAt(nowMs);
+        return ((int)Math.Floor(Math.Min(c, _to)), (int)Math.Ceiling(Math.Max(c, _to)));
+    }
+}
+
+/// <summary>DWM サムネイルの表示先と元画像の範囲を、見える領域に合わせて同じ比率で切り詰める。</summary>
+public static class ThumbnailClip
+{
+    /// <returns>見える部分がなければ null。</returns>
+    public static (LayoutRect Dest, LayoutRect Source)? Clip(LayoutRect dest, int sourceWidth, int sourceHeight, LayoutRect visible)
+    {
+        if (dest.Width <= 0 || dest.Height <= 0 || sourceWidth <= 0 || sourceHeight <= 0) return null;
+        var left = Math.Max(dest.X, visible.X);
+        var top = Math.Max(dest.Y, visible.Y);
+        var right = Math.Min(dest.Right, visible.Right);
+        var bottom = Math.Min(dest.Bottom, visible.Bottom);
+        if (right <= left || bottom <= top) return null;
+
+        var sx0 = (int)Math.Round((left - dest.X) * (double)sourceWidth / dest.Width);
+        var sy0 = (int)Math.Round((top - dest.Y) * (double)sourceHeight / dest.Height);
+        var sx1 = (int)Math.Round((right - dest.X) * (double)sourceWidth / dest.Width);
+        var sy1 = (int)Math.Round((bottom - dest.Y) * (double)sourceHeight / dest.Height);
+        if (sx1 <= sx0 || sy1 <= sy0) return null;
+        return (new LayoutRect(left, top, right - left, bottom - top), new LayoutRect(sx0, sy0, sx1 - sx0, sy1 - sy0));
+    }
+}
+
+/// <summary>
+/// クリックしたスペースのカードから、そのスペースの画面全体へ広げて一覧を閉じる動き。
+/// 進み具合 1 で面は作業領域全体に、各ウィンドウは実際の位置と大きさにちょうど重なる。
+/// </summary>
+public static class ExpandCloseGeometry
+{
+    public const int DurationMs = 250;
+
+    /// <summary>この進み具合までに、切替前のスペースのライブサムネイルを消し終える。</summary>
+    public const double OutgoingFadeEnd = 0.3;
+
+    public static double Ease(double t) => Easing.Settle(t);
+
+    public static LayoutRect FaceRect(LayoutRect from, int width, int height, double eased)
+    {
+        var e = Math.Clamp(eased, 0.0, 1.0);
+        var x = from.X * (1 - e);
+        var y = from.Y * (1 - e);
+        var r = from.Right + (width - from.Right) * e;
+        var b = from.Bottom + (height - from.Bottom) * e;
+        var ix = (int)Math.Round(x);
+        var iy = (int)Math.Round(y);
+        return new LayoutRect(ix, iy, Math.Max(1, (int)Math.Round(r) - ix), Math.Max(1, (int)Math.Round(b) - iy));
+    }
+
+    /// <summary>
+    /// 作業領域上のウィンドウ位置を、面の中へ同じ比率で写す。作業領域からはみ出す分もそのまま写し、切り詰めは
+    /// <see cref="ThumbnailClip"/> に任せる（はみ出しを詰めると最大化ウィンドウの着地がずれる）。
+    /// </summary>
+    public static LayoutRect ProjectWindow(PixelRect window, PixelRect workArea, LayoutRect face)
+    {
+        if (workArea.Width <= 0 || workArea.Height <= 0) return face;
+        var sx = face.Width / (double)workArea.Width;
+        var sy = face.Height / (double)workArea.Height;
+        var x0 = (int)Math.Round(face.X + (window.Left - workArea.Left) * sx);
+        var y0 = (int)Math.Round(face.Y + (window.Top - workArea.Top) * sy);
+        var x1 = (int)Math.Round(face.X + (window.Right - workArea.Left) * sx);
+        var y1 = (int)Math.Round(face.Y + (window.Bottom - workArea.Top) * sy);
+        return new LayoutRect(x0, y0, Math.Max(1, x1 - x0), Math.Max(1, y1 - y0));
+    }
+
+    public static float CornerRadius(float startRadius, double eased) => startRadius * (float)(1 - Math.Clamp(eased, 0.0, 1.0));
+
+    /// <summary>一覧の暗幕・バーの不透明度（0〜255）。</summary>
+    public static byte OverviewAlpha(double eased) => (byte)Math.Round(255 * (1 - Math.Clamp(eased, 0.0, 1.0)));
+
+    public static byte OutgoingThumbnailOpacity(double eased) =>
+        (byte)Math.Round(255 * (1 - Math.Clamp(eased / OutgoingFadeEnd, 0.0, 1.0)));
+}

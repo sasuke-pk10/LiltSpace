@@ -25,9 +25,9 @@ Microsoft Store の無料署名と Store 配信を使って **LiltSpace** を公
    - `STORE_PUBLISHER`：`Package/Identity/Publisher` の値（`CN=...` をそのまま）
    - `STORE_PUBLISHER_DISPLAY_NAME`：`PublisherDisplayName` の値
 2. GitHub の **Actions → `Build Microsoft Store MSIX Package` → Run workflow** を実行します。
-3. 完了したランの Artifacts から **`LiltSpace-v0.1.2-store-msix`** をダウンロードします。
-   - `LiltSpace-v0.1.2-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
-   - `LiltSpace-v0.1.2-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
+3. 完了したランの Artifacts から **`LiltSpace-v0.1.3-store-msix`** をダウンロードします。
+   - `LiltSpace-v0.1.3-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
+   - `LiltSpace-v0.1.3-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
 
 ---
 
@@ -84,22 +84,38 @@ When running as an MSIX / Microsoft Store package, LiltSpace never downloads or 
 Partner Center へ提出する前に手元の Windows PC で実機確認する手順です：
 
 1. Windows の **「設定 → システム → 開発者向け」** で開発者モード（またはサイドロード）を有効にします。
-2. ダウンロードした `LiltSpace-v0.1.2-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
-3. `LiltSpace-v0.1.2-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューと設定画面の「更新を確認」を押すと、サイドロード版のため「Microsoft Store から入手した版ではない」旨の案内が出て異常終了しないこと）を確認します。
+2. ダウンロードした `LiltSpace-v0.1.3-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
+3. `LiltSpace-v0.1.3-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューと設定画面の「更新を確認」を押すと、サイドロード版のため「Microsoft Store から入手した版ではない」旨の案内が出て異常終了しないこと）を確認します。
 4. 確認後、Windows の「設定 → アプリ → インストールされているアプリ」からアンインストールできます。
 
 ---
 
 ## 6. バージョンアップ版の提出（2 回目以降）
 
-1. `Directory.Build.props` の `<Version>` を上げた変更を `main` にマージします。Store は前回より大きいバージョンしか受け付けません（例：`0.1.1` → `0.1.2`。パッケージのバージョンは自動で `0.1.2.0` になります）。
-2. 手順 2 のワークフローを実行し、Artifacts から `LiltSpace-v0.1.2-store-x64.msix` を取得します。
+1. `Directory.Build.props` の `<Version>` を上げた変更を `main` にマージします。Store は前回より大きいバージョンしか受け付けません（例：`0.1.2` → `0.1.3`。パッケージのバージョンは自動で `0.1.3.0` になります）。
+2. 手順 2 のワークフローを実行し、Artifacts から `LiltSpace-v0.1.3-store-x64.msix` を取得します。コマンドで取得するなら `gh run download <ランID> -n LiltSpace-v0.1.3-store-msix -D dist/store-submit` です（`dist/` は Git の管理外）。
 3. Partner Center でアプリの概要ページを開き、**「更新」（Update）** を押して新しい申請を作成します。前回の申請の内容が引き継がれます。
 4. **パッケージ**：新しい `.msix` をアップロードします。前回の `.msix` が一覧に残っていても新しいバージョンが優先して配られますが、不要なら削除してかまいません。
 5. **ストア登録情報 → このバージョンの新機能（What's new in this version）**：変更点を記入します（下の例）。
 6. **審査員向けメモ**：手順 4 の「審査員向けメモ」を最新の文面に貼り替えます（v0.1.2 から「4. Updates」の内容が変わっています）。
 7. **プライバシーポリシー**：`PRIVACY.md` を変更した版では、手順 3 の掲載先が最新になっていることを確認します（v0.1.2 では更新時の通信の説明を変更しています）。
 8. 申請を提出します。審査に通ると、インストール済みのユーザーには Microsoft Store の更新として届きます。
+
+### v0.1.3 の「このバージョンの新機能」の例
+
+```text
+・スペース一覧を開いたままスペースを切り替えると、上部のバーはそのままに、下の画面がスペースの境目の黒い帯ごと横へスライドするようになりました。
+・スペース一覧で別のスペースのカードをクリックすると、カードからそのスペースの画面が広がって切り替わるようになりました。
+・スペース一覧の中で切り替えてから閉じたとき、切替先の画面へなめらかに溶け込むようにしました。
+・別のスペースにあるアプリがファイル選択などのダイアログを出したとき、そのスペースへ切り替わらなかったり、ダイアログが隠れたりする問題を直しました。
+```
+
+```text
+- With Spaces Overview open, switching spaces now slides everything below the spaces bar sideways, with a black divider between spaces.
+- Clicking another space's card in Spaces Overview now expands that space from the card to fill the screen.
+- Closing Spaces Overview after switching inside it now fades smoothly into the space you switched to.
+- Fixed: when an app in another space opened a dialog such as a file picker, LiltSpace sometimes did not switch to that space, or the dialog was hidden.
+```
 
 ### v0.1.2 の「このバージョンの新機能」の例
 
