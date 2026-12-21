@@ -377,4 +377,78 @@ public sealed class WallpaperLayoutTests
 
         return BuildMinimalGrayJpeg(width, height, app1);
     }
+
+    [Fact]
+    public void GaussianBlurBgra32_Preserves_Constant_Color_And_Sets_Opaque_Alpha_Without_Edge_Darkening()
+    {
+        const int w = 64, h = 48;
+        var buf = new byte[w * h * 4];
+        for (var i = 0; i < buf.Length; i += 4)
+        {
+            buf[i] = 80;      // B
+            buf[i + 1] = 160; // G
+            buf[i + 2] = 220; // R
+            buf[i + 3] = 0;   // GDI DIB の未設定アルファ (0) を模擬
+        }
+
+        WallpaperBlur.GaussianBlurBgra32(buf, w, h, radius: 6);
+
+        for (var i = 0; i < buf.Length; i += 4)
+        {
+            Assert.Equal(80, buf[i]);
+            Assert.Equal(160, buf[i + 1]);
+            Assert.Equal(220, buf[i + 2]);
+            Assert.Equal(255, buf[i + 3]);
+        }
+    }
+
+    [Fact]
+    public void GaussianBlurBgra32_Produces_Smooth_Monotonic_Transition_Across_Hard_Edge()
+    {
+        const int w = 64, h = 16;
+        var buf = new byte[w * h * 4];
+        for (var y = 0; y < h; y++)
+        {
+            for (var x = 0; x < w; x++)
+            {
+                var v = x < w / 2 ? (byte)0 : (byte)240;
+                var idx = (y * w + x) * 4;
+                buf[idx] = v;
+                buf[idx + 1] = v;
+                buf[idx + 2] = v;
+                buf[idx + 3] = 255;
+            }
+        }
+
+        WallpaperBlur.GaussianBlurBgra32(buf, w, h, radius: 6);
+
+        var row = (h / 2) * w * 4;
+        var values = Enumerable.Range(0, w).Select(x => (int)buf[row + x * 4]).ToArray();
+        Assert.InRange(values[0], 0, 10);
+        Assert.InRange(values[^1], 230, 240);
+        // 境界付近が単調増加かつ滑らか（段差の急変がない）であること
+        var maxStep = 0;
+        for (var x = 1; x < w; x++)
+        {
+            Assert.True(values[x] >= values[x - 1], $"Non-monotonic at x={x}: {values[x - 1]} -> {values[x]}");
+            maxStep = Math.Max(maxStep, values[x] - values[x - 1]);
+        }
+        Assert.InRange(maxStep, 1, 35);
+    }
+
+    [Fact]
+    public void GaussianBlurBgra32_Handles_Tiny_And_Boundary_Dimensions()
+    {
+        var single = new byte[] { 10, 20, 30, 0 };
+        WallpaperBlur.GaussianBlurBgra32(single, 1, 1, radius: 5);
+        Assert.Equal([10, 20, 30, 255], single);
+
+        var strip = new byte[8 * 4];
+        for (var i = 0; i < strip.Length; i += 4) { strip[i] = 100; strip[i + 1] = 100; strip[i + 2] = 100; }
+        WallpaperBlur.GaussianBlurBgra32(strip, 8, 1, radius: 12);
+        Assert.All(Enumerable.Range(0, 8), i => Assert.Equal(255, strip[i * 4 + 3]));
+
+        Assert.Equal(8, WallpaperBlur.RecommendedRadius(960, 540));
+        Assert.Equal(0, WallpaperBlur.RecommendedRadius(1, 1));
+    }
 }

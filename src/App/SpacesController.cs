@@ -29,7 +29,7 @@ public sealed class SpacesController
     private const string TimerPendingRetry = "ctrl_pending_retry";
     private const string TimerDisplay = "ctrl_display_debounce";
     private const string TimerLayoutSave = "ctrl_layout_save";
-    private const int LayoutSaveIntervalMs = 30_000;
+    private const int LayoutSaveIntervalMs = 3_000;
     private const string TimerPostJournal = "ctrl_post_journal";
     private const string TimerPreFocus = "ctrl_pre_focus";
     private const string TimerDelayedFocus = "ctrl_delayed_focus";
@@ -83,6 +83,7 @@ public sealed class SpacesController
     private readonly string? _logonLuid;
     private readonly string _settingsPath;
     private readonly string? _currentExePath;
+    private readonly string? _appVersion;
     private readonly FileLog? _log;
     private readonly Func<bool>? _isStartupEnabledQuery;
     private readonly Func<bool, bool>? _setStartupHandler;
@@ -155,7 +156,8 @@ public sealed class SpacesController
         Action? beforeInPlaceUpdate = null,
         Action? afterInPlaceUpdateReturned = null,
         Func<TimeSpan>? uptime = null,
-        Func<DateTimeOffset>? utcNow = null)
+        Func<DateTimeOffset>? utcNow = null,
+        string? appVersion = null)
     {
         _manager = manager;
         _platform = platform;
@@ -168,6 +170,7 @@ public sealed class SpacesController
         _sessionId = sessionId;
         _logonLuid = logonLuid;
         _currentExePath = currentExePath;
+        _appVersion = appVersion;
         _log = log;
         _isStartupEnabledQuery = isStartupEnabledQuery;
         _setStartupHandler = setStartupHandler;
@@ -621,6 +624,12 @@ public sealed class SpacesController
         _currentTopologyKey = null;
         _displayChangedSinceRestore = false;
         ReconcileCore(showNotice: false, keepInPlace: null);
+        if (_settings.RestoreLayoutOnRestart && _sessionLayout is not null && _topologyMemory.All.Count > 0)
+        {
+            // 更新開始前に立てた CleanExit=true マーカーを解除して通常稼働へ戻す
+            _layoutDirty = true;
+            WriteRememberedLayouts(cleanExit: false);
+        }
         if (_displaySettling)
         {
             // 止める直前に表示が変わっていた。取り消した待ち時間を置き直し、落ち着いてから構成を戻す
@@ -648,9 +657,18 @@ public sealed class SpacesController
 
     private void LoadRememberedLayouts()
     {
-        if (!_settings.RestoreLayoutOnRestart || _sessionLayout is null) return;
-        var dto = _sessionLayout.Load(_sessionId, _logonLuid);
-        if (dto is null) return;
+        if (!_settings.RestoreLayoutOnRestart)
+        {
+            _log?.Info("スペース記憶の読込をスキップしました (RestoreLayoutOnRestart=false)");
+            return;
+        }
+        if (_sessionLayout is null) return;
+        var (dto, reason) = _sessionLayout.LoadDetailed(_sessionId, _logonLuid);
+        if (dto is null)
+        {
+            _log?.Info($"スペース記憶を読み込めませんでした (reason={reason}, session={_sessionId})");
+            return;
+        }
 
         var topologies = SessionLayoutStore.ReadTopologies(dto).ToList();
         if (topologies.Count == 0)
@@ -659,7 +677,15 @@ public sealed class SpacesController
             if (legacy is not null) topologies.Add(legacy);
         }
         _topologyMemory.Load(topologies);
-        _log?.Info($"モニター構成ごとのスペース記憶を読み込みました (構成数={topologies.Count})");
+        _log?.Info($"モニター構成ごとのスペース記憶を読み込みました (構成数={topologies.Count}, savedVer={dto.AppVersion ?? "legacy"}, cleanExit={dto.CleanExit}, watchdogRecovered={dto.WatchdogRecovered})");
+
+        // ワンショットの保持マーカー（CleanExit / WatchdogRecovered / 旧 AppVersion）は復元処理の前に消費し、
+        // 万一復元中や起動直後にクラッシュしても次回起動でクラッシュループしないようにする
+        if (dto.CleanExit || dto.WatchdogRecovered ||
+            (!string.IsNullOrWhiteSpace(_appVersion) && !string.Equals(dto.AppVersion?.Trim(), _appVersion.Trim(), StringComparison.OrdinalIgnoreCase)))
+        {
+            _sessionLayout.SaveTopologies(_topologyMemory.All, _sessionId, _logonLuid, _appVersion, cleanExit: false);
+        }
     }
 
     private static List<TopologyMonitorDescriptor> DescribeMonitors(IReadOnlyList<MonitorInfo> monitors) =>
@@ -678,9 +704,20 @@ public sealed class SpacesController
     private bool TryRestoreTopology(string key, IReadOnlyList<MonitorInfo> monitors, TopologyApplyMode mode, IReadOnlySet<WindowRef> justMoved, bool sameSetup)
     {
         var saved = _topologyMemory.Get(key);
-        if (saved is null) return false;
+        if (saved is null)
+        {
+            if (_topologyMemory.All.Count > 0)
+            {
+                _log?.Info($"モニター構成の記憶とキーが一致しませんでした (mode={mode}, savedCount={_topologyMemory.All.Count})");
+            }
+            return false;
+        }
         var match = TopologyMatcher.Match(saved.Monitors, DescribeMonitors(monitors));
-        if (match.Count == 0) return false;
+        if (match.Count == 0)
+        {
+            _log?.Info($"モニター構成の記憶と接続モニターを対応付けできませんでした (mode={mode})");
+            return false;
+        }
 
         var monById = monitors.ToDictionary(m => m.Id, StringComparer.Ordinal);
         var layout = new List<RememberedMonitorLayout>();
@@ -847,20 +884,20 @@ public sealed class SpacesController
         }
         if (writeNow)
         {
-            WriteRememberedLayouts();
+            WriteRememberedLayouts(cleanExit: false);
         }
         else if (_layoutDirty && _settings.RestoreLayoutOnRestart && !_layoutWriteScheduled)
         {
             _layoutWriteScheduled = true;
-            _timers.SetOnce(TimerLayoutSave, LayoutSaveIntervalMs, WriteRememberedLayouts);
+            _timers.SetOnce(TimerLayoutSave, LayoutSaveIntervalMs, () => WriteRememberedLayouts(cleanExit: false));
         }
     }
 
-    private void WriteRememberedLayouts()
+    private void WriteRememberedLayouts(bool cleanExit = false)
     {
         CancelLayoutWrite();
         if (!_layoutDirty || !_settings.RestoreLayoutOnRestart || _sessionLayout is null) return;
-        if (_sessionLayout.SaveTopologies(_topologyMemory.All, _sessionId, _logonLuid))
+        if (_sessionLayout.SaveTopologies(_topologyMemory.All, _sessionId, _logonLuid, _appVersion, cleanExit))
         {
             _layoutDirty = false;
         }
@@ -934,7 +971,7 @@ public sealed class SpacesController
             try
             {
                 _layoutDirty = true;
-                WriteRememberedLayouts();
+                WriteRememberedLayouts(cleanExit: true);
                 _log?.Info($"モニター構成ごとのスペース記憶を保存しました（構成数={_topologyMemory.All.Count}、次回再起動時に自動復元）");
             }
             catch (Exception ex)
@@ -1044,13 +1081,48 @@ public sealed class SpacesController
         SyncPreCoverArmed();
     }
 
-    public void HandleEndSession()
+    /// <summary>
+    /// Store / Restart Manager の WM_QUERYENDSESSION(ENDSESSION_CLOSEAPP) 受信時に、
+    /// 非破壊で最新スペース構成を CleanExit=true として保存しておく（キャンセル時は継続稼働できる）。
+    /// </summary>
+    public void PrepareForAppUpdateEndSession()
     {
-        if (_updatePhase == UpdatePhase.Applying && _shuttingDown)
+        if (_shuttingDown || !_settings.RestoreLayoutOnRestart || _sessionLayout is null) return;
+        try
         {
-            // Store 更新のインストールでも Windows は終了要求を送ってくる（WM_QUERYENDSESSION と WM_ENDSESSION の 2 回）。
-            // 直前に保存した構成は更新後の再起動で使うので、ログオフのように消さない
-            Shutdown(saveSessionLayout: false);
+            var monitors = _platform.GetAllMonitors();
+            var key = TopologyKeyOf(monitors);
+            if (key is not null && !_displaySettling && string.Equals(key, _currentTopologyKey, StringComparison.Ordinal))
+            {
+                _topologyMemory.Put(CaptureTopology(key, monitors));
+            }
+            _layoutDirty = true;
+            WriteRememberedLayouts(cleanExit: true);
+            _log?.Info("アプリ更新の事前通知を受けてスペース記憶を先行保存しました");
+        }
+        catch (Exception ex)
+        {
+            _log?.Warn($"アプリ更新前のスペース先行保存に失敗しました: {ex.Message}");
+        }
+    }
+
+    /// <summary>WM_ENDSESSION(wParam == 0) で終了がキャンセルされた場合、一時的に立てた CleanExit マーカーを戻す。</summary>
+    public void HandleEndSessionCanceled()
+    {
+        if (_shuttingDown || !_settings.RestoreLayoutOnRestart || _sessionLayout is null) return;
+        if (_topologyMemory.All.Count == 0) return;
+        _layoutDirty = true;
+        WriteRememberedLayouts(cleanExit: false);
+    }
+
+    public void HandleEndSession(bool isAppUpdate = false)
+    {
+        if (isAppUpdate || _updatePhase == UpdatePhase.Applying)
+        {
+            // Store / Restart Manager によるアプリ更新（ENDSESSION_CLOSEAPP）またはアプリ内更新適用中の終了要求。
+            // 更新後の再起動でスペース構成を復元するため、記憶は消さずに未保存ならここで保存・復元まで済ませる。
+            _log?.Info($"アプリ更新に伴う終了通知を受信しました (isAppUpdate={isAppUpdate}, phase={_updatePhase}, shuttingDown={_shuttingDown})");
+            Shutdown(saveSessionLayout: !_shuttingDown);
             return;
         }
         ForgetRememberedLayouts();

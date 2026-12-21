@@ -415,6 +415,7 @@ public sealed partial class SpacesControllerTests
             Assert.Contains("ctrl_reconcile", rig.Timers.Intervals.Keys);
             Assert.Equal(new UpdateUiState(UpdatePhase.Ready, "0.1.2"), rig.Platform.UpdateState);
             Assert.Contains(rig.Platform.Notifications, n => n.Text.Contains("キャンセル") && !n.Warning);
+            Assert.False(new SessionLayoutStore(Path.Combine(dir, "session-layout.json")).HasCleanExitMarker(expectedSessionId: 7));
         }
         finally
         {
@@ -816,6 +817,160 @@ public sealed partial class SpacesControllerTests
             Assert.Equal(3, rig.Channel.Checks.Count);
             rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.4"));
             Assert.Equal(now, rig.Platform.LastUpdateCheckTime);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void External_Store_Update_CloseApp_Saves_Spaces_And_Restores_On_Next_Startup()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var rig = NewUpdateRig(dir);
+            var (w1, w2, before) = PrepareTwoSpacesAndReadyUpdate(rig);
+            // アプリ内更新（Applying）に入っていない状態で、Microsoft Store 等から ENDSESSION_CLOSEAPP が届く
+            rig.Ctrl.HandleEndSession(isAppUpdate: true);
+            rig.Ctrl.HandleEndSession(isAppUpdate: true);
+
+            Assert.Equal(2, SavedSpaceCount(dir));
+            Assert.Empty(rig.Hider.HiddenHandles);
+            Assert.True(new SessionLayoutStore(Path.Combine(dir, "session-layout.json")).HasCleanExitMarker(expectedSessionId: 7));
+
+            // 更新後の新起動で、保存した 2 スペース構成がそのまま復元されること
+            var hider2 = new FakeWindowHider();
+            var platform2 = new FakePlatform(hider2);
+            platform2.AllWindows.Add(new(w1, "M1"));
+            platform2.AllWindows.Add(new(w2, "M1"));
+            var ctrl2 = new SpacesController(
+                new SpaceManager(), platform2, hider2, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"),
+                new SessionLayoutStore(Path.Combine(dir, "session-layout.json")),
+                sessionId: 7, appVersion: "0.1.5");
+            ctrl2.Start();
+
+            Assert.Equal(before, SpaceWindows(ctrl2, "M1"));
+            Assert.Contains(w1.Handle, hider2.HiddenHandles);
+            Assert.DoesNotContain(w2.Handle, hider2.HiddenHandles);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void EndSession_During_Update_Countdown_Still_Saves_And_Preserves_Spaces()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var rig = NewUpdateRig(dir, uptime: TimeSpan.FromSeconds(20));
+            PrepareTwoSpacesAndReadyUpdate(rig);
+            rig.Ctrl.ApplyUpdateAndRestart(); // 60 秒待機中で _shuttingDown == false, _updatePhase == Applying
+
+            rig.Ctrl.HandleEndSession(isAppUpdate: false);
+            Assert.Equal(2, SavedSpaceCount(dir));
+            Assert.Empty(rig.Hider.HiddenHandles);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ShouldPreserveAcrossRecovery_Preserves_Version_Upgrade_And_CleanExit_But_Clears_SameVersion_Crash()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+            var snap = new TopologySnapshot(
+                "m1",
+                [new TopologyMonitor("m1", "M1", true, 0, 0, 1920, 1080, 0, [new TopologySpace(null, [])])]);
+
+            // 1. 同一バージョン・異常終了（CleanExit=false）は消去対象
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.5", cleanExit: false));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+
+            // 2. 同一バージョンでも CleanExit=true（正常終了で 1 窓だけ復元失敗した等）は保持
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.5", cleanExit: true));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+
+            // 3. 旧バージョンから新バージョンへの更新起動（CleanExit=false でも Store 強制終了後）は保持
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.4", cleanExit: false));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: false));
+
+            // 4. AppVersion 未記録の旧版ファイル: Store パッケージ版は更新扱いとして保持、非パッケージ版は安全側で消去
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: null, cleanExit: false));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: false));
+
+            // 5. セッション ID や LUID が異なる（ログオフ・再起動後）場合は絶対に保持しない
+            Assert.False(store.ShouldPreserveAcrossRecovery(3, "0:1", "0.1.5", isPackaged: true));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:2", "0.1.5", isPackaged: true));
+
+            // 6. Watchdog の MarkWatchdogRecovered はファイルを消さずに印を付け、更新起動のみ保持・同一版異常終了は消去と判別できる
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.4", cleanExit: false));
+            Assert.True(store.MarkWatchdogRecovered(2, "0:1"));
+            Assert.True(store.HasWatchdogRecoveredMarker(2, "0:1"));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.2.0", isPackaged: true));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.4", isPackaged: true));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void QueryAppUpdate_Is_NonDestructive_And_Startup_Consumes_CleanExit_Marker()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var rig = NewUpdateRig(dir);
+            var (w1, w2, before) = PrepareTwoSpacesAndReadyUpdate(rig);
+            var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+
+            // WM_QUERYENDSESSION(ENDSESSION_CLOSEAPP): 非破壊で CleanExit=true を保存し、タイマー・ホットキー・スペースは稼働継続
+            rig.Ctrl.PrepareForAppUpdateEndSession();
+            Assert.True(store.HasCleanExitMarker(expectedSessionId: 7));
+            Assert.NotEmpty(rig.Platform.RegisteredHotkeyIds);
+            Assert.Contains(w1.Handle, rig.Hider.HiddenHandles);
+
+            // WM_ENDSESSION(wParam == 0) でキャンセルされたら CleanExit=false へ戻し、スペース操作もそのまま継続できる
+            rig.Ctrl.HandleEndSessionCanceled();
+            Assert.False(store.HasCleanExitMarker(expectedSessionId: 7));
+            Assert.Equal(before, SpaceWindows(rig.Ctrl, "M1"));
+
+            // 実際の更新終了後、新バージョン起動で復元すると即座に CleanExit=false / 新 AppVersion へ書き戻されてワンショット消費される
+            rig.Ctrl.HandleEndSession(isAppUpdate: true);
+            Assert.True(store.HasCleanExitMarker(expectedSessionId: 7));
+
+            var hider2 = new FakeWindowHider();
+            var platform2 = new FakePlatform(hider2);
+            platform2.AllWindows.Add(new(w1, "M1"));
+            platform2.AllWindows.Add(new(w2, "M1"));
+            var ctrl2 = new SpacesController(
+                new SpaceManager(), platform2, hider2, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"),
+                store, sessionId: 7, appVersion: "0.2.0");
+            ctrl2.Start();
+
+            Assert.Equal(before, SpaceWindows(ctrl2, "M1"));
+            var afterBoot = store.Load(expectedSessionId: 7);
+            Assert.NotNull(afterBoot);
+            Assert.False(afterBoot!.CleanExit);
+            Assert.False(afterBoot.WatchdogRecovered);
+            Assert.Equal("0.2.0", afterBoot.AppVersion);
         }
         finally
         {

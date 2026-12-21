@@ -711,7 +711,7 @@ public static unsafe class Win32DesktopWallpaper
 
 /// <summary>
 /// モニターごとのデスクトップ壁紙をメタデータ照合でキャッシュし、
-/// 2 段ピラミッド HALFTONE ぼかし済み WorkArea DIB と未ぼかし縮小プレビュー DIB を提供する。
+/// 高精細 WorkArea DIB と縮小プレビュー DIB を提供する。
 /// </summary>
 public sealed unsafe class DesktopWallpaperCache : IDisposable
 {
@@ -877,46 +877,22 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
         var sdc = NativeMethods.GetDC(0);
         if (sdc == 0) return null;
 
-        nint sharpDc = 0, sharpBmp = 0, sharpOld = 0;
         nint blurDc = 0, blurBmp = 0, blurOld = 0;
-        nint midDc = 0, midBmp = 0, midOld = 0;
-        nint smallDc = 0, smallBmp = 0, smallOld = 0;
         nint previewBmp = 0, previewBits = 0;
         int previewW = 0, previewH = 0;
         try
         {
-            if (!AllocDib(sdc, wa.Width, wa.Height, out sharpDc, out sharpBmp, out sharpOld)) return null;
             if (!AllocDib(sdc, wa.Width, wa.Height, out blurDc, out blurBmp, out blurOld)) return null;
 
-            var rendered = RenderWallpaperToDc(sharpDc, wa.Width, wa.Height, key, bounds, wa, virtualBounds);
+            // 壁紙自体はモザイクや過度なぼかしをかけず高精細のまま保持し、Overview 側の落ち着いた暗幕ヴェールで明度を落として見せる
+            var rendered = RenderWallpaperToDc(blurDc, wa.Width, wa.Height, key, bounds, wa, virtualBounds);
             if (imageRequired && !rendered)
             {
                 return null;
             }
 
             // 未ぼかし縮小プレビュー DIB を生成（DC 即解放）
-            CreateMiniPreview(sdc, sharpDc, wa.Width, wa.Height, out previewBmp, out previewBits, out previewW, out previewH);
-
-            // 2 段ピラミッド HALFTONE ぼかし (1/1 → 1/5 → 1/14 → 1/5 → 1/1)
-            NativeMethods.BitBlt(blurDc, 0, 0, wa.Width, wa.Height, sharpDc, 0, 0, NativeMethods.SRCCOPY);
-            var midW = Math.Max(48, wa.Width / 5);
-            var midH = Math.Max(32, wa.Height / 5);
-            var smallW = Math.Max(24, wa.Width / 14);
-            var smallH = Math.Max(16, wa.Height / 14);
-
-            midDc = NativeMethods.CreateCompatibleDC(sdc);
-            midBmp = midDc != 0 ? NativeMethods.CreateCompatibleBitmap(sdc, midW, midH) : 0;
-            smallDc = NativeMethods.CreateCompatibleDC(sdc);
-            smallBmp = smallDc != 0 ? NativeMethods.CreateCompatibleBitmap(sdc, smallW, smallH) : 0;
-            if (midDc != 0 && midBmp != 0 && smallDc != 0 && smallBmp != 0)
-            {
-                midOld = NativeMethods.SelectObject(midDc, midBmp);
-                smallOld = NativeMethods.SelectObject(smallDc, smallBmp);
-                HalftoneStretch(midDc, midW, midH, blurDc, wa.Width, wa.Height);
-                HalftoneStretch(smallDc, smallW, smallH, midDc, midW, midH);
-                HalftoneStretch(midDc, midW, midH, smallDc, smallW, smallH);
-                HalftoneStretch(blurDc, wa.Width, wa.Height, midDc, midW, midH);
-            }
+            CreateMiniPreview(sdc, blurDc, wa.Width, wa.Height, out previewBmp, out previewBits, out previewW, out previewH);
 
             var entry = new Entry
             {
@@ -937,15 +913,6 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
         }
         finally
         {
-            if (smallDc != 0 && smallOld != 0) NativeMethods.SelectObject(smallDc, smallOld);
-            if (smallBmp != 0) NativeMethods.DeleteObject(smallBmp);
-            if (smallDc != 0) NativeMethods.DeleteDC(smallDc);
-            if (midDc != 0 && midOld != 0) NativeMethods.SelectObject(midDc, midOld);
-            if (midBmp != 0) NativeMethods.DeleteObject(midBmp);
-            if (midDc != 0) NativeMethods.DeleteDC(midDc);
-            if (sharpDc != 0 && sharpOld != 0) NativeMethods.SelectObject(sharpDc, sharpOld);
-            if (sharpBmp != 0) NativeMethods.DeleteObject(sharpBmp);
-            if (sharpDc != 0) NativeMethods.DeleteDC(sharpDc);
             if (blurDc != 0 && blurOld != 0) NativeMethods.SelectObject(blurDc, blurOld);
             if (blurBmp != 0) NativeMethods.DeleteObject(blurBmp);
             if (blurDc != 0) NativeMethods.DeleteDC(blurDc);
@@ -1135,6 +1102,71 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
         return true;
     }
 
+    /// <summary>
+    /// 1/2 スケール（最大 1920x1080）へ縮小した 32bpp DIB 上で 3-pass 分離型ガウス近似ぼかしを施し、
+    /// HighQualityBicubic で元の解像度へ滑らかに描き戻す（従来の 1/14 縮小によるモザイク感を解消）。
+    /// </summary>
+    internal static unsafe void ApplySmoothBlur(nint sdc, nint srcDc, nint dstDc, int w, int h)
+    {
+        if (sdc == 0 || srcDc == 0 || dstDc == 0 || w <= 0 || h <= 0) return;
+
+        var bw = Math.Clamp((w + 1) / 2, 1, 1920);
+        var bh = Math.Clamp((h + 1) / 2, 1, 1080);
+        var radius = WallpaperBlur.RecommendedRadius(bw, bh);
+
+        nint workDc = 0, workBmp = 0, workOld = 0, workBits = 0;
+        nint g = 0, img = 0;
+        try
+        {
+            if (!AllocDib(sdc, bw, bh, out workDc, out workBmp, out workOld, out workBits))
+            {
+                NativeMethods.BitBlt(dstDc, 0, 0, w, h, srcDc, 0, 0, NativeMethods.SRCCOPY);
+                return;
+            }
+
+            // 1. 2:1 縮小（GDI HALFTONE でソースのアルファバイト値に依存せず綺麗にエリア平均縮小）
+            if (!HalftoneStretch(workDc, bw, bh, srcDc, w, h))
+            {
+                NativeMethods.BitBlt(dstDc, 0, 0, w, h, srcDc, 0, 0, NativeMethods.SRCCOPY);
+                return;
+            }
+            NativeMethods.GdiFlush();
+
+            // 2. 3-pass 分離型ボックスブラー（≒ 滑らかなガウスぼかし）＋出力アルファを 255 に確定
+            var pixels = new Span<byte>((void*)workBits, checked(bw * bh * 4));
+            WallpaperBlur.GaussianBlurBgra32(pixels, bw, bh, radius);
+
+            // 3. HighQualityBicubic で元解像度へ拡大描画（32BPP_RGB により radius=0 等でもアルファ値に依存しない）
+            var upscaled = false;
+            if (NativeMethods.GdipCreateBitmapFromScan0(bw, bh, bw * 4, NativeMethods.PIXEL_FORMAT_32BPP_RGB, workBits, out img) == 0 && img != 0 &&
+                NativeMethods.GdipCreateFromHDC(dstDc, out g) == 0 && g != 0)
+            {
+                NativeMethods.GdipSetCompositingMode(g, 1); // SourceCopy
+                NativeMethods.GdipSetInterpolationMode(g, NativeMethods.INTERPOLATION_HIGH_QUALITY_BICUBIC);
+                NativeMethods.GdipSetPixelOffsetMode(g, 4); // Half
+                if (NativeMethods.GdipDrawImageRectI(g, img, 0, 0, w, h) == 0)
+                {
+                    NativeMethods.GdipFlush(g, NativeMethods.FlushIntentionSync);
+                    upscaled = true;
+                }
+            }
+            if (g != 0) { NativeMethods.GdipDeleteGraphics(g); g = 0; }
+            if (img != 0) { NativeMethods.GdipDisposeImage(img); img = 0; }
+            if (!upscaled)
+            {
+                HalftoneStretch(dstDc, w, h, workDc, bw, bh);
+            }
+        }
+        finally
+        {
+            if (g != 0) NativeMethods.GdipDeleteGraphics(g);
+            if (img != 0) NativeMethods.GdipDisposeImage(img);
+            if (workDc != 0 && workOld != 0) NativeMethods.SelectObject(workDc, workOld);
+            if (workBmp != 0) NativeMethods.DeleteObject(workBmp);
+            if (workDc != 0) NativeMethods.DeleteDC(workDc);
+        }
+    }
+
     private static bool HalftoneStretch(nint dstDc, int dw, int dh, nint srcDc, int sw, int sh)
     {
         NativeMethods.SetStretchBltMode(dstDc, NativeMethods.HALFTONE);
@@ -1161,6 +1193,129 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
         {
             _gdipStarted = false;
             NativeMethods.GdiplusShutdown(_gdipToken);
+        }
+    }
+}
+
+/// <summary>
+/// 32bpp BGRA ピクセル配列に対する滑らかな 3-pass 分離型ガウス近似ぼかし（OS 非依存・単体テスト可能）。
+/// </summary>
+public static class WallpaperBlur
+{
+    public static int RecommendedRadius(int width, int height)
+    {
+        var minDim = Math.Min(width, height);
+        if (minDim <= 1) return 0;
+        return Math.Clamp((int)Math.Round(minDim * 0.015), 4, 14);
+    }
+
+    /// <summary>
+    /// 3-pass の水平＋垂直スライディングウィンドウ・ボックスブラーを in-place で適用する。
+    /// 端ピクセル複製（クランプ）で外縁の黒ずみを防ぎ、出力アルファは 255（不透明）へ揃える。
+    /// </summary>
+    public static void GaussianBlurBgra32(Span<byte> bgra, int width, int height, int radius, int passes = 3)
+    {
+        if (width <= 0 || height <= 0 || radius <= 0 || passes <= 0) return;
+        var byteLen = checked(width * height * 4);
+        if (bgra.Length < byteLen) return;
+        if (width == 1 && height == 1)
+        {
+            bgra[3] = 255;
+            return;
+        }
+
+        var temp = new byte[byteLen];
+        var rx = width > 1 ? Math.Min(radius, width - 1) : 0;
+        var ry = height > 1 ? Math.Min(radius, height - 1) : 0;
+        var divX = rx * 2 + 1;
+        var halfX = divX / 2;
+        var divY = ry * 2 + 1;
+        var halfY = divY / 2;
+        var stride = width * 4;
+
+        for (var pass = 0; pass < passes; pass++)
+        {
+            // 1. 水平パス: bgra -> temp
+            if (rx > 0)
+            {
+                for (var y = 0; y < height; y++)
+                {
+                    var row = y * stride;
+                    int sumB = bgra[row] * (rx + 1);
+                    int sumG = bgra[row + 1] * (rx + 1);
+                    int sumR = bgra[row + 2] * (rx + 1);
+                    for (var k = 1; k <= rx; k++)
+                    {
+                        var sx = Math.Min(k, width - 1);
+                        var idx = row + sx * 4;
+                        sumB += bgra[idx];
+                        sumG += bgra[idx + 1];
+                        sumR += bgra[idx + 2];
+                    }
+
+                    for (var x = 0; x < width; x++)
+                    {
+                        var dst = row + x * 4;
+                        temp[dst] = (byte)((sumB + halfX) / divX);
+                        temp[dst + 1] = (byte)((sumG + halfX) / divX);
+                        temp[dst + 2] = (byte)((sumR + halfX) / divX);
+                        temp[dst + 3] = 255;
+
+                        var addX = Math.Min(x + rx + 1, width - 1);
+                        var remX = Math.Max(x - rx, 0);
+                        var addIdx = row + addX * 4;
+                        var remIdx = row + remX * 4;
+                        sumB += bgra[addIdx] - bgra[remIdx];
+                        sumG += bgra[addIdx + 1] - bgra[remIdx + 1];
+                        sumR += bgra[addIdx + 2] - bgra[remIdx + 2];
+                    }
+                }
+            }
+            else
+            {
+                bgra[..byteLen].CopyTo(temp);
+            }
+
+            // 2. 垂直パス: temp -> bgra
+            if (ry > 0)
+            {
+                for (var x = 0; x < width; x++)
+                {
+                    var col = x * 4;
+                    int sumB = temp[col] * (ry + 1);
+                    int sumG = temp[col + 1] * (ry + 1);
+                    int sumR = temp[col + 2] * (ry + 1);
+                    for (var k = 1; k <= ry; k++)
+                    {
+                        var sy = Math.Min(k, height - 1);
+                        var idx = sy * stride + col;
+                        sumB += temp[idx];
+                        sumG += temp[idx + 1];
+                        sumR += temp[idx + 2];
+                    }
+
+                    for (var y = 0; y < height; y++)
+                    {
+                        var dst = y * stride + col;
+                        bgra[dst] = (byte)((sumB + halfY) / divY);
+                        bgra[dst + 1] = (byte)((sumG + halfY) / divY);
+                        bgra[dst + 2] = (byte)((sumR + halfY) / divY);
+                        bgra[dst + 3] = 255;
+
+                        var addY = Math.Min(y + ry + 1, height - 1);
+                        var remY = Math.Max(y - ry, 0);
+                        var addIdx = addY * stride + col;
+                        var remIdx = remY * stride + col;
+                        sumB += temp[addIdx] - temp[remIdx];
+                        sumG += temp[addIdx + 1] - temp[remIdx + 1];
+                        sumR += temp[addIdx + 2] - temp[remIdx + 2];
+                    }
+                }
+            }
+            else
+            {
+                temp.AsSpan(0, byteLen).CopyTo(bgra);
+            }
         }
     }
 }

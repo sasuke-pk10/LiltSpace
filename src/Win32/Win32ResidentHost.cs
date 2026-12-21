@@ -154,7 +154,9 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public Action<int>? OnHotkey { get; set; }
     public Action? OnDisplayChange { get; set; }
     public Action? OnPowerResume { get; set; }
-    public Action? OnEndSession { get; set; }
+    public Action? OnQueryAppUpdateEndSession { get; set; }
+    public Action? OnEndSessionCanceled { get; set; }
+    public Action<bool>? OnEndSession { get; set; }
     public Action<long, long>? OnForegroundChanged { get; set; }
     public Action<long, long>? OnWindowMinimized { get; set; }
     public Action<long, long>? OnWindowRestored { get; set; }
@@ -169,7 +171,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public Action? OnRestoreAll { get; set; }
     public Action? OnCheckUpdates { get; set; }
     public Action? OnApplyUpdate { get; set; }
-    public Action? OnQuitRequested { get; set; }
+    public Action<bool>? OnQuitRequested { get; set; }
 
     public Win32ResidentHost(
         string initialThemeId = ThemeCatalog.DefaultThemeId,
@@ -1189,7 +1191,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             case CmdRestoreAll: OnRestoreAll?.Invoke(); break;
             case CmdApplyUpdate: OnApplyUpdate?.Invoke(); break;
             case CmdCheckUpdates: OnCheckUpdates?.Invoke(); break;
-            case CmdQuit: OnQuitRequested?.Invoke(); break;
+            case CmdQuit: OnQuitRequested?.Invoke(true); break;
         }
     }
 
@@ -1280,8 +1282,12 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
             if (msg == NativeMethods.WM_QUERYENDSESSION)
             {
-                try { OnEndSession?.Invoke(); } catch { }
-                NativeMethods.PostQuitMessage(0);
+                var isAppUpdate = ((ulong)lParam & NativeMethods.ENDSESSION_CLOSEAPP) != 0;
+                if (isAppUpdate)
+                {
+                    // Store / Restart Manager からの事前問い合わせ: 非破壊でスペース記憶だけ保存し、終了確定は WM_ENDSESSION で行う
+                    try { OnQueryAppUpdateEndSession?.Invoke(); } catch { }
+                }
                 return 1;
             }
 
@@ -1289,15 +1295,21 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             {
                 if (wParam != 0)
                 {
-                    try { OnEndSession?.Invoke(); } catch { }
+                    _quitRequested = true;
+                    var isAppUpdate = ((ulong)lParam & NativeMethods.ENDSESSION_CLOSEAPP) != 0;
+                    try { OnEndSession?.Invoke(isAppUpdate); } catch { }
                     NativeMethods.PostQuitMessage(0);
+                }
+                else
+                {
+                    try { OnEndSessionCanceled?.Invoke(); } catch { }
                 }
                 return 0;
             }
 
             if (msg == NativeMethods.WM_SHUTDOWN_SIGNAL)
             {
-                OnQuitRequested?.Invoke();
+                OnQuitRequested?.Invoke(true);
                 return 0;
             }
 
@@ -1313,7 +1325,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
                 if (!_quitRequested)
                 {
                     _quitRequested = true;
-                    try { OnQuitRequested?.Invoke(); } catch { }
+                    try { OnQuitRequested?.Invoke(false); } catch { }
                 }
                 CleanupWindowResources();
                 NativeMethods.DestroyWindow(hwnd);

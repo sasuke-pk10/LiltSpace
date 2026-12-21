@@ -118,6 +118,12 @@ public static unsafe class NativeMethods
     public const uint WM_CAPTURECHANGED = 0x0215;
     public const uint WM_POWERBROADCAST = 0x0218;
     public const uint WM_MOUSELEAVE = 0x02A3;
+    public const uint ENDSESSION_CLOSEAPP = 0x00000001;
+    public const uint ENDSESSION_LOGOFF = 0x80000000;
+    public const uint RESTART_NO_CRASH = 0x00000001;
+    public const uint RESTART_NO_HANG = 0x00000002;
+    public const uint RESTART_NO_PATCH = 0x00000004;
+    public const uint RESTART_NO_REBOOT = 0x00000008;
     public const uint PBT_APMRESUMESUSPEND = 0x0007;
     public const uint PBT_APMRESUMEAUTOMATIC = 0x0012;
     public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
