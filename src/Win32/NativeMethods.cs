@@ -116,7 +116,19 @@ public static unsafe class NativeMethods
     public const uint WM_LBUTTONUP = 0x0202;
     public const uint WM_RBUTTONUP = 0x0205;
     public const uint WM_CAPTURECHANGED = 0x0215;
+    public const uint WM_POWERBROADCAST = 0x0218;
     public const uint WM_MOUSELEAVE = 0x02A3;
+    public const uint ENDSESSION_CLOSEAPP = 0x00000001;
+    public const uint ENDSESSION_LOGOFF = 0x80000000;
+    public const uint RESTART_NO_CRASH = 0x00000001;
+    public const uint RESTART_NO_HANG = 0x00000002;
+    public const uint RESTART_NO_PATCH = 0x00000004;
+    public const uint RESTART_NO_REBOOT = 0x00000008;
+    public const uint PBT_APMRESUMESUSPEND = 0x0007;
+    public const uint PBT_APMRESUMEAUTOMATIC = 0x0012;
+    public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
+    public const uint SPI_GETDESKWALLPAPER = 0x0073;
+    public const int COLOR_DESKTOP = 1;
     public const uint WM_HOTKEY = 0x0312;
     public const uint WM_USER = 0x0400;
     public const uint WM_APP = 0x8000;
@@ -181,6 +193,7 @@ public static unsafe class NativeMethods
     public const int COLORONCOLOR = 3;
     public const int INTERPOLATION_HIGH_QUALITY_BICUBIC = 7;
     public const int PIXEL_FORMAT_32BPP_RGB = 0x00022009;
+    public const int PIXEL_FORMAT_32BPP_ARGB = 0x0026200A;
     public const int PIXEL_FORMAT_32BPP_PARGB = 0x000E200B;
     public const uint PW_RENDERFULLCONTENT = 0x00000002;
     public const int MDT_EFFECTIVE_DPI = 0;
@@ -479,6 +492,10 @@ public static unsafe class NativeMethods
     [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(nint hwnd, uint dwAffinity);
     [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(nint hwnd, nint hdcDst, ref POINT pptDst, ref SIZE psize, nint hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(nint value);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool SystemParametersInfoW(uint uiAction, uint uiParam, char* pvParam, uint fWinIni);
+    [DllImport("user32.dll")] public static extern uint GetSysColor(int nIndex);
+    [DllImport("user32.dll")] public static extern nint RegisterSuspendResumeNotification(nint hRecipient, uint flags);
+    [DllImport("user32.dll")] public static extern bool UnregisterSuspendResumeNotification(nint handle);
 
     // --- kernel32.dll ---
     [DllImport("kernel32.dll")] public static extern nint GetCurrentProcess();
@@ -610,9 +627,13 @@ public static unsafe class NativeMethods
     }
 
     // --- advapi32.dll ---
+    // Windows 64bit では事前定義 HKEY は 32bit 符号付き値を符号拡張した 0xFFFFFFFF80000001
+    public static readonly nint HKEY_CURRENT_USER = new(unchecked((int)0x80000001));
+    public const uint RRF_RT_REG_SZ = 0x00000002;
     [DllImport("advapi32.dll")] public static extern bool OpenProcessToken(nint processHandle, uint desiredAccess, out nint tokenHandle);
     [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(nint tokenHandle, int tokenInformationClass, out uint tokenInformation, uint tokenInformationLength, out uint returnLength);
     [DllImport("advapi32.dll")] public static extern bool GetTokenInformation(nint tokenHandle, int tokenInformationClass, out TOKEN_STATISTICS tokenInformation, uint tokenInformationLength, out uint returnLength);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode)] public static extern int RegGetValueW(nint hkey, string? lpSubKey, string? lpValue, uint dwFlags, out uint pdwType, char* pvData, ref uint pcbData);
 
     // --- dwmapi.dll ---
     [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(nint hwnd, uint dwAttribute, out uint pvAttribute, uint cbAttribute);
@@ -669,6 +690,9 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdiplusStartup(out nuint token, ref GdiplusStartupInput input, nint output);
     [DllImport("gdiplus.dll")] public static extern void GdiplusShutdown(nuint token);
     [DllImport("gdiplus.dll")] public static extern int GdipCreateFromHDC(nint hdc, out nint graphics);
+    [DllImport("gdiplus.dll", CharSet = CharSet.Unicode)] public static extern int GdipLoadImageFromFile(string filename, out nint image);
+    [DllImport("gdiplus.dll")] public static extern int GdipGetImageWidth(nint image, out uint width);
+    [DllImport("gdiplus.dll")] public static extern int GdipGetImageHeight(nint image, out uint height);
     [DllImport("gdiplus.dll")] public static extern int GdipCreateBitmapFromScan0(int width, int height, int stride, int format, nint scan0, out nint bitmap);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawImageRectI(nint graphics, nint image, int x, int y, int width, int height);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawImageRect(nint graphics, nint image, float x, float y, float width, float height);

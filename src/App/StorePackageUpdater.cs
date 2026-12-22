@@ -15,6 +15,8 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
         "この LiltSpace は Microsoft Store から入手した版ではないため、Store の更新は確認できません。最新版は Microsoft Store から入手できます。";
 
     private static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan DownloadTimeout = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan FastDownloadWait = TimeSpan.FromSeconds(10);
 
     /// <summary>
     /// Store は 30 分に 1 回までしか実際に確かめず、それより早い問い合わせには前回の結果を返す。
@@ -31,6 +33,10 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
     private readonly CancellationTokenSource _disposeCts = new();
     private StoreContext? _context;
     private IReadOnlyList<StorePackageUpdate>? _pending;
+    private CancellationTokenSource? _bgDownloadCts;
+    private Task<StorePackageUpdateResult>? _bgDownloadTask;
+    private bool _bgDownloadCompleted;
+    private string? _bgDownloadedKey;
     private int _checkInFlight;
     private int _installInFlight;
     private volatile bool _disposed;
@@ -93,7 +99,12 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
         if (_fromStore && WasInstalledWithin(StoreRecheckWindow))
         {
             _log?.Info("Store 更新の確認: インストール（更新）から 30 分たっていないため、問い合わせずに最新とみなします");
-            lock (_gate) _pending = null;
+            lock (_gate)
+            {
+                _pending = null;
+                _bgDownloadCompleted = false;
+                _bgDownloadedKey = null;
+            }
             return new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, _currentVersion);
         }
 
@@ -119,24 +130,186 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
 
         if (updates.Count == 0)
         {
-            lock (_gate) _pending = null;
+            lock (_gate)
+            {
+                _pending = null;
+                _bgDownloadCompleted = false;
+                _bgDownloadedKey = null;
+            }
             return new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, _currentVersion);
         }
 
-        // 一覧の Package は届く新しい版ではなく、いま入っている版を指す。新しい版の番号はこの API からは分からない。
-        // 一覧は Store から受け取ったまま渡す（.NET のリストに詰め替えると、トリム後に安全でない変換経路を通る）
-        lock (_gate) _pending = updates;
+        var updatesKey = BuildUpdatesKey(updates);
+        // 進行中の裏ダウンロードがあれば重複起動せず状態を返す
+        Task<StorePackageUpdateResult>? inflightDl;
+        bool alreadyDownloadedSame;
+        lock (_gate)
+        {
+            inflightDl = _bgDownloadTask;
+            alreadyDownloadedSame = _bgDownloadCompleted && string.Equals(_bgDownloadedKey, updatesKey, StringComparison.Ordinal);
+            _pending = updates;
+            if (!alreadyDownloadedSame)
+            {
+                _bgDownloadCompleted = false;
+                _bgDownloadedKey = null;
+            }
+        }
+        if (inflightDl is not null && !inflightDl.IsCompleted)
+        {
+            _log?.Info("Store 更新の裏ダウンロードが継続中のため、新たなダウンロードは重ねずに通知します");
+            return new UpdateCheckOutcome(UpdateCheckStatus.ReadyToInstall, _currentVersion, DownloadPending: true);
+        }
+        if (alreadyDownloadedSame)
+        {
+            return new UpdateCheckOutcome(UpdateCheckStatus.ReadyToInstall, _currentVersion, DownloadPending: false);
+        }
+
         _log?.Info($"Store 更新があります ({updates.Count} 件)");
         if (await OnUiAsync(c => Task.FromResult(c.CanSilentlyDownloadStorePackageUpdates), cts.Token).ConfigureAwait(false))
         {
-            var result = await OnUiAsync(c => c.TrySilentDownloadStorePackageUpdatesAsync(updates).AsTask(_disposeCts.Token), _disposeCts.Token).ConfigureAwait(false);
-            if (result.OverallState == StorePackageUpdateState.Completed)
+            var dlCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token);
+            dlCts.CancelAfter(DownloadTimeout);
+            // detachOnCancel: false により、キャンセル時も WinRT 操作自体の終了を待機できる
+            var downloadTask = OnUiAsync(c => c.TrySilentDownloadStorePackageUpdatesAsync(updates).AsTask(dlCts.Token), dlCts.Token, detachOnCancel: false);
+            lock (_gate)
             {
-                return new UpdateCheckOutcome(UpdateCheckStatus.ReadyToInstall, _currentVersion);
+                _bgDownloadCts = dlCts;
+                _bgDownloadTask = downloadTask;
             }
-            _log?.Info($"Store 更新を裏でダウンロードできませんでした ({result.OverallState})。適用時にダウンロードします");
+
+            Task finished;
+            using (var waitCts = CancellationTokenSource.CreateLinkedTokenSource(_disposeCts.Token))
+            {
+                var delayTask = Task.Delay(FastDownloadWait, waitCts.Token);
+                finished = await Task.WhenAny(downloadTask, delayTask).ConfigureAwait(false);
+                if (finished == downloadTask) waitCts.Cancel();
+            }
+
+            if (_disposeCts.IsCancellationRequested)
+            {
+                _ = ObserveBackgroundDownloadAsync(downloadTask, dlCts, updatesKey);
+                _disposeCts.Token.ThrowIfCancellationRequested();
+            }
+
+            if (finished == downloadTask)
+            {
+                try
+                {
+                    var result = await downloadTask.ConfigureAwait(false);
+                    if (result.OverallState == StorePackageUpdateState.Completed)
+                    {
+                        lock (_gate)
+                        {
+                            _bgDownloadCompleted = true;
+                            _bgDownloadedKey = updatesKey;
+                        }
+                        _log?.Info("Store 更新の裏ダウンロードが完了しました");
+                        return new UpdateCheckOutcome(UpdateCheckStatus.ReadyToInstall, _currentVersion);
+                    }
+                    _log?.Info($"Store 更新を裏でダウンロードできませんでした ({result.OverallState})。適用時にダウンロードします");
+                }
+                catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (OperationCanceledException)
+                {
+                    _log?.Info("Store 更新の裏ダウンロードがタイムアウトしました。適用時にダウンロードします");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _log?.Warn($"Store 更新の裏ダウンロードで例外が発生しました: {Describe(ex)}");
+                }
+                finally
+                {
+                    ClearBackgroundDownload(downloadTask, dlCts);
+                }
+            }
+            else
+            {
+                // 裏ダウンロードに 10 秒以上かかる場合は先に通知してボタンを出し、ダウンロードはタイムアウト付きで裏継続する
+                _log?.Info("Store 更新の裏ダウンロードを継続しつつ、更新ありを先に通知します");
+                _ = ObserveBackgroundDownloadAsync(downloadTask, dlCts, updatesKey);
+            }
         }
         return new UpdateCheckOutcome(UpdateCheckStatus.ReadyToInstall, _currentVersion, DownloadPending: true);
+    }
+
+    private static string BuildUpdatesKey(IReadOnlyList<StorePackageUpdate> updates)
+    {
+        try
+        {
+            return string.Join("|", updates.Select(u => $"{u.Package.Id.FullName}:{u.Mandatory}"));
+        }
+        catch
+        {
+            return $"count:{updates.Count}";
+        }
+    }
+
+    private void ClearBackgroundDownload(Task<StorePackageUpdateResult> task, CancellationTokenSource dlCts)
+    {
+        lock (_gate)
+        {
+            if (ReferenceEquals(_bgDownloadTask, task))
+            {
+                _bgDownloadTask = null;
+                _bgDownloadCts = null;
+            }
+        }
+        try { dlCts.Dispose(); } catch { }
+    }
+
+    private async Task ObserveBackgroundDownloadAsync(Task<StorePackageUpdateResult> downloadTask, CancellationTokenSource dlCts, string updatesKey)
+    {
+        try
+        {
+            var result = await downloadTask.ConfigureAwait(false);
+            if (result.OverallState == StorePackageUpdateState.Completed)
+            {
+                lock (_gate)
+                {
+                    _bgDownloadCompleted = true;
+                    _bgDownloadedKey = updatesKey;
+                }
+            }
+            _log?.Info($"継続中の Store 裏ダウンロードが完了しました: {result.OverallState}");
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_disposed) _log?.Info("継続中の Store 裏ダウンロードが中断またはタイムアウトしました");
+        }
+        catch (Exception ex)
+        {
+            _log?.Warn($"継続中の Store 裏ダウンロードで例外が発生しました: {Describe(ex)}");
+        }
+        finally
+        {
+            ClearBackgroundDownload(downloadTask, dlCts);
+        }
+    }
+
+    private async Task WaitOrCancelBackgroundDownloadAsync(CancellationToken ct)
+    {
+        Task<StorePackageUpdateResult>? task;
+        CancellationTokenSource? dlCts;
+        lock (_gate)
+        {
+            task = _bgDownloadTask;
+            dlCts = _bgDownloadCts;
+        }
+        if (task is null || task.IsCompleted) return;
+        _log?.Info("適用開始前に進行中の Store 裏ダウンロードを終了待機します");
+        try { dlCts?.Cancel(); } catch { }
+        try
+        {
+            await task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch { }
     }
 
     public (bool Ok, string? InstallerPath, string? Error) PrepareInstallerForExit() =>
@@ -177,6 +350,8 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
     private async Task<UpdateInstallOutcome> InstallCoreAsync()
     {
         var ct = _disposeCts.Token;
+        // 同一 StoreContext での競合を避けるため、裏継続中のダウンロードを先に止める
+        await WaitOrCancelBackgroundDownloadAsync(ct).ConfigureAwait(false);
         IReadOnlyList<StorePackageUpdate>? updates;
         lock (_gate) updates = _pending;
         if (updates is null || updates.Count == 0)
@@ -207,6 +382,14 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
             result = await OnUiAsync(c => c.RequestDownloadAndInstallStorePackageUpdatesAsync(updates).AsTask(), ct).ConfigureAwait(false);
         }
 
+        if (result.OverallState != StorePackageUpdateState.Completed)
+        {
+            lock (_gate)
+            {
+                _bgDownloadCompleted = false;
+                _bgDownloadedKey = null;
+            }
+        }
         _log?.Info($"Store 更新の適用結果: {result.OverallState}");
         return result.OverallState switch
         {
@@ -220,7 +403,7 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
     }
 
     /// <summary>StoreContext の操作を UI スレッドで始め、終わるのを裏で待つ。</summary>
-    private async Task<T> OnUiAsync<T>(Func<StoreContext, Task<T>> start, CancellationToken ct)
+    private async Task<T> OnUiAsync<T>(Func<StoreContext, Task<T>> start, CancellationToken ct, bool detachOnCancel = true)
     {
         var started = new TaskCompletionSource<Task<T>>(TaskCreationOptions.RunContinuationsAsynchronously);
         using (ct.Register(() => started.TrySetCanceled(ct)))
@@ -228,12 +411,33 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
             _postToUi(() =>
             {
                 if (started.Task.IsCompleted) return;
-                try { started.TrySetResult(start(Context())); }
+                try
+                {
+                    var op = start(Context());
+                    if (!started.TrySetResult(op)) ObserveFault(op);
+                }
                 catch (Exception ex) { started.TrySetException(ex); }
             });
             var operation = await started.Task.ConfigureAwait(false);
-            return await operation.WaitAsync(ct).ConfigureAwait(false);
+            if (!detachOnCancel)
+            {
+                return await operation.ConfigureAwait(false);
+            }
+            try
+            {
+                return await operation.WaitAsync(ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                ObserveFault(operation);
+                throw;
+            }
         }
+    }
+
+    private static void ObserveFault(Task task)
+    {
+        _ = task.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
     }
 
     /// <summary>UI スレッドで 1 度だけ作り、親ウィンドウを設定して使い回す。</summary>
@@ -290,5 +494,8 @@ public sealed class StorePackageUpdater : IAppUpdateChannel, IDisposable
         if (_disposed) return;
         _disposed = true;
         try { _disposeCts.Cancel(); } catch { }
+        CancellationTokenSource? dlCts;
+        lock (_gate) dlCts = _bgDownloadCts;
+        try { dlCts?.Cancel(); } catch { }
     }
 }

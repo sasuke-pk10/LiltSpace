@@ -12,13 +12,21 @@ public sealed class SessionLayoutStore(string path)
 {
     public string FilePath => path;
 
-    public bool SaveTopologies(IReadOnlyList<TopologySnapshot> topologies, int sessionId, string? logonLuid = null) =>
+    public bool SaveTopologies(
+        IReadOnlyList<TopologySnapshot> topologies,
+        int sessionId,
+        string? logonLuid = null,
+        string? appVersion = null,
+        bool cleanExit = false) =>
         Save(new SessionLayoutDto
         {
             Version = SessionLayoutDto.CurrentVersion,
             SessionId = sessionId,
             LogonLuid = logonLuid,
             SavedAtUtc = DateTimeOffset.UtcNow.ToString("O"),
+            AppVersion = appVersion,
+            CleanExit = cleanExit,
+            WatchdogRecovered = false,
             Topologies = topologies.Select(ToDto).ToList(),
         });
 
@@ -54,37 +62,95 @@ public sealed class SessionLayoutStore(string path)
         }
     }
 
-    public SessionLayoutDto? Load(int expectedSessionId, string? expectedLogonLuid = null)
+    public SessionLayoutDto? Load(int expectedSessionId, string? expectedLogonLuid = null) =>
+        LoadDetailed(expectedSessionId, expectedLogonLuid).Dto;
+
+    public (SessionLayoutDto? Dto, string Reason) LoadDetailed(int expectedSessionId, string? expectedLogonLuid = null)
     {
         if (!File.Exists(path))
         {
-            return null;
+            return (null, "not_found");
         }
         try
         {
             var raw = File.ReadAllText(path);
             var dto = JsonSerializer.Deserialize(raw, CoreJsonContext.Default.SessionLayoutDto);
-            if (dto is null || dto.SessionId != expectedSessionId)
+            if (dto is null)
             {
-                return null;
+                return (null, "null_dto");
+            }
+            if (dto.SessionId != expectedSessionId)
+            {
+                return (null, $"session_mismatch(saved={dto.SessionId}, current={expectedSessionId})");
             }
             if ((dto.Topologies?.Count ?? 0) == 0 && (dto.Monitors?.Count ?? 0) == 0)
             {
-                return null;
+                return (null, "empty");
             }
             if (!string.IsNullOrEmpty(expectedLogonLuid))
             {
                 if (string.IsNullOrEmpty(dto.LogonLuid) || !string.Equals(dto.LogonLuid, expectedLogonLuid, StringComparison.OrdinalIgnoreCase))
                 {
-                    return null;
+                    return (null, "luid_mismatch");
                 }
             }
-            return dto;
+            return (dto, "ok");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            return null;
+            return (null, $"error({ex.GetType().Name})");
         }
+    }
+
+    /// <summary>
+    /// 起動時リカバリ（ジャーナル復元）が動いた際に、保存済みレイアウト記憶を残すべきかを判定する。
+    /// 正常終了・更新終了マーク付き、または別バージョンからのアップデート起動であれば、
+    /// Store の強制終了や一部ウィンドウの復元残留で記憶を消さずに引き継ぐ。
+    /// </summary>
+    public bool HasCleanExitMarker(int expectedSessionId, string? expectedLogonLuid = null)
+    {
+        var (dto, _) = LoadDetailed(expectedSessionId, expectedLogonLuid);
+        return dto is { CleanExit: true };
+    }
+
+    public bool HasWatchdogRecoveredMarker(int expectedSessionId, string? expectedLogonLuid = null)
+    {
+        var (dto, _) = LoadDetailed(expectedSessionId, expectedLogonLuid);
+        return dto is { WatchdogRecovered: true };
+    }
+
+    /// <summary>
+    /// 監視プロセス（--watchdog）が親の異常終了を検知した際に、ファイルを即削除せず
+    /// 「監視プロセス復旧済み」フラグだけを立てる。更新起動か同一バージョン異常終了かの最終判定は次回本体起動時に行う。
+    /// </summary>
+    public bool MarkWatchdogRecovered(int expectedSessionId, string? expectedLogonLuid = null)
+    {
+        var (dto, _) = LoadDetailed(expectedSessionId, expectedLogonLuid);
+        if (dto is null || dto.CleanExit) return false;
+        if (dto.WatchdogRecovered) return true;
+        dto.WatchdogRecovered = true;
+        return Save(dto);
+    }
+
+    public bool ShouldPreserveAcrossRecovery(
+        int expectedSessionId,
+        string? expectedLogonLuid,
+        string? currentAppVersion,
+        bool isPackaged)
+    {
+        var (dto, _) = LoadDetailed(expectedSessionId, expectedLogonLuid);
+        if (dto is null) return false;
+        if (dto.CleanExit) return true;
+        if (!string.IsNullOrWhiteSpace(currentAppVersion))
+        {
+            var hasSavedVersion = !string.IsNullOrWhiteSpace(dto.AppVersion);
+            if ((hasSavedVersion || isPackaged) &&
+                !string.Equals(dto.AppVersion?.Trim(), currentAppVersion.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     public void Clear()

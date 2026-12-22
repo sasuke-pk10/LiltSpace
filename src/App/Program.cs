@@ -153,6 +153,11 @@ public static class Program
                 return 0;
             }
 
+            const uint updateOnlyRestart = NativeMethods.RESTART_NO_CRASH | NativeMethods.RESTART_NO_HANG | NativeMethods.RESTART_NO_REBOOT;
+            var isPackaged = PackageIdentity.IsPackaged;
+            var sessionLayout = new SessionLayoutStore(AppPaths.SessionLayoutPath);
+            var watchdogRecovered = sessionLayout.HasWatchdogRecoveredMarker(sessionId, logonLuid);
+
             // 前回異常終了による取り残しウィンドウをまず安全に復元
             var bootRecovery = CrashRecovery.RestoreFromJournalDetailed(defaultJournalPath, log);
             if (bootRecovery.Status == JournalStatus.Unreadable)
@@ -170,12 +175,24 @@ public static class Program
             }
             else if (bootRecovery.RestoredCount > 0)
             {
-                log.Warn($"起動時に前回異常終了の残留ウィンドウ {bootRecovery.RestoredCount} 件を自動復元しました。");
+                log.Warn($"起動時に前回終了の残留ウィンドウ {bootRecovery.RestoredCount} 件を自動復元しました。");
             }
-            if (bootRecovery.Status == JournalStatus.Corrupted || bootRecovery.RestoredCount > 0 || bootRecovery.RemainingWindows.Count > 0)
+            if (bootRecovery.Status == JournalStatus.Corrupted)
             {
-                // 前回は異常終了だったので、その時点の配置の記憶で窓を振り分け直さない
-                try { new SessionLayoutStore(AppPaths.SessionLayoutPath).Clear(); } catch { }
+                try { sessionLayout.Clear(); } catch { }
+            }
+            else if (bootRecovery.RestoredCount > 0 || bootRecovery.RemainingWindows.Count > 0 || watchdogRecovered)
+            {
+                // 正常終了／更新終了マーク付き、またはバージョン更新起動（Store 強制終了含む）なら記憶を保持する
+                if (sessionLayout.ShouldPreserveAcrossRecovery(sessionId, logonLuid, WindowsInstaller.AppVersion, isPackaged))
+                {
+                    log.Info($"更新または正常終了に伴う再起動と判定したため、保存済みのスペース構成を保持します (watchdog={watchdogRecovered})。");
+                }
+                else
+                {
+                    // 同一バージョンでの異常終了だったので、その時点の配置の記憶で窓を振り分け直さない
+                    try { sessionLayout.Clear(); } catch { }
+                }
             }
 
             // MSI 導入環境なら旧自動起動パス修復・旧更新 MSI キャッシュ掃除を実行
@@ -184,11 +201,9 @@ public static class Program
 
             var loaded = SettingsStore.Load(AppPaths.SettingsPath);
             var journal = new RecoveryJournal(defaultJournalPath);
-            var sessionLayout = new SessionLayoutStore(AppPaths.SessionLayoutPath);
             var manager = new SpaceManager();
             var uiThreadId = Environment.CurrentManagedThreadId;
 
-            var isPackaged = PackageIdentity.IsPackaged;
             var isInstalledInstance = !isPackaged && WindowsInstaller.IsRunningFromInstallDir();
 
             using var host = new Win32ResidentHost(loaded.Settings.Theme, loaded.Settings.HideMode, msg => log.Info(msg));
@@ -229,6 +244,13 @@ public static class Program
             host.SetSettingsIconResolver(WindowsInstaller.GetThemeIconResource);
 
             SpacesController? controller = null;
+            IAppUpdateChannel updateChannel = storeUpdater is not null
+                ? storeUpdater
+                : new GitHubUpdateChannel(
+                    githubUpdater,
+                    isInstalledInstance,
+                    WindowsInstaller.AppVersion,
+                    () => controller?.Settings.EffectiveAutoUpdate.Repo ?? AutoUpdateSettings.DefaultRepo);
             controller = new SpacesController(
                 manager,
                 host,
@@ -245,33 +267,38 @@ public static class Program
                 logonLuid: logonLuid,
                 currentExePath: AppPaths.GetCurrentExePath(),
                 applyThemeIconsHandler: themeId => WindowsInstaller.ApplyThemeIcons(themeId, log),
-                updateChannel: storeUpdater is not null
-                    ? storeUpdater
-                    : new GitHubUpdateChannel(
-                        githubUpdater,
-                        isInstalledInstance,
-                        WindowsInstaller.AppVersion,
-                        () => controller?.Settings.EffectiveAutoUpdate.Repo ?? AutoUpdateSettings.DefaultRepo),
+                updateChannel: updateChannel,
                 initialPendingShow: bootRecovery.RemainingWindows,
                 beforeInPlaceUpdate: () =>
                 {
                     // 監視プロセスは窓を戻し終えてから止める。更新後は Windows に --background で開き直してもらう
                     StopWatchdog();
-                    var hr = NativeMethods.RegisterApplicationRestart("--background", 0);
+                    var hr = NativeMethods.RegisterApplicationRestart("--background", updateOnlyRestart);
                     if (hr == 0) log.Info("更新後に自動で開き直すよう登録しました");
                     else log.Warn($"更新後の自動再起動を登録できませんでした (0x{hr:X8})");
                 },
                 afterInPlaceUpdateReturned: () =>
                 {
-                    try { NativeMethods.UnregisterApplicationRestart(); } catch { }
+                    if (isPackaged)
+                    {
+                        try { NativeMethods.RegisterApplicationRestart("--background", updateOnlyRestart); } catch { }
+                    }
                     watchdog ??= CrashRecovery.SpawnWatchdog(Environment.ProcessId, defaultJournalPath, log);
                 },
-                uptime: () => Stopwatch.GetElapsedTime(startedAt));
+                uptime: () => Stopwatch.GetElapsedTime(startedAt),
+                appVersion: WindowsInstaller.AppVersion);
 
             // ホスト → コントローラーのイベント結線
             host.OnHotkey = controller.HandleHotkey;
             host.OnDisplayChange = controller.HandleDisplayChange;
-            host.OnEndSession = controller.HandleEndSession;
+            host.OnPowerResume = controller.OnPowerResume;
+            host.OnQueryAppUpdateEndSession = controller.PrepareForAppUpdateEndSession;
+            host.OnEndSessionCanceled = controller.HandleEndSessionCanceled;
+            host.OnEndSession = isAppUpdate =>
+            {
+                controller.HandleEndSession(isAppUpdate);
+                if (isAppUpdate) StopWatchdog();
+            };
             host.OnForegroundChanged = controller.OnForegroundChanged;
             host.OnWindowMinimized = controller.OnWindowMinimized;
             host.OnWindowRestored = controller.OnWindowRestored;
@@ -286,8 +313,13 @@ public static class Program
             host.OnRestoreAll = controller.RestoreEverything;
             host.OnCheckUpdates = () => controller.CheckForUpdates(manual: true);
             host.OnApplyUpdate = controller.ApplyUpdateAndRestart;
-            host.OnQuitRequested = () =>
+            host.OnQuitRequested = userInitiated =>
             {
+                // ユーザー明示終了時のみ自動再起動登録を外す（外部 WM_CLOSE や更新適用中は解除しない）
+                if (userInitiated && isPackaged && controller.UpdatePhase != UpdatePhase.Applying)
+                {
+                    try { NativeMethods.UnregisterApplicationRestart(); } catch { }
+                }
                 controller.Shutdown(saveSessionLayout: true);
                 host.RequestQuit();
             };
@@ -302,9 +334,12 @@ public static class Program
             host.SettingsCallbacks.OnOpenSettingsFolder = () => host.OpenFolder(AppPaths.DataDir);
             host.SettingsCallbacks.OnRestartApp = controller.RestartApp;
             host.SettingsCallbacks.OnCheckUpdates = () => controller.CheckForUpdates(manual: true);
-            host.SetAutoUpdateUnavailable(isPackaged || isInstalledInstance ? null : GitHubUpdateChannel.PortableMessage);
+            host.SetAutoUpdateUnavailable(updateChannel.AllowsBackgroundChecks
+                ? null
+                : (isPackaged ? StorePackageUpdater.NotFromStoreMessage : GitHubUpdateChannel.PortableMessage));
             host.SettingsCallbacks.OnApplyUpdate = controller.ApplyUpdateAndRestart;
             host.SettingsCallbacks.OnSetAutoUpdate = controller.SetAutoUpdateEnabled;
+            host.SettingsCallbacks.OnSetAutoUpdateInterval = controller.SetAutoUpdateIntervalHours;
 
             host.OverviewCallbacks.OnSelectSpace = controller.OnOverviewSelectSpace;
             host.OverviewCallbacks.OnOpenSpace = controller.OnOverviewOpenSpace;
@@ -372,6 +407,16 @@ public static class Program
                 }
                 host.StartForegroundWatch();
                 host.StartMouseWatch();
+
+                // MSIX パッケージ版は Microsoft Store のバックグラウンド更新（ENDSESSION_CLOSEAPP）でも更新後に --background で自動再開できるよう登録する
+                if (isPackaged)
+                {
+                    var restartHr = NativeMethods.RegisterApplicationRestart("--background", updateOnlyRestart);
+                    if (restartHr != 0)
+                    {
+                        log.Warn($"更新時の自動再起動を登録できませんでした (0x{restartHr:X8})");
+                    }
+                }
 
                 if (!isBackground || forceShowSettings)
                 {

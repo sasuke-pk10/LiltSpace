@@ -77,6 +77,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     private readonly string _className;
 
     private nint _hwnd;
+    private nint _suspendResumeHandle;
     private bool _classRegistered;
     private uint _taskbarCreatedMsg;
     private nint _customHicon;
@@ -152,7 +153,10 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
     public Action<int>? OnHotkey { get; set; }
     public Action? OnDisplayChange { get; set; }
-    public Action? OnEndSession { get; set; }
+    public Action? OnPowerResume { get; set; }
+    public Action? OnQueryAppUpdateEndSession { get; set; }
+    public Action? OnEndSessionCanceled { get; set; }
+    public Action<bool>? OnEndSession { get; set; }
     public Action<long, long>? OnForegroundChanged { get; set; }
     public Action<long, long>? OnWindowMinimized { get; set; }
     public Action<long, long>? OnWindowRestored { get; set; }
@@ -167,7 +171,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public Action? OnRestoreAll { get; set; }
     public Action? OnCheckUpdates { get; set; }
     public Action? OnApplyUpdate { get; set; }
-    public Action? OnQuitRequested { get; set; }
+    public Action<bool>? OnQuitRequested { get; set; }
 
     public Win32ResidentHost(
         string initialThemeId = ThemeCatalog.DefaultThemeId,
@@ -234,6 +238,12 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         {
             throw new InvalidOperationException("Win32 ホストウィンドウの作成に失敗しました。");
         }
+        try
+        {
+            // Modern Standby (S0 Low Power Idle) 環境でも WM_POWERBROADCAST を確実に受け取るため登録する
+            _suspendResumeHandle = NativeMethods.RegisterSuspendResumeNotification(_hwnd, NativeMethods.DEVICE_NOTIFY_WINDOW_HANDLE);
+        }
+        catch { }
     }
 
     public int RunMessageLoop()
@@ -863,7 +873,38 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     {
         if (hwnd <= 0) return;
         var rect = GetWindowRect(hwnd);
-        _snapshotCache.CaptureWindowThumbnail(hwnd, rect);
+        if (_overview.IsVisible)
+        {
+            if (_overview.TryGetFreshBackdropForWindow(hwnd, out var bgDc, out var wa))
+            {
+                _snapshotCache.CaptureWindowThumbnail(hwnd, rect, bgDc, wa);
+                return;
+            }
+            if (!_overview.CanCaptureScreenBehind(hwnd))
+            {
+                _snapshotCache.CaptureWindowThumbnail(hwnd, rect);
+                return;
+            }
+            // 一覧が WDA_EXCLUDEFROMCAPTURE で撮影除外済みなら一覧背後の実画面からクロップ代替できる
+        }
+
+        // 一覧非表示中は PrintWindow が黒フレームを返した場合の代替として実画面クロップを利用する
+        var sdc = NativeMethods.GetDC(0);
+        if (sdc == 0)
+        {
+            _snapshotCache.CaptureWindowThumbnail(hwnd, rect);
+            return;
+        }
+        try
+        {
+            var mon = _monitors.FromWindow(hwnd);
+            var cropWa = mon?.WorkArea ?? new PixelRect(0, 0, 1920, 1080);
+            _snapshotCache.CaptureWindowThumbnail(hwnd, rect, sdc, cropWa, fallbackIsScreenDc: true);
+        }
+        finally
+        {
+            NativeMethods.ReleaseDC(0, sdc);
+        }
     }
 
     public void EnsureWindowPreview(long hwnd)
@@ -952,6 +993,9 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         _updateState = state;
         _settingsWindow.SetUpdateState(state);
     }
+
+    public void SetLastUpdateCheckTime(DateTimeOffset? checkedAt) =>
+        _settingsWindow.SetLastUpdateCheckTime(checkedAt);
 
     /// <summary>Store の確認画面などの親。設定画面が開いていればそれ、なければ常駐用の隠しウィンドウ。</summary>
     /// <summary>常駐用の隠しウィンドウ。アプリの終了まで破棄されない。</summary>
@@ -1147,7 +1191,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             case CmdRestoreAll: OnRestoreAll?.Invoke(); break;
             case CmdApplyUpdate: OnApplyUpdate?.Invoke(); break;
             case CmdCheckUpdates: OnCheckUpdates?.Invoke(); break;
-            case CmdQuit: OnQuitRequested?.Invoke(); break;
+            case CmdQuit: OnQuitRequested?.Invoke(true); break;
         }
     }
 
@@ -1226,10 +1270,24 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
                 return 0;
             }
 
+            if (msg == NativeMethods.WM_POWERBROADCAST)
+            {
+                var evt = (uint)wParam;
+                if (evt is NativeMethods.PBT_APMRESUMEAUTOMATIC or NativeMethods.PBT_APMRESUMESUSPEND)
+                {
+                    OnPowerResume?.Invoke();
+                }
+                return 1;
+            }
+
             if (msg == NativeMethods.WM_QUERYENDSESSION)
             {
-                try { OnEndSession?.Invoke(); } catch { }
-                NativeMethods.PostQuitMessage(0);
+                var isAppUpdate = ((ulong)lParam & NativeMethods.ENDSESSION_CLOSEAPP) != 0;
+                if (isAppUpdate)
+                {
+                    // Store / Restart Manager からの事前問い合わせ: 非破壊でスペース記憶だけ保存し、終了確定は WM_ENDSESSION で行う
+                    try { OnQueryAppUpdateEndSession?.Invoke(); } catch { }
+                }
                 return 1;
             }
 
@@ -1237,15 +1295,21 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             {
                 if (wParam != 0)
                 {
-                    try { OnEndSession?.Invoke(); } catch { }
+                    _quitRequested = true;
+                    var isAppUpdate = ((ulong)lParam & NativeMethods.ENDSESSION_CLOSEAPP) != 0;
+                    try { OnEndSession?.Invoke(isAppUpdate); } catch { }
                     NativeMethods.PostQuitMessage(0);
+                }
+                else
+                {
+                    try { OnEndSessionCanceled?.Invoke(); } catch { }
                 }
                 return 0;
             }
 
             if (msg == NativeMethods.WM_SHUTDOWN_SIGNAL)
             {
-                OnQuitRequested?.Invoke();
+                OnQuitRequested?.Invoke(true);
                 return 0;
             }
 
@@ -1261,7 +1325,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
                 if (!_quitRequested)
                 {
                     _quitRequested = true;
-                    try { OnQuitRequested?.Invoke(); } catch { }
+                    try { OnQuitRequested?.Invoke(false); } catch { }
                 }
                 CleanupWindowResources();
                 NativeMethods.DestroyWindow(hwnd);
@@ -1287,6 +1351,11 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
     private void CleanupWindowResources()
     {
+        if (_suspendResumeHandle != 0)
+        {
+            try { NativeMethods.UnregisterSuspendResumeNotification(_suspendResumeHandle); } catch { }
+            _suspendResumeHandle = 0;
+        }
         StopMouseWatch();
         StopForegroundWatch();
         _windowControl.LockForeground(false);

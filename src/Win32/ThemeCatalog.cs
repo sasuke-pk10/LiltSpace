@@ -52,7 +52,7 @@ public static class ThemeCatalog
     public const uint DangerFillArgb = 0xFFB84C4C;
     public const uint TextPrimaryArgb = 0xFFF3F3F3;
     public const uint TextSecondaryArgb = 0xFFA6A6AA;
-    public const uint OverviewVeilArgb = 0xA8141414;
+    public const uint OverviewVeilArgb = 0x80121212;
     public const uint OverviewBarBgArgb = 0xEC242424;
     public const uint CaptionColorRef = 0x00202020; // COLORREF (0x00BBGGRR)
     public const uint BorderColorRef = 0x003D3D3D;

@@ -61,7 +61,8 @@ public sealed partial class SpacesControllerTests
         string dir,
         FakeUpdateChannel? channel = null,
         TimeSpan? uptime = null,
-        AppSettings? settings = null)
+        AppSettings? settings = null,
+        Func<DateTimeOffset>? utcNow = null)
     {
         var hider = new FakeWindowHider();
         var platform = new FakePlatform(hider);
@@ -77,7 +78,8 @@ public sealed partial class SpacesControllerTests
             updateChannel: ch,
             beforeInPlaceUpdate: () => hooks.Add($"before:hidden={hider.HiddenHandles.Count}:hotkeys={platform.RegisteredHotkeyIds.Count}"),
             afterInPlaceUpdateReturned: () => hooks.Add("after"),
-            uptime: () => uptime ?? TimeSpan.FromMinutes(10));
+            uptime: () => uptime ?? TimeSpan.FromMinutes(10),
+            utcNow: utcNow);
         return new UpdateRig(ctrl, platform, hider, timers, ch, hooks);
     }
 
@@ -413,6 +415,7 @@ public sealed partial class SpacesControllerTests
             Assert.Contains("ctrl_reconcile", rig.Timers.Intervals.Keys);
             Assert.Equal(new UpdateUiState(UpdatePhase.Ready, "0.1.2"), rig.Platform.UpdateState);
             Assert.Contains(rig.Platform.Notifications, n => n.Text.Contains("キャンセル") && !n.Warning);
+            Assert.False(new SessionLayoutStore(Path.Combine(dir, "session-layout.json")).HasCleanExitMarker(expectedSessionId: 7));
         }
         finally
         {
@@ -582,6 +585,392 @@ public sealed partial class SpacesControllerTests
             rig.Timers.FireOnce("ctrl_display_debounce");
             Assert.Equal(before, SpaceWindows(rig.Ctrl, "M1"));
             Assert.Contains(w1.Handle, rig.Hider.HiddenHandles);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Power_Resume_Schedules_Update_Check_Only_After_Interval_Elapsed_And_Records_Last_Check_Time()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var now = new DateTimeOffset(2026, 12, 20, 9, 0, 0, TimeSpan.Zero);
+            var rig = NewUpdateRig(dir, utcNow: () => now);
+            rig.Ctrl.Start();
+
+            // 起動 15 秒後の初回確認を完了
+            rig.Timers.FireOnce("ctrl_update_startup");
+            Assert.Single(rig.Channel.Checks);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.3"));
+            Assert.Equal(now, rig.Platform.LastUpdateCheckTime);
+
+            // 2 時間後のスリープ復帰ではまだ 6 時間経過していないため確認予約しない
+            now = now.AddHours(2);
+            rig.Ctrl.OnPowerResume();
+            Assert.DoesNotContain("ctrl_update_resume", rig.Timers.PendingOnce.Keys);
+
+            // 7 時間後（実時計で 6 時間超過）のスリープ復帰で予約され、連続通知でも 1 回のみ
+            now = now.AddHours(5);
+            rig.Ctrl.OnPowerResume();
+            rig.Ctrl.OnPowerResume();
+            Assert.Contains("ctrl_update_resume", rig.Timers.PendingOnce.Keys);
+
+            rig.Timers.FireOnce("ctrl_update_resume");
+            Assert.Equal(2, rig.Channel.Checks.Count);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.ReadyToInstall, "0.1.3", DownloadPending: true));
+            Assert.Equal(now, rig.Platform.LastUpdateCheckTime);
+            Assert.Equal(UpdatePhase.Ready, rig.Platform.UpdateState.Phase);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Changing_Auto_Update_Interval_Persists_And_Controls_WallClock_Periodic_Checks()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var now = new DateTimeOffset(2026, 12, 20, 10, 0, 0, TimeSpan.Zero);
+            var rig = NewUpdateRig(dir, utcNow: () => now);
+            rig.Ctrl.Start();
+
+            rig.Timers.FireOnce("ctrl_update_startup");
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.3"));
+            Assert.Single(rig.Channel.Checks);
+
+            // 1 時間間隔へ変更して保存されることを確認
+            rig.Ctrl.SetAutoUpdateIntervalHours(1);
+            Assert.Equal(1, rig.Ctrl.Settings.EffectiveAutoUpdate.IntervalHours);
+            Assert.Equal(1, SettingsStore.Load(Path.Combine(dir, "settings.json")).Settings.EffectiveAutoUpdate.IntervalHours);
+
+            // 30 分経過時点の定期監視ティックではまだ実行しない
+            now = now.AddMinutes(30);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Single(rig.Channel.Checks);
+
+            // 1 時間経過後の定期監視ティックで実行される
+            now = now.AddMinutes(30);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Equal(2, rig.Channel.Checks.Count);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.3"));
+            Assert.Equal(now, rig.Platform.LastUpdateCheckTime);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Changing_Interval_Before_First_Check_Keeps_Startup_Timer_And_Shortening_After_Elapsed_Triggers_Immediately()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var now = new DateTimeOffset(2026, 12, 20, 10, 0, 0, TimeSpan.Zero);
+            var rig = NewUpdateRig(dir, utcNow: () => now);
+            rig.Ctrl.Start();
+
+            // 起動 15 秒以内（初回未実施）に間隔を変えても初回確認タイマーが消えない
+            rig.Ctrl.SetAutoUpdateIntervalHours(24);
+            Assert.Contains("ctrl_update_startup", rig.Timers.PendingOnce.Keys);
+
+            rig.Timers.FireOnce("ctrl_update_startup");
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.3"));
+            Assert.Single(rig.Channel.Checks);
+
+            // 2 時間経過後に 24 時間→1 時間へ短縮すると、既に経過超過のため即確認が始まる
+            now = now.AddHours(2);
+            rig.Ctrl.SetAutoUpdateIntervalHours(1);
+            Assert.Equal(2, rig.Channel.Checks.Count);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.3"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Apply_Pressed_During_Ready_Background_Recheck_Waits_Until_Recheck_Finishes()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var rig = NewUpdateRig(dir);
+            rig.Ctrl.Start();
+            rig.Ctrl.CheckForUpdates(manual: false);
+            rig.Channel.CompleteCheck(Ready("0.1.4"));
+
+            // Ready 中の定期確認が進行している間に「更新して再起動」や重複確認が来ても競合させない
+            rig.Ctrl.CheckForUpdates(manual: false);
+            rig.Ctrl.CheckForUpdates(manual: false);
+            Assert.Equal(2, rig.Channel.Checks.Count);
+
+            rig.Ctrl.ApplyUpdateAndRestart();
+            Assert.Equal(0, rig.Channel.InstallCalls);
+
+            // 定期確認が完了した直後に自動で適用へ進む
+            rig.Channel.CompleteCheck(Ready("0.1.4"));
+            Assert.Equal(1, rig.Channel.InstallCalls);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Periodic_And_Resume_Checks_Recover_From_Clock_Rollback_And_Measure_Interval_From_Check_Start()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var t0 = new DateTimeOffset(2026, 12, 20, 10, 0, 0, TimeSpan.Zero);
+            var now = t0;
+            var rig = NewUpdateRig(dir, utcNow: () => now);
+            rig.Ctrl.Start();
+            rig.Ctrl.SetAutoUpdateIntervalHours(1);
+
+            // T0 に確認開始、通信で 20 秒遅れて完了した場合でも基準時刻は開始時刻 T0 に記録される
+            rig.Timers.FireOnce("ctrl_update_startup");
+            Assert.Single(rig.Channel.Checks);
+            now = t0.AddSeconds(20);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.4"));
+            Assert.Equal(t0, rig.Platform.LastUpdateCheckTime);
+
+            // T0 + 59m59s ではまだ発火せず、T0 + 60m00s で遅延なく発火する
+            now = t0.AddMinutes(59).AddSeconds(59);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Single(rig.Channel.Checks);
+
+            now = t0.AddHours(1);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Equal(2, rig.Channel.Checks.Count);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.4"));
+            Assert.Equal(t0.AddHours(1), rig.Platform.LastUpdateCheckTime);
+
+            // 時計が大きく巻き戻った場合（-2 時間）は次回定期ティックで確認を再開する
+            now = now.AddHours(-2);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Equal(3, rig.Channel.Checks.Count);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.4"));
+            Assert.Equal(now, rig.Platform.LastUpdateCheckTime);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Failed_Checks_Back_Off_And_Resume_Grace_Suppresses_Early_Periodic_Tick()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var now = new DateTimeOffset(2026, 12, 20, 10, 0, 0, TimeSpan.Zero);
+            var rig = NewUpdateRig(dir, utcNow: () => now);
+            rig.Ctrl.Start();
+
+            // 初回確認が失敗 → 15 分バックオフ
+            rig.Timers.FireOnce("ctrl_update_startup");
+            Assert.Single(rig.Channel.Checks);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.Failed, "0.1.4", ErrorMessage: "offline"));
+            Assert.Null(rig.Platform.LastUpdateCheckTime);
+
+            // 5 分後・10 分後の定期ティックはバックオフ中のためスキップされる
+            now = now.AddMinutes(5);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            now = now.AddMinutes(5);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Single(rig.Channel.Checks);
+
+            // 15 分経過で再試行され、2 回目失敗 → 30 分バックオフ
+            now = now.AddMinutes(5);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Equal(2, rig.Channel.Checks.Count);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.Failed, "0.1.4", ErrorMessage: "offline"));
+
+            now = now.AddMinutes(20);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Equal(2, rig.Channel.Checks.Count);
+
+            // スリープ復帰時は失敗バックオフを解除して 20 秒後の復帰タイマーを予約し、その間の定期ティックを抑止する
+            rig.Ctrl.OnPowerResume();
+            Assert.Contains("ctrl_update_resume", rig.Timers.PendingOnce.Keys);
+
+            now = now.AddSeconds(5);
+            rig.Timers.FireInterval("ctrl_update_periodic");
+            Assert.Equal(2, rig.Channel.Checks.Count);
+
+            // 20 秒経過後に復帰タイマーが発火し、成功すればバックオフも解除される
+            now = now.AddSeconds(15);
+            rig.Timers.FireOnce("ctrl_update_resume");
+            Assert.Equal(3, rig.Channel.Checks.Count);
+            rig.Channel.CompleteCheck(new UpdateCheckOutcome(UpdateCheckStatus.UpToDate, "0.1.4"));
+            Assert.Equal(now, rig.Platform.LastUpdateCheckTime);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void External_Store_Update_CloseApp_Saves_Spaces_And_Restores_On_Next_Startup()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var rig = NewUpdateRig(dir);
+            var (w1, w2, before) = PrepareTwoSpacesAndReadyUpdate(rig);
+            // アプリ内更新（Applying）に入っていない状態で、Microsoft Store 等から ENDSESSION_CLOSEAPP が届く
+            rig.Ctrl.HandleEndSession(isAppUpdate: true);
+            rig.Ctrl.HandleEndSession(isAppUpdate: true);
+
+            Assert.Equal(2, SavedSpaceCount(dir));
+            Assert.Empty(rig.Hider.HiddenHandles);
+            Assert.True(new SessionLayoutStore(Path.Combine(dir, "session-layout.json")).HasCleanExitMarker(expectedSessionId: 7));
+
+            // 更新後の新起動で、保存した 2 スペース構成がそのまま復元されること
+            var hider2 = new FakeWindowHider();
+            var platform2 = new FakePlatform(hider2);
+            platform2.AllWindows.Add(new(w1, "M1"));
+            platform2.AllWindows.Add(new(w2, "M1"));
+            var ctrl2 = new SpacesController(
+                new SpaceManager(), platform2, hider2, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"),
+                new SessionLayoutStore(Path.Combine(dir, "session-layout.json")),
+                sessionId: 7, appVersion: "0.1.5");
+            ctrl2.Start();
+
+            Assert.Equal(before, SpaceWindows(ctrl2, "M1"));
+            Assert.Contains(w1.Handle, hider2.HiddenHandles);
+            Assert.DoesNotContain(w2.Handle, hider2.HiddenHandles);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void EndSession_During_Update_Countdown_Still_Saves_And_Preserves_Spaces()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var rig = NewUpdateRig(dir, uptime: TimeSpan.FromSeconds(20));
+            PrepareTwoSpacesAndReadyUpdate(rig);
+            rig.Ctrl.ApplyUpdateAndRestart(); // 60 秒待機中で _shuttingDown == false, _updatePhase == Applying
+
+            rig.Ctrl.HandleEndSession(isAppUpdate: false);
+            Assert.Equal(2, SavedSpaceCount(dir));
+            Assert.Empty(rig.Hider.HiddenHandles);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void ShouldPreserveAcrossRecovery_Preserves_Version_Upgrade_And_CleanExit_But_Clears_SameVersion_Crash()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+            var snap = new TopologySnapshot(
+                "m1",
+                [new TopologyMonitor("m1", "M1", true, 0, 0, 1920, 1080, 0, [new TopologySpace(null, [])])]);
+
+            // 1. 同一バージョン・異常終了（CleanExit=false）は消去対象
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.5", cleanExit: false));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+
+            // 2. 同一バージョンでも CleanExit=true（正常終了で 1 窓だけ復元失敗した等）は保持
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.5", cleanExit: true));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+
+            // 3. 旧バージョンから新バージョンへの更新起動（CleanExit=false でも Store 強制終了後）は保持
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.4", cleanExit: false));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: false));
+
+            // 4. AppVersion 未記録の旧版ファイル: Store パッケージ版は更新扱いとして保持、非パッケージ版は安全側で消去
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: null, cleanExit: false));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: true));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.5", isPackaged: false));
+
+            // 5. セッション ID や LUID が異なる（ログオフ・再起動後）場合は絶対に保持しない
+            Assert.False(store.ShouldPreserveAcrossRecovery(3, "0:1", "0.1.5", isPackaged: true));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:2", "0.1.5", isPackaged: true));
+
+            // 6. Watchdog の MarkWatchdogRecovered はファイルを消さずに印を付け、更新起動のみ保持・同一版異常終了は消去と判別できる
+            Assert.True(store.SaveTopologies([snap], sessionId: 2, logonLuid: "0:1", appVersion: "0.1.4", cleanExit: false));
+            Assert.True(store.MarkWatchdogRecovered(2, "0:1"));
+            Assert.True(store.HasWatchdogRecoveredMarker(2, "0:1"));
+            Assert.True(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.2.0", isPackaged: true));
+            Assert.False(store.ShouldPreserveAcrossRecovery(2, "0:1", "0.1.4", isPackaged: true));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void QueryAppUpdate_Is_NonDestructive_And_Startup_Consumes_CleanExit_Marker()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var rig = NewUpdateRig(dir);
+            var (w1, w2, before) = PrepareTwoSpacesAndReadyUpdate(rig);
+            var store = new SessionLayoutStore(Path.Combine(dir, "session-layout.json"));
+
+            // WM_QUERYENDSESSION(ENDSESSION_CLOSEAPP): 非破壊で CleanExit=true を保存し、タイマー・ホットキー・スペースは稼働継続
+            rig.Ctrl.PrepareForAppUpdateEndSession();
+            Assert.True(store.HasCleanExitMarker(expectedSessionId: 7));
+            Assert.NotEmpty(rig.Platform.RegisteredHotkeyIds);
+            Assert.Contains(w1.Handle, rig.Hider.HiddenHandles);
+
+            // WM_ENDSESSION(wParam == 0) でキャンセルされたら CleanExit=false へ戻し、スペース操作もそのまま継続できる
+            rig.Ctrl.HandleEndSessionCanceled();
+            Assert.False(store.HasCleanExitMarker(expectedSessionId: 7));
+            Assert.Equal(before, SpaceWindows(rig.Ctrl, "M1"));
+
+            // 実際の更新終了後、新バージョン起動で復元すると即座に CleanExit=false / 新 AppVersion へ書き戻されてワンショット消費される
+            rig.Ctrl.HandleEndSession(isAppUpdate: true);
+            Assert.True(store.HasCleanExitMarker(expectedSessionId: 7));
+
+            var hider2 = new FakeWindowHider();
+            var platform2 = new FakePlatform(hider2);
+            platform2.AllWindows.Add(new(w1, "M1"));
+            platform2.AllWindows.Add(new(w2, "M1"));
+            var ctrl2 = new SpacesController(
+                new SpaceManager(), platform2, hider2, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"),
+                store, sessionId: 7, appVersion: "0.2.0");
+            ctrl2.Start();
+
+            Assert.Equal(before, SpaceWindows(ctrl2, "M1"));
+            var afterBoot = store.Load(expectedSessionId: 7);
+            Assert.NotNull(afterBoot);
+            Assert.False(afterBoot!.CleanExit);
+            Assert.False(afterBoot.WatchdogRecovered);
+            Assert.Equal("0.2.0", afterBoot.AppVersion);
         }
         finally
         {

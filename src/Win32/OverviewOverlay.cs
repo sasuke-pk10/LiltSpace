@@ -43,6 +43,7 @@ internal sealed class FloatingDragGhost : IDisposable
 
     private readonly ITimerScheduler _scheduler;
     private readonly SpaceSnapshotCache _cache;
+    private readonly DesktopWallpaperCache _wallpapers;
     private readonly VsyncFrameClock _clock;
     private readonly NativeMethods.WndProc _wndProcDelegate;
     private readonly string _className;
@@ -59,6 +60,7 @@ internal sealed class FloatingDragGhost : IDisposable
     private bool _isSpaceMode;
     private long _dragHwnd;
     private int _dragSpaceId;
+    private string _dragSpaceMonitorId = "";
     private int _dragSpaceNumber;
     private int _dragSpaceWindowCount;
     private long _dragSpaceFrontHwnd;
@@ -85,10 +87,11 @@ internal sealed class FloatingDragGhost : IDisposable
     private nint _flightGraphics;
     private byte _flightBaseAlpha;
 
-    public FloatingDragGhost(ITimerScheduler scheduler, SpaceSnapshotCache cache, string themeId, VsyncFrameClock clock)
+    public FloatingDragGhost(ITimerScheduler scheduler, SpaceSnapshotCache cache, DesktopWallpaperCache wallpapers, string themeId, VsyncFrameClock clock)
     {
         _scheduler = scheduler;
         _cache = cache;
+        _wallpapers = wallpapers;
         _clock = clock;
         _themeId = ThemeCatalog.Normalize(themeId);
         _wndProcDelegate = WndProc;
@@ -165,6 +168,7 @@ internal sealed class FloatingDragGhost : IDisposable
     }
 
     public void BeginSpace(
+        string sourceMonitorId,
         int spaceId,
         int spaceNumber,
         int windowCount,
@@ -182,6 +186,7 @@ internal sealed class FloatingDragGhost : IDisposable
         StopAnimations();
         _isSpaceMode = true;
         _dragHwnd = 0;
+        _dragSpaceMonitorId = sourceMonitorId;
         _dragSpaceId = spaceId;
         _dragSpaceNumber = spaceNumber;
         _dragSpaceWindowCount = windowCount;
@@ -530,7 +535,11 @@ internal sealed class FloatingDragGhost : IDisposable
         }
         if (!drawn)
         {
-            GdiPlusHelper.DrawRoundedBox(g, prevBox, Math.Max(4f, rad - 3f), 0xFF1D2129, 0x26FFFFFF, 1f);
+            var wp = !string.IsNullOrEmpty(_dragSpaceMonitorId) ? _wallpapers.GetMiniPreview(_dragSpaceMonitorId) : null;
+            if (wp is not { } wpDib || !GdiPlusHelper.DrawRoundedDibCover(g, prevBox, wpDib.Bits, wpDib.Width, wpDib.Height, Math.Max(4f, rad - 3f), 0x26FFFFFF, 1f))
+            {
+                GdiPlusHelper.DrawRoundedBox(g, prevBox, Math.Max(4f, rad - 3f), 0xFF1D2129, 0x26FFFFFF, 1f);
+            }
             // 空デスクトップ面の下部タスクバー帯
             var tbH = Math.Max(3, prevBox.Height / 10);
             GdiPlusHelper.DrawRoundedBox(g, prevBox.X + 2, prevBox.Bottom - tbH - 1, prevBox.Width - 4, tbH, 2f, 0x552E3440);
@@ -692,10 +701,11 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     private nint _blendDc, _blendBmp, _blendOldBmp;
     private int _blendW, _blendH;
 
-    // DWM ライブサムネイル（中央ウィンドウ + 上部アクティブ小窓ミニサムネイル最大 6 窓）
+    // DWM ライブサムネイル（中央ウィンドウ + 上部小窓ミニサムネイル）
     private readonly Dictionary<long, nint> _thumbs = [];
     private readonly Dictionary<long, (int W, int H)> _thumbSourceSizes = [];
     private readonly Dictionary<long, nint> _miniThumbs = [];
+    private readonly HashSet<int> _miniThumbSpaces = [];
 
     // 開閉アニメーション状態
     private bool _animating;
@@ -762,12 +772,12 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     }
 
     /// <summary>表示前に一括キャプチャする（全モニター同時表示時に互いが写り込まないようにするため）。</summary>
-    public void CaptureBackdropBeforeOpen(OverviewState state)
+    public void CaptureBackdropBeforeOpen(OverviewState state, IReadOnlyList<MonitorInfo> allMonitors)
     {
-        CaptureFrostedBackdrop(state.Monitor.WorkArea, state, captureThumbnailsBeforeBlur: true);
+        CaptureFrostedBackdrop(state.Monitor.WorkArea, state, allMonitors, captureThumbnailsBeforeBlur: true);
     }
 
-    public void OpenPrepared(OverviewState state, bool focusWindow, bool animate)
+    public void OpenPrepared(OverviewState state, IReadOnlyList<MonitorInfo> allMonitors, bool focusWindow, bool animate)
     {
         if (!_gdipStarted || _hwnd == 0) return;
         FinishSpaceSlide(present: false);
@@ -784,7 +794,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         var wa = state.Monitor.WorkArea;
         if (_bgDc == 0 || _bgW != wa.Width || _bgH != wa.Height)
         {
-            CaptureFrostedBackdrop(wa, state, captureThumbnailsBeforeBlur: true);
+            CaptureFrostedBackdrop(wa, state, allMonitors, captureThumbnailsBeforeBlur: true);
         }
 
         // 先に DWM サムネイル登録（非表示 HWND でも登録可能）を済ませてから
@@ -818,7 +828,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
     }
 
-    public void UpdateState(OverviewState state)
+    public void UpdateState(OverviewState state, IReadOnlyList<MonitorInfo> allMonitors)
     {
         if (!_visible) return;
         var slideDirection = SpaceSlideDirection(state);
@@ -867,16 +877,19 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         {
             NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_TOPMOST, wa.Left, wa.Top, wa.Width, wa.Height,
                 NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
-            CaptureFrostedBackdrop(wa, state, captureThumbnailsBeforeBlur: false);
+            CaptureFrostedBackdrop(wa, state, allMonitors, captureThumbnailsBeforeBlur: false);
         }
 
         _scheduler.SetOnce(_liveThumbTimerName, LiveThumbCaptureDelayMs, CaptureActiveSpaceLiveThumbnail);
 
         SyncThumbnails();
-        if (slideDirection != 0 && StartSpaceSlide(slideDirection))
+        if (slideDirection != 0)
         {
             SyncMiniThumbnails();
-            return;
+            if (StartSpaceSlide(slideDirection))
+            {
+                return;
+            }
         }
         FinishSpaceSlide(present: false);
         PositionThumbnailsAtLayout(opacity: 255);
@@ -886,7 +899,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 
     private void CaptureActiveSpaceLiveThumbnail()
     {
-        if (!_visible || _state is null || _animating) return;
+        if (!_visible || _state is null || _animating || !_excludedFromCapture) return;
         if (_owner.Clock.IsDeferringWork)
         {
             // 全画面の撮影は重いので、吸い込み・出現アニメの途中では行わない
@@ -916,6 +929,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         {
             NativeMethods.ReleaseDC(0, sdc);
         }
+        SyncMiniThumbnails();
         Redraw();
     }
 
@@ -1054,6 +1068,20 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_HIDE);
         }
     }
+
+    public bool TryGetFreshBackdropForWindow(long hwnd, out nint sharpBgDc, out PixelRect workArea)
+    {
+        sharpBgDc = 0;
+        workArea = default;
+        if (!_visible || _sharpBgStale || _sharpBgDc == 0 || _state is null) return false;
+        if (!_state.Windows.Any(w => w.Hwnd == hwnd)) return false;
+        sharpBgDc = _sharpBgDc;
+        workArea = _state.Monitor.WorkArea;
+        return true;
+    }
+
+    public bool CanCaptureScreenBehind(long hwnd) =>
+        _visible && _excludedFromCapture && _state is not null && _state.Windows.Any(w => w.Hwnd == hwnd);
 
     public void RestoreFocus()
     {
@@ -1300,33 +1328,79 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     {
         UnregisterMiniThumbnails();
         if (!_visible || _hwnd == 0 || _layout is null || _state is null || _animating) return;
-        if (_draggingSpace || _incomingSpaceSlot >= 0 || _returningSpaceId != 0 || _appear is not null) return;
 
-        var activeSpace = _layout.SpaceCards.FirstOrDefault(s => s.IsActive);
-        if (activeSpace is null || activeSpace.WindowCount == 0) return;
-        // ホバーで × 表示中・ドロップ強調中はミニ DWM を退避して UI を遮らない
-        if (_visibleCloseSpaceId == activeSpace.SpaceId) return;
-        if (_externalDrop.Kind == "space" && _externalDrop.SpaceId == activeSpace.SpaceId) return;
+        var suppressAll = _draggingSpace || _incomingSpaceSlot >= 0 || _returningSpaceId != 0 || _appear is not null;
+        if (suppressAll) return;
 
         var wa = _state.Monitor.WorkArea;
-        if (_cache.IsThumbnailFresh(activeSpace.SpaceId, _state.Monitor.Id, wa, activeSpace.WindowHandles ?? []))
+        var liveVisible = new HashSet<long>();
+        foreach (var sp in _layout.SpaceCards)
         {
-            return; // 鮮度一致のデスクトップキャッシュがあればそちらを使用
+            if (sp.WindowRects is null) continue;
+            foreach (var (wHwnd, _) in sp.WindowRects)
+            {
+                if (wHwnd <= 0 || liveVisible.Contains(wHwnd)) continue;
+                var h = new nint(wHwnd);
+                if (!NativeMethods.IsWindow(h) || !NativeMethods.IsWindowVisible(h) || NativeMethods.IsIconic(h)) continue;
+                if (NativeMethods.DwmGetWindowAttribute(h, NativeMethods.DWMWA_CLOAKED, out var cloaked, sizeof(uint)) == 0 && cloaked != 0)
+                {
+                    continue;
+                }
+                liveVisible.Add(wHwnd);
+            }
         }
 
-        var rects = activeSpace.WindowRects;
-        if (rects is null || rects.Count == 0) return;
+        var placements = OverviewPreviewPlanner.SelectMiniThumbCandidates(
+            _layout,
+            liveVisible,
+            sp => _cache.IsThumbnailFresh(sp.SpaceId, _state.Monitor.Id, wa, sp.WindowHandles ?? []),
+            _visibleCloseSpaceId,
+            _externalDrop,
+            suppressAll: false,
+            maxPerActiveSpace: MaxMiniThumbs);
 
-        var liveCards = _state.Windows.Where(w => !w.IsMinimized).Select(w => w.Hwnd).ToHashSet();
-        var list = rects.Where(r => liveCards.Contains(r.Hwnd)).Take(MaxMiniThumbs).Reverse().ToList();
-        foreach (var (wHwnd, wRect) in list)
+        foreach (var group in placements.GroupBy(p => p.SpaceId))
         {
-            if (NativeMethods.DwmRegisterThumbnail(_hwnd, new nint(wHwnd), out var thumb) == 0 && thumb != 0)
+            var spCard = _layout.SpaceCards.FirstOrDefault(c => c.SpaceId == group.Key);
+            var requiredFront = spCard?.FrontWindowHwnd ?? 0;
+            var staged = new List<(long Hwnd, nint Thumb, LayoutRect Dst)>();
+            var frontOk = requiredFront <= 0;
+
+            foreach (var p in group)
             {
-                _miniThumbs[wHwnd] = thumb;
-                var dst = OverviewLayoutCalculator.ProjectWindowToSpacePreview(wRect, wa, activeSpace.PreviewRect);
+                if (_miniThumbs.ContainsKey(p.Hwnd))
+                {
+                    if (p.Hwnd == requiredFront) frontOk = true;
+                    continue;
+                }
+                if (NativeMethods.DwmRegisterThumbnail(_hwnd, new nint(p.Hwnd), out var thumb) == 0 && thumb != 0)
+                {
+                    if (NativeMethods.DwmQueryThumbnailSourceSize(thumb, out var srcSz) != 0 || srcSz.cx <= 0 || srcSz.cy <= 0)
+                    {
+                        try { NativeMethods.DwmUnregisterThumbnail(thumb); } catch { }
+                        continue;
+                    }
+                    var dst = OverviewLayoutCalculator.ProjectWindowToSpacePreview(p.WindowRect, wa, p.PreviewRect);
+                    staged.Add((p.Hwnd, thumb, dst));
+                    if (p.Hwnd == requiredFront) frontOk = true;
+                }
+            }
+
+            if (!frontOk || staged.Count == 0)
+            {
+                foreach (var (_, thumb, _) in staged)
+                {
+                    try { NativeMethods.DwmUnregisterThumbnail(thumb); } catch { }
+                }
+                continue;
+            }
+
+            foreach (var (hwnd, thumb, dst) in staged)
+            {
+                _miniThumbs[hwnd] = thumb;
                 UpdateDwmThumbnailDirect(thumb, dst, opacity: 245, visible: true);
             }
+            _miniThumbSpaces.Add(group.Key);
         }
     }
 
@@ -1352,6 +1426,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             try { NativeMethods.DwmUnregisterThumbnail(thumb); } catch { }
         }
         _miniThumbs.Clear();
+        _miniThumbSpaces.Clear();
     }
 
     private void UnregisterAllThumbnails()
@@ -1402,17 +1477,15 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         NativeMethods.DwmUpdateThumbnailProperties(thumb, ref props);
     }
 
-    // --- 2 段ピラミッド HALFTONE ぼかし (1/1 → 1/5 → 1/14 → 1/5 → 1/1) + シャープ原本保持 ---
+    // --- モニター壁紙ベース背景 + 開閉クロスフェード用実画面 (_sharpBgDc) ---
 
-    private void CaptureFrostedBackdrop(PixelRect wa, OverviewState state, bool captureThumbnailsBeforeBlur)
+    private void CaptureFrostedBackdrop(PixelRect wa, OverviewState state, IReadOnlyList<MonitorInfo> allMonitors, bool captureThumbnailsBeforeBlur)
     {
         FreeBackdrop();
         if (wa.Width <= 0 || wa.Height <= 0) return;
 
         var sdc = NativeMethods.GetDC(0);
         if (sdc == 0) return;
-        nint midDc = 0, midBmp = 0, midOld = 0;
-        nint smallDc = 0, smallBmp = 0, smallOld = 0;
         try
         {
             if (!AllocDibSurface(sdc, wa.Width, wa.Height, out _sharpBgDc, out _sharpBgBmp, out _sharpBgOld)) return;
@@ -1420,8 +1493,8 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             _bgW = wa.Width;
             _bgH = wa.Height;
 
+            // 1. 開閉クロスフェード・スペースサムネ撮影用の実画面を _sharpBgDc に保持
             NativeMethods.BitBlt(_sharpBgDc, 0, 0, wa.Width, wa.Height, sdc, wa.Left, wa.Top, NativeMethods.SRCCOPY);
-            NativeMethods.BitBlt(_bgDc, 0, 0, wa.Width, wa.Height, _sharpBgDc, 0, 0, NativeMethods.SRCCOPY);
 
             if (captureThumbnailsBeforeBlur)
             {
@@ -1434,35 +1507,19 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 }
             }
 
-            var midW = Math.Max(48, wa.Width / 5);
-            var midH = Math.Max(32, wa.Height / 5);
-            var smallW = Math.Max(24, wa.Width / 14);
-            var smallH = Math.Max(16, wa.Height / 14);
-
-            midDc = NativeMethods.CreateCompatibleDC(sdc);
-            midBmp = midDc != 0 ? NativeMethods.CreateCompatibleBitmap(sdc, midW, midH) : 0;
-            smallDc = NativeMethods.CreateCompatibleDC(sdc);
-            smallBmp = smallDc != 0 ? NativeMethods.CreateCompatibleBitmap(sdc, smallW, smallH) : 0;
-
-            if (midDc != 0 && midBmp != 0 && smallDc != 0 && smallBmp != 0)
+            // 2. スペース一覧の背景 (_bgDc) はモニターのデスクトップ壁紙（高精細キャッシュ）を使用
+            var wp = _owner.Wallpapers.GetOrUpdate(state.Monitor, allMonitors);
+            if (wp is { } backdrop && backdrop.BlurredDc != 0 && backdrop.Width == wa.Width && backdrop.Height == wa.Height)
             {
-                midOld = NativeMethods.SelectObject(midDc, midBmp);
-                smallOld = NativeMethods.SelectObject(smallDc, smallBmp);
-
-                HalftoneStretch(midDc, midW, midH, _bgDc, wa.Width, wa.Height);
-                HalftoneStretch(smallDc, smallW, smallH, midDc, midW, midH);
-                HalftoneStretch(midDc, midW, midH, smallDc, smallW, smallH);
-                HalftoneStretch(_bgDc, wa.Width, wa.Height, midDc, midW, midH);
+                NativeMethods.BitBlt(_bgDc, 0, 0, wa.Width, wa.Height, backdrop.BlurredDc, 0, 0, NativeMethods.SRCCOPY);
+                return;
             }
+
+            // フォールバック: 壁紙取得が完全に失敗した環境のみ実画面を滑らかにぼかす
+            DesktopWallpaperCache.ApplySmoothBlur(sdc, _sharpBgDc, _bgDc, wa.Width, wa.Height);
         }
         finally
         {
-            if (smallDc != 0 && smallOld != 0) NativeMethods.SelectObject(smallDc, smallOld);
-            if (smallBmp != 0) NativeMethods.DeleteObject(smallBmp);
-            if (smallDc != 0) NativeMethods.DeleteDC(smallDc);
-            if (midDc != 0 && midOld != 0) NativeMethods.SelectObject(midDc, midOld);
-            if (midBmp != 0) NativeMethods.DeleteObject(midBmp);
-            if (midDc != 0) NativeMethods.DeleteDC(midDc);
             NativeMethods.ReleaseDC(0, sdc);
         }
     }
@@ -1716,7 +1773,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             var s = (float)_layout.DpiScale;
             family = GdiPlusHelper.CreateUiFontFamily();
 
-            // 1. ニュートラル暗幕ヴェール (#141414 α=168)
+            // 1. ニュートラル暗幕ヴェール (#121212 α=128 / 50% ディミング)
             GdiPlusHelper.DrawRoundedBox(g, 0, 0, w, h, 0, theme.OverviewVeilArgb);
 
             // 2. 上部スペースバー (#242424 α=236 + 下端 #383838)
@@ -1829,27 +1886,39 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 GdiPlusHelper.DrawRoundedBox(g, st, 12f * s, veil, theme.AccentSoftArgb, Math.Max(1.8f, 2.0f * s));
             }
 
-            // 6. ステージ見出し
+            // 6. ステージ見出し（白系壁紙上でも高コントラストを保つ半透明ダークピル付き）
+            const uint floatingPillBg = 0xB8161616u;
+            const uint floatingPillBorder = 0x2AFFFFFFu;
+            const uint floatingSecondaryText = 0xFFDCDCE0u;
             var activeSpInfo = _state.Spaces.FirstOrDefault(sp => sp.IsActive);
             var activeNum = (activeSpInfo?.Index ?? 0) + 1;
             var monPrefix = _state.TotalMonitors > 1 ? $"モニター {_state.MonitorNumber} · " : "";
             if (_layout.StageHeaderRect is { } shR && _layout.WindowCards.Count > 0)
             {
                 var heading = $"{monPrefix}スペース {activeNum} · {_state.Windows.Count} ウィンドウ";
-                GdiPlusHelper.DrawText(g, family, heading, shR, 13.5f * s, theme.TextSecondaryArgb, bold: true, align: 0);
+                var padX = (int)Math.Round(14 * s);
+                var pillW = Math.Min(shR.Width, EstimatePillWidth(heading, 13f * s, padX));
+                var pillR = new LayoutRect(shR.X, shR.Y + 1, Math.Max(48, pillW), Math.Max(20, shR.Height - 2));
+                GdiPlusHelper.DrawRoundedBox(g, pillR, pillR.Height * 0.5f, floatingPillBg, floatingPillBorder, 1f);
+                GdiPlusHelper.DrawText(g, family, heading, new LayoutRect(pillR.X + padX, pillR.Y, Math.Max(10, pillR.Width - padX * 2), pillR.Height),
+                    13f * s, theme.TextPrimaryArgb, bold: true, align: 0);
             }
 
             // 7. 中央ステージ（ウィンドウカード群 or 空スペース 2 行ガイド）
             if (_layout.WindowCards.Count == 0)
             {
                 var st = _layout.StageRect;
-                var titleY = st.CenterY - (int)Math.Round(26 * s);
+                var cardW = Math.Min(st.Width - (int)Math.Round(32 * s), (int)Math.Round(520 * s));
+                var cardH = (int)Math.Round(86 * s);
+                var cardR = new LayoutRect(st.CenterX - cardW / 2, st.CenterY - cardH / 2, Math.Max(120, cardW), cardH);
+                GdiPlusHelper.DrawRoundedBox(g, cardR, 12f * s, floatingPillBg, floatingPillBorder, 1f);
+                var titleY = cardR.Y + (int)Math.Round(14 * s);
                 GdiPlusHelper.DrawText(g, family, $"{monPrefix}スペース {activeNum} にウィンドウはありません",
-                    new LayoutRect(st.X, titleY, st.Width, (int)Math.Round(28 * s)),
-                    17f * s, theme.TextPrimaryArgb, bold: true, align: 1);
+                    new LayoutRect(cardR.X + (int)Math.Round(12 * s), titleY, Math.Max(40, cardR.Width - (int)Math.Round(24 * s)), (int)Math.Round(28 * s)),
+                    16.5f * s, theme.TextPrimaryArgb, bold: true, align: 1);
                 GdiPlusHelper.DrawText(g, family, "上のスペースをクリックして切り替えるか、アプリを開いてください",
-                    new LayoutRect(st.X, titleY + (int)Math.Round(30 * s), st.Width, (int)Math.Round(24 * s)),
-                    13f * s, theme.TextSecondaryArgb, bold: false, align: 1);
+                    new LayoutRect(cardR.X + (int)Math.Round(12 * s), titleY + (int)Math.Round(30 * s), Math.Max(40, cardR.Width - (int)Math.Round(24 * s)), (int)Math.Round(24 * s)),
+                    12.5f * s, floatingSecondaryText, bold: false, align: 1);
             }
             else
             {
@@ -1862,13 +1931,27 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             // オーバーフローバナー
             if (_layout.OverflowBannerRect is { } ovR && _layout.OverflowCount > 0)
             {
-                GdiPlusHelper.DrawText(g, family, $"ほか {_layout.OverflowCount} 件のウィンドウ", ovR, 12f * s, theme.TextSecondaryArgb, bold: false, align: 1);
+                var ovText = $"ほか {_layout.OverflowCount} 件のウィンドウ";
+                var padX = (int)Math.Round(14 * s);
+                var ovW = Math.Min(ovR.Width, EstimatePillWidth(ovText, 12f * s, padX));
+                var ovPill = new LayoutRect(ovR.CenterX - ovW / 2, ovR.Y, Math.Max(60, ovW), ovR.Height);
+                GdiPlusHelper.DrawRoundedBox(g, ovPill, ovPill.Height * 0.5f, floatingPillBg, floatingPillBorder, 1f);
+                GdiPlusHelper.DrawText(g, family, ovText, new LayoutRect(ovPill.X + padX, ovPill.Y, Math.Max(10, ovPill.Width - padX * 2), ovPill.Height),
+                    12f * s, floatingSecondaryText, bold: false, align: 1);
             }
 
             // 8. 下部動的コンテキストヒント帯
             if (drawHint)
             {
-                GdiPlusHelper.DrawText(g, family, BuildContextualHint(activeNum), _layout.HintRect, 11.5f * s, theme.TextSecondaryArgb, bold: false, align: 1);
+                var hintText = BuildContextualHint(activeNum);
+                var hr = _layout.HintRect;
+                var padX = (int)Math.Round(16 * s);
+                var pillH = Math.Clamp((int)Math.Round(26 * s), 20, Math.Max(20, hr.Height - 2));
+                var hintW = Math.Min(hr.Width - (int)Math.Round(24 * s), EstimatePillWidth(hintText, 11.5f * s, padX));
+                var hintPill = new LayoutRect(hr.CenterX - hintW / 2, hr.CenterY - pillH / 2, Math.Max(120, hintW), pillH);
+                GdiPlusHelper.DrawRoundedBox(g, hintPill, hintPill.Height * 0.5f, floatingPillBg, floatingPillBorder, 1f);
+                GdiPlusHelper.DrawText(g, family, hintText, new LayoutRect(hintPill.X + padX, hintPill.Y, Math.Max(20, hintPill.Width - padX * 2), hintPill.Height),
+                    11.5f * s, floatingSecondaryText, bold: false, align: 1);
             }
         }
         finally
@@ -1878,20 +1961,40 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
     }
 
+    private static int EstimatePillWidth(string text, float fontSizePx, int padX)
+    {
+        double width = 0;
+        foreach (var ch in text)
+        {
+            width += ch <= 0x7F ? fontSizePx * 0.62 : fontSizePx * 1.06;
+        }
+        return (int)Math.Ceiling(width) + padX * 2 + 12;
+    }
+
+    private void DrawSpaceCardWallpaperBase(nint g, LayoutRect prevR, float rad)
+    {
+        var wp = _state is not null ? _owner.Wallpapers.GetMiniPreview(_state.Monitor.Id) : null;
+        if (wp is { } dib && GdiPlusHelper.DrawRoundedDibCover(g, prevR, dib.Bits, dib.Width, dib.Height, rad, 0x20FFFFFFu, 1f))
+        {
+            return;
+        }
+        GdiPlusHelper.DrawRoundedBox(g, prevR, rad, 0xFF1A1E24u, 0x20FFFFFFu, 1f);
+    }
+
     private void DrawSpaceCardPreview(nint g, SpaceCardLayout sp, LayoutRect prevR, float s, ThemeSpec theme)
     {
         var rad = 4.5f * s;
         if (sp.WindowCount == 0)
         {
-            // 空スペースは残像防止のため常に空デスクトップ面
-            GdiPlusHelper.DrawRoundedBox(g, prevR, rad, 0xFF1A1E24u, 0x20FFFFFFu, 1f);
+            // 空スペースは残像防止のため常にモニター壁紙（取得不能時は空デスクトップ面）
+            DrawSpaceCardWallpaperBase(g, prevR, rad);
             return;
         }
 
-        // アクティブ小窓でミニ DWM サムネイル表示中ならベース面のみ描く（DWM が上に合成される）
-        if (sp.IsActive && _miniThumbs.Count > 0)
+        // ミニ DWM サムネイル表示中なら壁紙ベース面のみ描く（DWM が上に合成される）
+        if (_miniThumbSpaces.Contains(sp.SpaceId))
         {
-            GdiPlusHelper.DrawRoundedBox(g, prevR, rad, 0xFF1A1E24u, 0x20FFFFFFu, 1f);
+            DrawSpaceCardWallpaperBase(g, prevR, rad);
             return;
         }
 
@@ -1903,27 +2006,27 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             if (GdiPlusHelper.DrawRoundedDibThumbnail(g, prevR, f.Bits, f.Width, f.Height, rad)) return;
         }
 
-        // ② 個別ウィンドウキャッシュの実配置投影（最大 6 窓）
+        // ② 個別ウィンドウキャッシュの実配置投影（最大 6 窓・前面ウィンドウを最前面へ）
+        // 実サムネイルが 1 件も無い場合は ③ の旧デスクトップキャッシュを優先し、どちらも無ければ壁紙＋シルエット矩形を描く
         if (sp.WindowRects is { Count: > 0 })
         {
-            var projectedAny = false;
-            GdiPlusHelper.DrawRoundedBox(g, prevR, rad, 0xFF1A1E24u, 0x20FFFFFFu, 1f);
-            foreach (var (wHwnd, wRect) in sp.WindowRects.Take(MaxMiniThumbs).Reverse())
+            var projectedRects = sp.WindowRects.Take(MaxMiniThumbs).Reverse().ToList();
+            var hasAnyWindowThumb = projectedRects.Any(item => _cache.GetWindowThumbnail(item.Hwnd) is not null);
+            if (hasAnyWindowThumb)
             {
-                var wt = _cache.GetWindowThumbnail(wHwnd);
-                var dst = OverviewLayoutCalculator.ProjectWindowToSpacePreview(wRect, wa, prevR);
-                if (wt is { } wtb)
+                DrawSpaceCardWallpaperBase(g, prevR, rad);
+                foreach (var (wHwnd, wRect) in projectedRects)
                 {
-                    if (GdiPlusHelper.DrawRoundedDibThumbnail(g, dst, wtb.Bits, wtb.Width, wtb.Height, 2f))
+                    var wt = _cache.GetWindowThumbnail(wHwnd);
+                    var dst = OverviewLayoutCalculator.ProjectWindowToSpacePreview(wRect, wa, prevR);
+                    if (wt is { } wtb && GdiPlusHelper.DrawRoundedDibThumbnail(g, dst, wtb.Bits, wtb.Width, wtb.Height, 2f))
                     {
-                        projectedAny = true;
                         continue;
                     }
+                    GdiPlusHelper.DrawRoundedBox(g, dst, 2f, 0xCC3A404Cu, 0x44FFFFFFu, 1f);
                 }
-                GdiPlusHelper.DrawRoundedBox(g, dst, 2f, 0xCC3A404Cu, 0x44FFFFFFu, 1f);
-                projectedAny = true;
+                return;
             }
-            if (projectedAny) return;
         }
 
         // ③ 旧デスクトップキャッシュ
@@ -1933,8 +2036,17 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             if (GdiPlusHelper.DrawRoundedDibThumbnail(g, prevR, st.Bits, st.Width, st.Height, rad)) return;
         }
 
-        // ④ 抽象ミニ矩形フォールバック
-        GdiPlusHelper.DrawRoundedBox(g, prevR, rad, 0xFF1A1E24u, 0x20FFFFFFu, 1f);
+        // ④ 壁紙下地 + 実配置シルエット（または抽象ミニ矩形フォールバック）
+        DrawSpaceCardWallpaperBase(g, prevR, rad);
+        if (sp.WindowRects is { Count: > 0 })
+        {
+            foreach (var (_, wRect) in sp.WindowRects.Take(MaxMiniThumbs).Reverse())
+            {
+                var dst = OverviewLayoutCalculator.ProjectWindowToSpacePreview(wRect, wa, prevR);
+                GdiPlusHelper.DrawRoundedBox(g, dst, 2f, 0xCC3A404Cu, 0x44FFFFFFu, 1f);
+            }
+            return;
+        }
         var miniW = Math.Max(12, prevR.Width / 2);
         var miniH = Math.Max(8, prevR.Height / 2);
         GdiPlusHelper.DrawRoundedBox(g, prevR.X + (prevR.Width - miniW) / 2, prevR.Y + (prevR.Height - miniH) / 2, miniW, miniH, 2.5f, 0x883A4252u, 0x44FFFFFFu, 1f);
@@ -2198,7 +2310,27 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                     {
                         _draggingWindow = true;
                         var winInfo = _state.Windows.FirstOrDefault(w => w.Hwnd == _downHwnd);
-                        _cache.CaptureWindowThumbnail(_downHwnd, winInfo?.ScreenRect, _sharpBgDc, wa);
+                        if (!_sharpBgStale && _sharpBgDc != 0)
+                        {
+                            _cache.CaptureWindowThumbnail(_downHwnd, winInfo?.ScreenRect, _sharpBgDc, wa);
+                        }
+                        else if (_excludedFromCapture)
+                        {
+                            var sdc = NativeMethods.GetDC(0);
+                            if (sdc != 0)
+                            {
+                                try { _cache.CaptureWindowThumbnail(_downHwnd, winInfo?.ScreenRect, sdc, wa, fallbackIsScreenDc: true); }
+                                finally { NativeMethods.ReleaseDC(0, sdc); }
+                            }
+                            else
+                            {
+                                _cache.CaptureWindowThumbnail(_downHwnd, winInfo?.ScreenRect);
+                            }
+                        }
+                        else
+                        {
+                            _cache.CaptureWindowThumbnail(_downHwnd, winInfo?.ScreenRect);
+                        }
                         PositionThumbnailsAtLayout(opacity: 255, dimmedHwnd: _downHwnd);
                         _owner.BeginWindowDrag(
                             _state.Monitor.Id,
@@ -2514,6 +2646,7 @@ public sealed class MultiMonitorOverview : IDisposable
 
     private readonly ITimerScheduler _scheduler;
     private readonly SpaceSnapshotCache _cache;
+    private readonly DesktopWallpaperCache _wallpapers = new();
     private readonly VsyncFrameClock _clock;
     private readonly FloatingDragGhost _ghost;
     private readonly Dictionary<string, Win32MonitorOverviewOverlay> _overlays = new(StringComparer.Ordinal);
@@ -2546,10 +2679,25 @@ public sealed class MultiMonitorOverview : IDisposable
         _cache = cache;
         _themeId = ThemeCatalog.Normalize(themeId);
         _clock = new VsyncFrameClock(scheduler);
-        _ghost = new FloatingDragGhost(scheduler, cache, _themeId, _clock);
+        _ghost = new FloatingDragGhost(scheduler, cache, _wallpapers, _themeId, _clock);
     }
 
     internal VsyncFrameClock Clock => _clock;
+    internal DesktopWallpaperCache Wallpapers => _wallpapers;
+
+    public bool TryGetFreshBackdropForWindow(long hwnd, out nint sharpBgDc, out PixelRect workArea)
+    {
+        foreach (var ov in _overlays.Values)
+        {
+            if (ov.TryGetFreshBackdropForWindow(hwnd, out sharpBgDc, out workArea)) return true;
+        }
+        sharpBgDc = 0;
+        workArea = default;
+        return false;
+    }
+
+    public bool CanCaptureScreenBehind(long hwnd) =>
+        _overlays.Values.Any(ov => ov.CanCaptureScreenBehind(hwnd));
 
     /// <summary>吸い込み・出現アニメが終わってから実行する。動いていなければすぐ実行する。</summary>
     public void RunAfterFrameAnimations(Action action) => _clock.RunWhenIdle(action);
@@ -2568,6 +2716,8 @@ public sealed class MultiMonitorOverview : IDisposable
         _activeMonitorId = activeMonitorId ?? states[0].Monitor.Id;
 
         var validIds = states.Select(s => s.Monitor.Id).ToHashSet(StringComparer.Ordinal);
+        _wallpapers.Prune(validIds);
+        var allMonitors = states.Select(s => s.Monitor).ToList();
         foreach (var stale in _overlays.Keys.Where(k => !validIds.Contains(k)).ToList())
         {
             _overlays[stale].Dispose();
@@ -2582,7 +2732,7 @@ public sealed class MultiMonitorOverview : IDisposable
                 ov = new Win32MonitorOverviewOverlay(this, _scheduler, _cache, _themeId);
                 _overlays[st.Monitor.Id] = ov;
             }
-            ov.CaptureBackdropBeforeOpen(st);
+            ov.CaptureBackdropBeforeOpen(st, allMonitors);
         }
 
         // 2. 非フォーカスモニター → フォーカスモニターの順に表示
@@ -2590,7 +2740,7 @@ public sealed class MultiMonitorOverview : IDisposable
         foreach (var st in ordered)
         {
             var isFocus = string.Equals(st.Monitor.Id, _activeMonitorId, StringComparison.Ordinal);
-            _overlays[st.Monitor.Id].OpenPrepared(st, focusWindow: isFocus, animate: true);
+            _overlays[st.Monitor.Id].OpenPrepared(st, allMonitors, focusWindow: isFocus, animate: true);
         }
 
         StartSyncAnimation(closing: false, durationMs: Win32MonitorOverviewOverlay.OpenAnimMs, onBeforeHide: null);
@@ -2625,6 +2775,8 @@ public sealed class MultiMonitorOverview : IDisposable
         }
 
         var validIds = states.Select(s => s.Monitor.Id).ToHashSet(StringComparer.Ordinal);
+        _wallpapers.Prune(validIds);
+        var allMonitors = states.Select(s => s.Monitor).ToList();
         foreach (var stale in _overlays.Keys.Where(k => !validIds.Contains(k)).ToList())
         {
             _overlays[stale].Dispose();
@@ -2635,14 +2787,14 @@ public sealed class MultiMonitorOverview : IDisposable
         {
             if (_overlays.TryGetValue(st.Monitor.Id, out var ov) && ov.IsVisible)
             {
-                ov.UpdateState(st);
+                ov.UpdateState(st, allMonitors);
             }
             else
             {
                 ov ??= new Win32MonitorOverviewOverlay(this, _scheduler, _cache, _themeId);
                 _overlays[st.Monitor.Id] = ov;
-                ov.CaptureBackdropBeforeOpen(st);
-                ov.OpenPrepared(st, focusWindow: string.Equals(st.Monitor.Id, _activeMonitorId, StringComparison.Ordinal), animate: false);
+                ov.CaptureBackdropBeforeOpen(st, allMonitors);
+                ov.OpenPrepared(st, allMonitors, focusWindow: string.Equals(st.Monitor.Id, _activeMonitorId, StringComparison.Ordinal), animate: false);
             }
         }
 
@@ -2954,6 +3106,7 @@ public sealed class MultiMonitorOverview : IDisposable
     {
         FinishAppearAnimations();
         _ghost.BeginSpace(
+            srcMonitorId,
             sp.SpaceId,
             sp.Index + 1,
             sp.WindowCount,
@@ -3073,6 +3226,7 @@ public sealed class MultiMonitorOverview : IDisposable
         _ghost.Dispose();
         foreach (var ov in _overlays.Values) ov.Dispose();
         _overlays.Clear();
+        _wallpapers.Dispose();
         _clock.Dispose();
         OnAllHidden?.Invoke();
     }

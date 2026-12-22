@@ -265,7 +265,7 @@ public sealed class SpaceSnapshotCache : IDisposable
         FreeThumb(e.Thumb);
     }
 
-    public bool CaptureWindowThumbnail(long hwnd, PixelRect? winRect, nint fallbackBgDc = 0, PixelRect? fallbackWorkArea = null)
+    public bool CaptureWindowThumbnail(long hwnd, PixelRect? winRect, nint fallbackBgDc = 0, PixelRect? fallbackWorkArea = null, bool fallbackIsScreenDc = false)
     {
         if (hwnd <= 0) return false;
         var h = (nint)hwnd;
@@ -292,6 +292,7 @@ public sealed class SpaceSnapshotCache : IDisposable
             ThumbDib? dstDib = null;
 
             // 1. PrintWindow(PW_RENDERFULLCONTENT) — 0 初期化される 32bpp DIB を一時サーフェスに使用
+            // Chrome / Electron / DirectComposition 等は戻り値 true のまま全黒を返すことがあるため、黒フレーム検査で弾く
             var tmpDc = NativeMethods.CreateCompatibleDC(screenDc);
             if (tmpDc != 0)
             {
@@ -312,7 +313,11 @@ public sealed class SpaceSnapshotCache : IDisposable
                         tmpOld = NativeMethods.SelectObject(tmpDc, tmpBmp);
                         if (tmpOld != 0 && NativeMethods.PrintWindow(h, tmpDc, NativeMethods.PW_RENDERFULLCONTENT))
                         {
-                            dstDib = CreateThumbFromDc(screenDc, tmpDc, 0, 0, r.Width, r.Height, MaxWinThumbW, MaxWinThumbH);
+                            NativeMethods.GdiFlush();
+                            if (!IsUniformlyBlack32Bpp(tmpBits, r.Width, r.Height))
+                            {
+                                dstDib = CreateThumbFromDc(screenDc, tmpDc, 0, 0, r.Width, r.Height, MaxWinThumbW, MaxWinThumbH);
+                            }
                         }
                     }
                 }
@@ -324,17 +329,36 @@ public sealed class SpaceSnapshotCache : IDisposable
                 }
             }
 
-            // 2. PrintWindow 失敗時はキャプチャ済みデスクトップ背景からのクロップへフォールバック
+            // 2. PrintWindow 失敗時はキャプチャ済みデスクトップ背景またはスクリーン DC からのクロップへフォールバック
             if (dstDib is null && fallbackBgDc != 0 && fallbackWorkArea.HasValue)
             {
                 var wa = fallbackWorkArea.Value;
-                var cl = Math.Max(0, r.Left - wa.Left);
-                var ct = Math.Max(0, r.Top - wa.Top);
-                var cr = Math.Min(wa.Width, r.Right - wa.Left);
-                var cb = Math.Min(wa.Height, r.Bottom - wa.Top);
-                if (cr - cl >= 16 && cb - ct >= 16)
+                int srcX, srcY, cw, ch;
+                if (fallbackIsScreenDc)
                 {
-                    dstDib = CreateThumbFromDc(screenDc, fallbackBgDc, cl, ct, cr - cl, cb - ct, MaxWinThumbW, MaxWinThumbH);
+                    var cl = Math.Max(wa.Left, r.Left);
+                    var ct = Math.Max(wa.Top, r.Top);
+                    var cr = Math.Min(wa.Right, r.Right);
+                    var cb = Math.Min(wa.Bottom, r.Bottom);
+                    srcX = cl;
+                    srcY = ct;
+                    cw = cr - cl;
+                    ch = cb - ct;
+                }
+                else
+                {
+                    var cl = Math.Max(0, r.Left - wa.Left);
+                    var ct = Math.Max(0, r.Top - wa.Top);
+                    var cr = Math.Min(wa.Width, r.Right - wa.Left);
+                    var cb = Math.Min(wa.Height, r.Bottom - wa.Top);
+                    srcX = cl;
+                    srcY = ct;
+                    cw = cr - cl;
+                    ch = cb - ct;
+                }
+                if (cw >= 16 && ch >= 16)
+                {
+                    dstDib = CreateThumbFromDc(screenDc, fallbackBgDc, srcX, srcY, cw, ch, MaxWinThumbW, MaxWinThumbH);
                 }
             }
 
@@ -361,6 +385,49 @@ public sealed class SpaceSnapshotCache : IDisposable
     public bool HasFreshWindowThumbnail(long hwnd, int maxAgeMs) =>
         _windows.TryGetValue(hwnd, out var e) &&
         (Stopwatch.GetTimestamp() - e.CapturedTicks) * 1000.0 / Stopwatch.Frequency <= maxAgeMs;
+
+    /// <summary>32bpp BGRX/BGRA バッファが全面真っ黒（R=G=B=0）かサンプリング検査する。</summary>
+    public static unsafe bool IsUniformlyBlack32Bpp(nint bits, int width, int height)
+    {
+        if (bits == 0 || width <= 0 || height <= 0) return true;
+        var byteLen = (long)width * height * 4;
+        if (byteLen <= 0 || byteLen > int.MaxValue) return true;
+        return IsUniformlyBlack32Bpp(new ReadOnlySpan<byte>((void*)bits, (int)byteLen), width, height);
+    }
+
+    public static bool IsUniformlyBlack32Bpp(ReadOnlySpan<byte> bgra, int width, int height)
+    {
+        if (width <= 0 || height <= 0 || bgra.Length < (long)width * height * 4) return true;
+        var totalPixels = (long)width * height;
+        if (totalPixels <= 4096)
+        {
+            var limit = (int)totalPixels * 4;
+            for (var i = 0; i < limit; i += 4)
+            {
+                if (bgra[i] != 0 || bgra[i + 1] != 0 || bgra[i + 2] != 0) return false;
+            }
+            return true;
+        }
+        var cols = Math.Min(24, width);
+        var rows = Math.Min(24, height);
+        for (var ry = 0; ry < rows; ry++)
+        {
+            var y = (int)(((ry + 0.5) * height) / rows);
+            if (y >= height) y = height - 1;
+            var rowOffset = y * width * 4;
+            for (var rx = 0; rx < cols; rx++)
+            {
+                var x = (int)(((rx + 0.5) * width) / cols);
+                if (x >= width) x = width - 1;
+                var idx = rowOffset + x * 4;
+                if (bgra[idx] != 0 || bgra[idx + 1] != 0 || bgra[idx + 2] != 0)
+                {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 
     public (nint Bits, int Width, int Height)? GetWindowThumbnail(long hwnd)
     {

@@ -156,6 +156,16 @@ public sealed class SessionLayoutDto
     [JsonPropertyName("savedAtUtc")]
     public string SavedAtUtc { get; set; } = "";
 
+    [JsonPropertyName("appVersion")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? AppVersion { get; set; }
+
+    [JsonPropertyName("cleanExit")]
+    public bool CleanExit { get; set; }
+
+    [JsonPropertyName("watchdogRecovered")]
+    public bool WatchdogRecovered { get; set; }
+
     [JsonPropertyName("monitors")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public List<SavedMonitorLayoutDto>? Monitors { get; set; }

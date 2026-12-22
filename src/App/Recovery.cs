@@ -72,10 +72,25 @@ public static class CrashRecovery
             return 0;
         }
 
-        // 正常終了なら本体がこの監視プロセスを先に終了させるため、ここに来たのは異常終了のとき
+        // 正常終了／更新終了マーク付きでなければ「監視プロセス復旧済み」を印字するに留め、
+        // バージョン更新起動なら保持・同一バージョン異常終了なら消去の最終判定は次回本体起動時へ委ねる
         if (sessionLayoutPath is not null)
         {
-            try { new SessionLayoutStore(sessionLayoutPath).Clear(); } catch { }
+            try
+            {
+                var store = new SessionLayoutStore(sessionLayoutPath);
+                var sid = AppPaths.GetCurrentSessionId();
+                var luid = AppPaths.GetCurrentLogonLuid();
+                if (store.HasCleanExitMarker(sid, luid))
+                {
+                    log?.Info("監視プロセス: 正常終了／更新終了マーク付きのスペース記憶を保持しました。");
+                }
+                else if (store.MarkWatchdogRecovered(sid, luid))
+                {
+                    log?.Info("監視プロセス: 次回起動時に異常終了／更新を判別できるようスペース記憶へ復旧印を記録しました。");
+                }
+            }
+            catch { }
         }
         var outcome = RestoreFromJournalDetailed(journalPath, log, sourceLabel: "監視プロセス");
         if (outcome.RestoredCount > 0)

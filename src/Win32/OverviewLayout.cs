@@ -752,3 +752,131 @@ public static class OverviewLayoutCalculator
         return "";
     }
 }
+
+public readonly record struct MiniThumbPlacement(int SpaceId, long Hwnd, PixelRect WindowRect, LayoutRect PreviewRect);
+
+/// <summary>
+/// スペース小窓プレビューの前面ウィンドウ優先順序・座標正規化・ミニ DWM サムネイル対象選定の純粋ロジック。
+/// </summary>
+public static class OverviewPreviewPlanner
+{
+    public const int DefaultMaxActiveMiniThumbs = 6;
+    public const int DefaultMaxInactiveMiniThumbs = 3;
+    public const int DefaultMaxTotalMiniThumbs = 18;
+
+    /// <summary>
+    /// スペース小窓に投影するウィンドウ矩形リストを整形する。
+    /// - FrontWindowHwnd を先頭（描画時は Reverse で最前面）へ必ず配置する。
+    /// - 別モニター移動直後などで monitorWorkArea と交差しない矩形は、サイズを保って作業領域中央へ正規化する。
+    /// </summary>
+    public static List<(long Hwnd, PixelRect Rect)> OrderSpaceWindowRects(
+        IReadOnlyList<(long Hwnd, PixelRect Rect)> rawRects,
+        long frontHwnd,
+        PixelRect monitorWorkArea,
+        int maxCount = DefaultMaxActiveMiniThumbs)
+    {
+        if (rawRects.Count == 0 || maxCount <= 0) return [];
+        var ordered = new List<(long Hwnd, PixelRect Rect)>(Math.Min(rawRects.Count, maxCount));
+
+        if (frontHwnd > 0)
+        {
+            for (var i = 0; i < rawRects.Count; i++)
+            {
+                if (rawRects[i].Hwnd == frontHwnd)
+                {
+                    ordered.Add((rawRects[i].Hwnd, NormalizeRectForMonitor(rawRects[i].Rect, monitorWorkArea)));
+                    break;
+                }
+            }
+        }
+
+        for (var i = 0; i < rawRects.Count && ordered.Count < maxCount; i++)
+        {
+            var item = rawRects[i];
+            if (item.Hwnd == frontHwnd && ordered.Count > 0 && ordered[0].Hwnd == frontHwnd) continue;
+            ordered.Add((item.Hwnd, NormalizeRectForMonitor(item.Rect, monitorWorkArea)));
+        }
+        return ordered;
+    }
+
+    public static PixelRect NormalizeRectForMonitor(PixelRect rect, PixelRect workArea)
+    {
+        if (workArea.Width <= 0 || workArea.Height <= 0) return rect;
+        // 隣接モニターの最大化ウィンドウが持つ不可視リサイズ枠（約 8px オーバーハング）を交差と誤認しないよう、
+        // 一定幅・高さ以上の重なり、またはウィンドウ中心点が作業領域内にある場合だけ同一モニター内とみなす
+        var ix = Math.Min(rect.Right, workArea.Right) - Math.Max(rect.Left, workArea.Left);
+        var iy = Math.Min(rect.Bottom, workArea.Bottom) - Math.Max(rect.Top, workArea.Top);
+        var cx = rect.Left + rect.Width / 2;
+        var cy = rect.Top + rect.Height / 2;
+        var centerInside = cx >= workArea.Left && cx < workArea.Right && cy >= workArea.Top && cy < workArea.Bottom;
+        var minOverlap = Math.Min(24, Math.Min(workArea.Width, workArea.Height));
+        if (centerInside || (ix >= minOverlap && iy >= minOverlap))
+        {
+            return rect;
+        }
+
+        var minW = Math.Min(80, workArea.Width);
+        var minH = Math.Min(60, workArea.Height);
+        var w = Math.Clamp(rect.Width > 0 ? rect.Width : workArea.Width * 3 / 4, minW, workArea.Width);
+        var h = Math.Clamp(rect.Height > 0 ? rect.Height : workArea.Height * 3 / 4, minH, workArea.Height);
+        var left = workArea.Left + (workArea.Width - w) / 2;
+        var top = workArea.Top + (workArea.Height - h) / 2;
+        return new PixelRect(left, top, left + w, top + h);
+    }
+
+    /// <summary>
+    /// アクティブスペースだけでなく、新鮮なデスクトップキャッシュがない非アクティブスペース（未訪問・新規作成直後など）にも
+    /// 可視＆非最小化（画面外パーク中含む）のミニ DWM サムネイル対象を背面→前面順で選定する。
+    /// </summary>
+    public static List<MiniThumbPlacement> SelectMiniThumbCandidates(
+        OverviewLayout layout,
+        IReadOnlySet<long> liveVisibleNonMinimizedHwnds,
+        Func<SpaceCardLayout, bool> hasFreshDesktopThumb,
+        int visibleCloseSpaceId,
+        WindowDropTarget externalDrop,
+        bool suppressAll,
+        int maxPerActiveSpace = DefaultMaxActiveMiniThumbs,
+        int maxPerInactiveSpace = DefaultMaxInactiveMiniThumbs,
+        int maxTotal = DefaultMaxTotalMiniThumbs)
+    {
+        if (suppressAll || maxTotal <= 0 || liveVisibleNonMinimizedHwnds.Count == 0) return [];
+
+        var result = new List<MiniThumbPlacement>();
+        // アクティブスペースを優先し、残り枠を非アクティブスペースへ割り当てる
+        var orderedCards = layout.SpaceCards.OrderByDescending(c => c.IsActive).ThenBy(c => c.Index);
+        foreach (var sp in orderedCards)
+        {
+            if (result.Count >= maxTotal) break;
+            if (sp.WindowCount == 0 || sp.WindowRects is not { Count: > 0 }) continue;
+            if (visibleCloseSpaceId == sp.SpaceId) continue;
+            if (externalDrop.Kind == "space" && externalDrop.SpaceId == sp.SpaceId) continue;
+            if (hasFreshDesktopThumb(sp)) continue;
+            // 前面ウィンドウが最小化・非表示でミニ DWM 対象外の場合は、背面ウィンドウだけで DWM 占有して
+            // 前面ウィンドウのキャッシュ描画を消さないよう、個別サムネイル合成フォールバックへ委ねる
+            if (sp.FrontWindowHwnd > 0 && !liveVisibleNonMinimizedHwnds.Contains(sp.FrontWindowHwnd)) continue;
+
+            var budget = Math.Min(sp.IsActive ? maxPerActiveSpace : maxPerInactiveSpace, maxTotal - result.Count);
+            if (budget <= 0) break;
+
+            var eligible = new List<(long Hwnd, PixelRect Rect)>(budget);
+            // FrontWindowHwnd を最優先で選び、結果リストへは背面→前面（FrontWindowHwnd が最後）で追加する
+            if (sp.FrontWindowHwnd > 0 && liveVisibleNonMinimizedHwnds.Contains(sp.FrontWindowHwnd))
+            {
+                var frontEntry = sp.WindowRects.FirstOrDefault(r => r.Hwnd == sp.FrontWindowHwnd);
+                if (frontEntry.Hwnd != 0) eligible.Add(frontEntry);
+            }
+            foreach (var entry in sp.WindowRects)
+            {
+                if (eligible.Count >= budget) break;
+                if (eligible.Any(e => e.Hwnd == entry.Hwnd)) continue;
+                if (!liveVisibleNonMinimizedHwnds.Contains(entry.Hwnd)) continue;
+                eligible.Add(entry);
+            }
+            for (var i = eligible.Count - 1; i >= 0; i--)
+            {
+                result.Add(new MiniThumbPlacement(sp.SpaceId, eligible[i].Hwnd, eligible[i].Rect, sp.PreviewRect));
+            }
+        }
+        return result;
+    }
+}

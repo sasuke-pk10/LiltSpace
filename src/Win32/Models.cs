@@ -198,6 +198,7 @@ public interface IPlatformAdapter
     void SetTheme(string themeId);
     void SetStartupEnabled(bool enabled);
     void SetUpdateState(UpdateUiState state) { }
+    void SetLastUpdateCheckTime(DateTimeOffset? checkedAt) { }
     void NotifyTray(string title, string text, bool warning = false);
     void ShowMessageBox(string title, string text, bool warning = false);
     void OpenFolder(string directory);
