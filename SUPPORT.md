@@ -29,7 +29,7 @@ LiltSpace includes an automatic watchdog that restores hidden or parked windows 
    ```
 
 ### Windows Defender SmartScreen warning on pre-release builds / 初回起動時に SmartScreen が表示される
-Early `0.x` preview releases distributed outside a signed channel may trigger a SmartScreen prompt until code signing / reputation is established. Verify the SHA-256 checksum against the `.sha256` file attached to the official GitHub Release before running.
+Unsigned MSI and portable builds may trigger a SmartScreen prompt until code signing / reputation is established. Verify the SHA-256 checksum against the `.sha256` file attached to the official GitHub Release before running.
 
 ### How to completely uninstall / 完全アンインストール手順
 1. Open **Windows Settings → Apps → Installed apps**, find **LiltSpace**, and choose **Uninstall** (this safely restores all windows, stops LiltSpace, and removes the executable, Start Menu shortcut, and auto-start registry entry).

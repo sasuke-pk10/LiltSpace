@@ -19,7 +19,7 @@ Per-User MSI インストーラ（管理者権限・UAC 不要）または単一
 - **タスクバーに残す隠し方（画面外退避 Parking）＆ クリック追従切替**  
   他スペースのウィンドウを既定で「**タスクバーに残す**（画面外退避＋必要時最小化フォールバック）」で管理し、タスクバーのアプリをクリックすると先行カバー＋滑らかなスライド遷移でそのスペースへ自動追従します。設定から「**タスクバーからも隠す**」へライブ切替も可能です。
 - **VSync 同期スライド遷移 ＆ スペース一覧（Spaces Overview）**  
-  DWM VSync（`DwmFlush`）に同期した水平スライドアニメーションと、2 段階ピラミッドぼかし背景＋ミニ DWM ライブサムネイルの「スペース一覧」を搭載。ウィンドウのドラッグ＆ドロップ（別スペース・別モニター・ステージ直接ドロップ）やホバー時の隣接スペース移動ピルに対応します。
+  DWM VSync（`DwmFlush`）に同期した水平スライドアニメーションと、2 段階ピラミッドぼかし背景＋ミニ DWM ライブサムネイルの「スペース一覧」を搭載。ウィンドウのドラッグ＆ドロップ（別スペース・別モニター・ステージ直接ドロップ）やホバー時の隣接スペース移動ピルに対応します。ウィンドウは macOS の Mission Control のように、実際の位置関係を保ったまま、重ならない最大の大きさで段違いに並びます。
 - **Windows 11 ダーク Fluent 設定画面 ＆ 精選 6 テーマ＋連動アイコン**  
   トレイ右クリックメニューの「**設定...**」から、6 テーマ（`クラシック・ブルー` / `フォレスト` / `抹茶・和紙` / `すみれ` / `プラム・ボタニカル` / `モノ・スレート`）・自動起動・前回スペース構成の自動復元・対象モニター・ウィンドウの隠し方・全 7 ショートカットキーをライブ変更できます。テーマ変更時はタイトルバーとタスクトレイのアイコンも連動して切り替わります（MSI／ポータブル版はタスクバーとスタートメニューのアイコンも連動。Microsoft Store 版のタスクバー・スタートメニューのアイコンは OS の仕様によりパッケージのロゴで固定されます）。
 - **Per-User MSI インストーラ ＆ 自動更新（Microsoft Store 版・MSI 版）**  
@@ -41,7 +41,7 @@ Per-User MSI インストーラ（管理者権限・UAC 不要）または単一
 
 ### 方法 A：MSI インストーラで導入する（おすすめ）
 
-1. [GitHub Releases](https://github.com/sasuke-pk10/LiltSpace/releases) から `LiltSpace-v0.1.3-win-x64.msi` をダウンロードします。
+1. [GitHub Releases](https://github.com/sasuke-pk10/LiltSpace/releases) から `LiltSpace-v1.0.0-win-x64.msi` をダウンロードします。
 2. `.msi` をダブルクリックしてインストールします（管理者権限・UAC 不要）。
 
 以下が自動でセットアップされ、インストール完了後に設定画面が開きます：
@@ -54,7 +54,7 @@ Per-User MSI インストーラ（管理者権限・UAC 不要）または単一
 [GitHub Releases](https://github.com/sasuke-pk10/LiltSpace/releases) に同梱している単一ファイル `LiltSpace.exe` を任意のフォルダに置いてそのまま起動できます（ポータブル実行時はバックグラウンドでの自動更新ダウンロードは行いません）。
 
 > **初回起動時の SmartScreen について**  
-> 初期プレリリース（`0.x`）の未署名ビルドでは、初回起動時に Windows Defender SmartScreen の確認画面が表示されることがあります。公式 GitHub Release に添付されている `.sha256` ファイルでハッシュ一致を確認のうえ実行してください。現在、オープンソース向けコード署名・Microsoft Store 公開の準備を進めています。
+> MSI 版・ポータブル版は未署名のため、初回起動時に Windows Defender SmartScreen の確認画面が表示されることがあります。公式 GitHub Release に添付されている `.sha256` ファイルでハッシュ一致を確認のうえ実行してください。現在、オープンソース向けコード署名・Microsoft Store 公開の準備を進めています。
 
 ### タスクバーへのピン留め
 
@@ -121,10 +121,10 @@ dotnet test tests/Core.Tests/Core.Tests.csproj -c Release
 dotnet publish src/App/App.csproj -c Release -r win-x64 -o dist
 
 # WiX v5 Per-User MSI のビルド（Windows 上で実行）
-dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=0.1.3 -p:PublishDir=../../dist
+dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=1.0.0 -p:PublishDir=../../dist
 
 # Microsoft Store / サイドロード向け MSIX パッケージのビルド（Windows 上で実行）
-pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v0.1.3-win-x64.msix -Version 0.1.3 -TestSign
+pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v1.0.0-win-x64.msix -Version 1.0.0 -TestSign
 ```
 
 実機チェック項目は [docs/manual-test.md](docs/manual-test.md)、Microsoft Store 提出手順は [docs/microsoft-store-submission.md](docs/microsoft-store-submission.md) を参照してください。

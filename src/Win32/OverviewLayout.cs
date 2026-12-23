@@ -284,7 +284,7 @@ public static class OverviewLayoutCalculator
 
         var gridAvailH = Math.Max(24, gridBottom - curTop);
 
-        // 4. ウィンドウカード配置（枚数と各ウィンドウの実サイズ・最大化／全画面状態に比例する行パッキング）
+        // 4. ウィンドウカード配置（実サイズに比例した共通縮尺で、元の位置に近いほうへ散らす）
         var windowLayouts = new List<WindowCardLayout>(renderedWindows.Count);
         var hasPrevSpace = activeIdx > 0;
         var hasNextSpace = activeIdx >= 0 && activeIdx < totalSpaces - 1;
@@ -306,170 +306,34 @@ public static class OverviewLayoutCalculator
             // 各ウィンドウの実サイズ・最大化／全画面状態から論理サイズを算出
             var baseW = new double[n];
             var baseH = new double[n];
-            double maxBaseW = 1.0;
             for (var i = 0; i < n; i++)
             {
                 (baseW[i], baseH[i]) = ComputeLogicalWindowSize(renderedWindows[i], w, h);
-                if (baseW[i] > maxBaseW) maxBaseW = baseW[i];
             }
-            // 小窓が 1 行へ過密に集まるのを防ぐため、カード枠・余白分を加味した緩和重みも候補に含める
-            var softWeights = new double[n];
-            var cardOverheadWeight = (wGap + chromeW) * 2.0;
-            for (var i = 0; i < n; i++)
-            {
-                softWeights[i] = Math.Max(baseW[i], maxBaseW * 0.35) + cardOverheadWeight;
-            }
+            var minWinCardW = Math.Min(S(150, scale), Math.Max(chromeW + 24, stageRect.Width / 7));
+            var minWinCardH = Math.Min(S(110, scale), Math.Max(chromeH + 24, gridAvailH / 5));
+            var items = renderedWindows
+                .Select(win => OverviewScatter.Describe(win.ScreenRect ?? wa, wa))
+                .ToList();
+            var cards = OverviewScatter.Arrange(
+                    items,
+                    (i, k) => (
+                        Math.Max(minWinCardW, (int)Math.Round(baseW[i] * k) + chromeW),
+                        Math.Max(minWinCardH, (int)Math.Round(baseH[i] * k) + chromeH)),
+                    stageRect.Width, gridAvailH, wGap, hGap, maxScale: 1.0)
+                ?? EvenGrid(n, stageRect.Width, gridAvailH, wGap, hGap);
 
-            // 1〜4 行の候補から、重なり・はみ出しなしで最大共通スケール（最大充填）になる行分割を選択
-            var maxRows = Math.Min(4, n);
-            var maxCommonScale = n == 1 ? 0.72 : 0.68;
-            List<int[]> bestRows = [];
-            double bestScale = 0;
-            double bestScore = -1;
-            int bestMinCardW = 1, bestMinCardH = 1;
-            int bestChromeW = chromeW, bestChromeH = chromeH;
-
-            var desiredMinW = Math.Min(S(150, scale), Math.Max(chromeW + 24, stageRect.Width / 7));
-            var desiredMinH = Math.Min(S(110, scale), Math.Max(chromeH + 24, gridAvailH / 5));
-
-            void EvaluatePartition(List<int[]> partition)
-            {
-                var rowCount = partition.Count;
-                var maxColsInRow = partition.Max(r => r.Length);
-                var maxSlotW = Math.Max(1, (stageRect.Width - Math.Max(0, maxColsInRow - 1) * wGap) / Math.Max(1, maxColsInRow));
-                var maxSlotH = Math.Max(1, (gridAvailH - Math.Max(0, rowCount - 1) * hGap) / Math.Max(1, rowCount));
-                var effChromeW = Math.Min(chromeW, Math.Max(0, maxSlotW - 12));
-                var effChromeH = Math.Min(chromeH, Math.Max(0, maxSlotH - 12));
-                var minWinCardW = Math.Min(desiredMinW, maxSlotW);
-                var minWinCardH = Math.Min(desiredMinH, maxSlotH);
-
-                var k = SolveMaxScale(partition, baseW, baseH, stageRect.Width, gridAvailH, wGap, hGap, effChromeW, effChromeH, minWinCardW, minWinCardH, maxCommonScale);
-                if (k <= 0) return;
-
-                double totalArea = 0;
-                foreach (var row in partition)
-                {
-                    foreach (var idx in row)
-                    {
-                        var cw = Math.Max(minWinCardW, (int)Math.Round(baseW[idx] * k) + effChromeW);
-                        var ch = Math.Max(minWinCardH, (int)Math.Round(baseH[idx] * k) + effChromeH);
-                        totalArea += (double)cw * ch;
-                    }
-                }
-                var score = k * 1_000_000.0 + totalArea * 0.001;
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestRows = partition;
-                    bestScale = k;
-                    bestMinCardW = minWinCardW;
-                    bestMinCardH = minWinCardH;
-                    bestChromeW = effChromeW;
-                    bestChromeH = effChromeH;
-                }
-            }
-
-            for (var rowCount = 1; rowCount <= maxRows; rowCount++)
-            {
-                EvaluatePartition(PartitionRowsBalanced(baseW, rowCount));
-                if (rowCount > 1 && n > rowCount)
-                {
-                    EvaluatePartition(PartitionRowsBalanced(softWeights, rowCount));
-                }
-            }
-
-            var cardWidths = new int[n];
-            var cardHeights = new int[n];
-            int[] rowWidths;
-            int[] rowHeights;
-
-            if (bestRows.Count == 0)
-            {
-                // 極小解像度でも StageRect からはみ出さない厳密均等グリッドへフォールバック
-                var cols = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(n)));
-                var rowsCnt = Math.Max(1, (int)Math.Ceiling((double)n / cols));
-                bestRows = new List<int[]>(rowsCnt);
-                for (var r = 0; r < rowsCnt; r++)
-                {
-                    var start = r * cols;
-                    var len = Math.Min(cols, n - start);
-                    var slice = new int[len];
-                    for (var c = 0; c < len; c++) slice[c] = start + c;
-                    bestRows.Add(slice);
-                }
-                var cellW = Math.Max(1, (stageRect.Width - Math.Max(0, cols - 1) * wGap) / cols);
-                var cellH = Math.Max(1, (gridAvailH - Math.Max(0, rowsCnt - 1) * hGap) / rowsCnt);
-                rowWidths = new int[bestRows.Count];
-                rowHeights = new int[bestRows.Count];
-                for (var r = 0; r < bestRows.Count; r++)
-                {
-                    var row = bestRows[r];
-                    foreach (var idx in row)
-                    {
-                        cardWidths[idx] = cellW;
-                        cardHeights[idx] = cellH;
-                    }
-                    rowWidths[r] = row.Length * cellW + Math.Max(0, row.Length - 1) * wGap;
-                    rowHeights[r] = cellH;
-                }
-            }
-            else
-            {
-                rowWidths = new int[bestRows.Count];
-                rowHeights = new int[bestRows.Count];
-                for (var r = 0; r < bestRows.Count; r++)
-                {
-                    var row = bestRows[r];
-                    var rw = Math.Max(0, row.Length - 1) * wGap;
-                    var rh = 0;
-                    foreach (var idx in row)
-                    {
-                        var cw = Math.Max(bestMinCardW, (int)Math.Round(baseW[idx] * bestScale) + bestChromeW);
-                        var ch = Math.Max(bestMinCardH, (int)Math.Round(baseH[idx] * bestScale) + bestChromeH);
-                        cardWidths[idx] = cw;
-                        cardHeights[idx] = ch;
-                        rw += cw;
-                        if (ch > rh) rh = ch;
-                    }
-                    rowWidths[r] = rw;
-                    rowHeights[r] = rh;
-                }
-            }
-
-            var totalGridH = rowHeights.Sum() + Math.Max(0, bestRows.Count - 1) * hGap;
-            var gridTop = curTop + Math.Max(0, (gridAvailH - totalGridH) / 2);
-
-            var minCardLeft = int.MaxValue;
-            var maxCardRight = int.MinValue;
-            var curRowY = gridTop;
-            var cardPlacements = new (int X, int Y, int W, int H)[n];
-            for (var r = 0; r < bestRows.Count; r++)
-            {
-                var row = bestRows[r];
-                var rowLeft = stageRect.X + Math.Max(0, (stageRect.Width - rowWidths[r]) / 2);
-                var cx = rowLeft;
-                foreach (var idx in row)
-                {
-                    var cw = cardWidths[idx];
-                    var ch = cardHeights[idx];
-                    var cy = curRowY + (rowHeights[r] - ch) / 2;
-                    cardPlacements[idx] = (cx, cy, cw, ch);
-                    if (cx < minCardLeft) minCardLeft = cx;
-                    if (cx + cw > maxCardRight) maxCardRight = cx + cw;
-                    cx += cw + wGap;
-                }
-                curRowY += rowHeights[r] + hGap;
-            }
+            var minCardLeft = cards.Min(c => c.X) + stageRect.X;
 
             // ステージ見出しを配置されたカード群の左端に揃えつつ、単一小窓でも見出し文字が途切れないよう右端まで幅を確保する
-            if (stageHeaderRect is { } sh && minCardLeft < maxCardRight)
+            if (stageHeaderRect is { } sh)
             {
                 stageHeaderRect = new LayoutRect(minCardLeft, sh.Y, Math.Max(0, stageRect.Right - minCardLeft), sh.Height);
             }
 
             for (var i = 0; i < n; i++)
             {
-                var (cx, cy, wcW, wcH) = cardPlacements[i];
+                var (cx, cy, wcW, wcH) = (stageRect.X + cards[i].X, curTop + cards[i].Y, cards[i].Width, cards[i].Height);
                 var cardPadX = Math.Min(thumbPadX, Math.Max(2, wcW / 12));
                 var effHeaderH = wcH >= 64
                     ? Math.Min(cardHeaderH, Math.Max(16, wcH / 4))
@@ -579,7 +443,7 @@ public static class OverviewLayoutCalculator
         var rw = win.Width > 0 ? Math.Clamp(win.Width, minW, waW) : waW * 0.55;
         var rh = win.Height > 0 ? Math.Clamp(win.Height, minH, waH) : waH * 0.55;
 
-        // 極端な細長・縦長窓はアスペクト比を穏やかに丸めて行配置の崩れを防ぐ
+        // 極端な細長・縦長窓はアスペクト比を穏やかに丸めて全体の縮尺が下がりすぎるのを防ぐ
         var aspect = rw / Math.Max(1.0, rh);
         if (aspect > 2.35)
         {
@@ -602,108 +466,16 @@ public static class OverviewLayoutCalculator
         return (rw, rh);
     }
 
-    /// <summary>表示順を保ったまま、各行の幅合計の最大値が最小になるよう n 枚のウィンドウを rowCount 行へ最適分割する。</summary>
-    private static List<int[]> PartitionRowsBalanced(double[] weights, int rowCount)
+    /// <summary>極小解像度で最小サイズのカードを置き切れないときの、はみ出さない均等グリッド。</summary>
+    private static LayoutRect[] EvenGrid(int count, int availW, int availH, int wGap, int hGap)
     {
-        var n = weights.Length;
-        rowCount = Math.Clamp(rowCount, 1, n);
-        if (rowCount == 1)
-        {
-            return [Enumerable.Range(0, n).ToArray()];
-        }
-
-        var prefix = new double[n + 1];
-        for (var i = 0; i < n; i++) prefix[i + 1] = prefix[i] + weights[i];
-
-        var dp = new double[n + 1, rowCount + 1];
-        var split = new int[n + 1, rowCount + 1];
-        for (var i = 0; i <= n; i++)
-        {
-            for (var r = 0; r <= rowCount; r++) dp[i, r] = double.PositiveInfinity;
-        }
-        for (var i = 1; i <= n; i++) dp[i, 1] = prefix[i];
-
-        for (var r = 2; r <= rowCount; r++)
-        {
-            for (var i = r; i <= n; i++)
-            {
-                for (var cut = r - 1; cut < i; cut++)
-                {
-                    var cost = Math.Max(dp[cut, r - 1], prefix[i] - prefix[cut]);
-                    if (cost < dp[i, r])
-                    {
-                        dp[i, r] = cost;
-                        split[i, r] = cut;
-                    }
-                }
-            }
-        }
-
-        var rows = new List<int[]>(rowCount);
-        var cur = n;
-        for (var r = rowCount; r >= 2; r--)
-        {
-            var cut = split[cur, r];
-            var slice = new int[cur - cut];
-            for (var k = 0; k < slice.Length; k++) slice[k] = cut + k;
-            rows.Add(slice);
-            cur = cut;
-        }
-        var first = new int[cur];
-        for (var k = 0; k < cur; k++) first[k] = k;
-        rows.Add(first);
-        rows.Reverse();
-        return rows;
-    }
-
-    private static double SolveMaxScale(
-        List<int[]> rows,
-        double[] baseW,
-        double[] baseH,
-        int availW,
-        int availH,
-        int wGap,
-        int hGap,
-        int chromeW,
-        int chromeH,
-        int minCardW,
-        int minCardH,
-        double maxScale)
-    {
-        bool Fits(double k)
-        {
-            var totalH = Math.Max(0, rows.Count - 1) * hGap;
-            foreach (var row in rows)
-            {
-                var rowW = Math.Max(0, row.Length - 1) * wGap;
-                var rowH = 0;
-                foreach (var idx in row)
-                {
-                    var cw = Math.Max(minCardW, (int)Math.Round(baseW[idx] * k) + chromeW);
-                    var ch = Math.Max(minCardH, (int)Math.Round(baseH[idx] * k) + chromeH);
-                    rowW += cw;
-                    if (ch > rowH) rowH = ch;
-                }
-                if (rowW > availW) return false;
-                totalH += rowH;
-                if (totalH > availH) return false;
-            }
-            return true;
-        }
-
-        const double minScale = 0.02;
-        if (!Fits(minScale)) return 0.0;
-        if (Fits(maxScale)) return maxScale;
-
-        var lo = minScale;
-        var hi = maxScale;
-        for (var iter = 0; iter < 20; iter++)
-        {
-            var mid = (lo + hi) * 0.5;
-            if (Fits(mid)) lo = mid;
-            else hi = mid;
-        }
-        return lo;
+        var cols = (int)Math.Ceiling(Math.Sqrt(count));
+        var rows = (int)Math.Ceiling((double)count / cols);
+        var cellW = Math.Max(1, (availW - (cols - 1) * wGap) / cols);
+        var cellH = Math.Max(1, (availH - (rows - 1) * hGap) / rows);
+        return Enumerable.Range(0, count)
+            .Select(i => new LayoutRect(i % cols * (cellW + wGap), i / cols * (cellH + hGap), cellW, cellH))
+            .ToArray();
     }
 
     public static LayoutRect FitThumbnailRect(LayoutRect box, int srcW, int srcH)
