@@ -22,6 +22,10 @@ public sealed class SpacesController
     private const int McRefocusDelayMs = 180;
     private const int McThumbRefreshDelayMs = 120;
     private const double TaskbarClickFollowSeconds = 0.5;
+    private const double TaskSwitcherShellGraceSeconds = 0.45;
+    private const double UserInputQuickFollowMinSeconds = 0.25;
+    private const int UserInputAdvanceMinMs = 200;
+    private const int UserInputRecencyMaxMs = 180;
     private const int FollowCandidateLimit = 32;
     private const int RecentForegroundLimit = 8;
 
@@ -112,6 +116,16 @@ public sealed class SpacesController
     private bool _elevatedNoticeShown;
     private bool _displaySettling;
     private long? _lastTaskbarClickAt;
+    private bool _taskSwitcherActive;
+    private long _taskSwitcherOpenedAt;
+    private long? _taskSwitcherGraceStartAt;
+    private bool _pendingFollowFromTaskSwitcher;
+    private long _pendingFollowSwitcherOpenedAt;
+    private (string MonitorId, int SpaceIndex)? _pendingFollowSwitcherScope;
+    private bool _pendingFollowSwitchKeyActive;
+    private (string MonitorId, int SpaceIndex)? _pendingFollowSwitchKeyScope;
+    private (string MonitorId, int SpaceIndex)? _pendingHiddenFollowTarget;
+    private readonly Dictionary<long, uint> _hideInputTicks = [];
     private string? _overviewWarningMessage;
     private string? _readyUpdateVersion;
     private string? _announcedUpdateVersion;
@@ -1061,6 +1075,7 @@ public sealed class SpacesController
         }
         _displaySettling = true;
         CancelPendingFollow();
+        _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerMcThumbRefresh);
         _timers.Cancel(TimerMcRefocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -1180,6 +1195,27 @@ public sealed class SpacesController
     {
         _timers.Cancel(TimerFollowForeground);
         _followCandidates.Clear();
+        _taskSwitcherActive = false;
+        _taskSwitcherGraceStartAt = null;
+        _pendingFollowFromTaskSwitcher = false;
+        _pendingFollowSwitcherScope = null;
+        _pendingFollowSwitchKeyActive = false;
+        _pendingFollowSwitchKeyScope = null;
+        _pendingHiddenFollowTarget = null;
+    }
+
+    public void OnOwnWindowActivated()
+    {
+        if (_shuttingDown) return;
+        _timers.Cancel(TimerPreFocus);
+        _timers.Cancel(TimerDelayedFocus);
+        _taskSwitcherActive = false;
+        _taskSwitcherGraceStartAt = null;
+        _pendingFollowFromTaskSwitcher = false;
+        _pendingFollowSwitcherScope = null;
+        _pendingFollowSwitchKeyActive = false;
+        _pendingFollowSwitchKeyScope = null;
+        _pendingHiddenFollowTarget = null;
     }
 
     public void OnTaskbarMouseDown(bool cacheable = true)
@@ -1350,13 +1386,129 @@ public sealed class SpacesController
     {
         if (_shuttingDown) return;
 
-        if (_platform.IsPreCoverActive && !_platform.IsTaskbarWindow(hwnd) && LocateHiddenForeground(hwnd, rootOwner) is null)
+        if (_platform.IsForegroundStagingWindow(hwnd))
+        {
+            // Windows 11 の遷移中ステージング窓は PreCover やタスクスイッチャー状態を崩さずに素通りさせる
+            return;
+        }
+
+        var activatedAt = _manager.CurrentTimestamp;
+        if (_platform.IsTaskSwitcherWindow(hwnd))
+        {
+            // Windows の Alt+Tab / Win+Tab タスクスイッチャーが開いたことを記録（直後の選択を追従対象にし、残像混入も防ぐ）
+            _taskSwitcherActive = true;
+            _taskSwitcherOpenedAt = activatedAt;
+            _taskSwitcherGraceStartAt = null;
+            _timers.Cancel(TimerPreFocus);
+            _timers.Cancel(TimerDelayedFocus);
+            if (_platform.IsPreCoverActive)
+            {
+                _platform.CancelPreCover(keepCapture: false);
+            }
+            return;
+        }
+
+        // シェル一時窓を挟んだ猶予が期限切れになっていればスイッチャー状態を失効させる
+        if (_taskSwitcherActive &&
+            _taskSwitcherGraceStartAt is long graceStart &&
+            _manager.ElapsedBetween(graceStart, activatedAt).TotalSeconds > TaskSwitcherShellGraceSeconds)
+        {
+            _taskSwitcherActive = false;
+            _taskSwitcherGraceStartAt = null;
+        }
+
+        var inputTickAtEvent = _platform.GetLastInputTick();
+        var sysTickAtEvent = _platform.GetCurrentTickCount();
+        var hiddenLoc = LocateHiddenForeground(hwnd, rootOwner);
+        var trackedActive = hiddenLoc is null && IsTrackedActiveSpaceWindow(hwnd, rootOwner);
+
+        var fromTaskSwitcher = false;
+        var switcherOpenedAt = 0L;
+        if (_taskSwitcherActive)
+        {
+            if (hiddenLoc is not null)
+            {
+                fromTaskSwitcher = true;
+                switcherOpenedAt = _taskSwitcherOpenedAt;
+                _taskSwitcherActive = false;
+                _taskSwitcherGraceStartAt = null;
+            }
+            else if (trackedActive)
+            {
+                // Esc キャンセルや同一スペース内の窓選択ではワンショット状態を即座に消費する
+                _taskSwitcherActive = false;
+                _taskSwitcherGraceStartAt = null;
+            }
+            else
+            {
+                // Win+Tab / Alt+Tab 終了直後に Shell_TrayWnd / Progman 等が一瞬挟まるケースに備えて短い猶予で保持する
+                _taskSwitcherGraceStartAt ??= activatedAt;
+            }
+        }
+
+        var switchKeyActive = false;
+        if (hiddenLoc is { } hl)
+        {
+            var scope = (hl.MonitorId, hl.SpaceIndex);
+            // 隠し窓前面化時のみ GetAsyncKeyState を読み、非隠し窓イベントで押下ラッチを消費しない
+            switchKeyActive = _platform.IsWindowSwitchKeyActiveOrPressed();
+            if (fromTaskSwitcher)
+            {
+                _pendingFollowFromTaskSwitcher = true;
+                _pendingFollowSwitcherOpenedAt = switcherOpenedAt;
+                _pendingFollowSwitcherScope = scope;
+            }
+            else if (_pendingFollowSwitcherScope is { } swScope && swScope != scope)
+            {
+                _pendingFollowFromTaskSwitcher = false;
+                _pendingFollowSwitcherScope = null;
+            }
+
+            if (switchKeyActive)
+            {
+                _pendingFollowSwitchKeyActive = true;
+                _pendingFollowSwitchKeyScope = scope;
+            }
+            else if (_pendingFollowSwitchKeyScope is { } keyScope && keyScope != scope)
+            {
+                _pendingFollowSwitchKeyActive = false;
+                _pendingFollowSwitchKeyScope = null;
+            }
+
+            var effectiveFromSwitcher = _pendingFollowFromTaskSwitcher && _pendingFollowSwitcherScope == scope;
+            var effectiveSwitchKey = _pendingFollowSwitchKeyActive && _pendingFollowSwitchKeyScope == scope;
+            if (!HiddenJustNow(hl.Handle, activatedAt, effectiveFromSwitcher, _pendingFollowSwitcherOpenedAt, inputTickAtEvent, sysTickAtEvent, effectiveSwitchKey))
+            {
+                // 実際に追従対象となる隠し窓イベントのみ、進行中スライドのフォーカス再設定を譲歩させる
+                _pendingHiddenFollowTarget = scope;
+                _timers.Cancel(TimerPreFocus);
+                _timers.Cancel(TimerDelayedFocus);
+            }
+        }
+        else if (trackedActive)
+        {
+            _pendingFollowFromTaskSwitcher = false;
+            _pendingFollowSwitcherScope = null;
+            _pendingFollowSwitchKeyActive = false;
+            _pendingFollowSwitchKeyScope = null;
+            _pendingHiddenFollowTarget = null;
+        }
+
+        if (_platform.IsPreCoverActive && !_platform.IsTaskbarWindow(hwnd) && hiddenLoc is null)
         {
             _platform.CancelPreCover(keepCapture: false);
         }
 
         NoteRecentForeground(hwnd, rootOwner);
-        if (_displaySettling || _platform.IsOverviewVisible) return;
+        if (_displaySettling || _platform.IsOverviewVisible)
+        {
+            _pendingFollowFromTaskSwitcher = false;
+            _pendingFollowSwitcherScope = null;
+            _pendingFollowSwitchKeyActive = false;
+            _pendingFollowSwitchKeyScope = null;
+            _pendingHiddenFollowTarget = null;
+            return;
+        }
 
         _followCandidates.Add((hwnd, rootOwner));
         if (_followCandidates.Count > FollowCandidateLimit)
@@ -1364,28 +1516,97 @@ public sealed class SpacesController
             _followCandidates.RemoveRange(0, _followCandidates.Count - FollowCandidateLimit);
         }
 
-        var activatedAt = _manager.CurrentTimestamp;
         // 前面化の時点でまだ管理していない持ち主なしの窓か（後の整理で今のスペースへ取り込まれる前に判定しておく）
         var newUnownedWindow = hwnd > 0 && _manager.LocateWindow(hwnd) is null && _platform.GetOwnerChain(hwnd).Count == 0;
         _timers.SetOnce(TimerFollowForeground, TransitionTimings.FollowForegroundDelayMs,
-            () => FollowForeground(hwnd, rootOwner, activatedAt, newUnownedWindow));
+            () => FollowForeground(hwnd, rootOwner, activatedAt, newUnownedWindow, inputTickAtEvent, sysTickAtEvent));
     }
 
-    private void FollowForeground(long hwnd, long rootOwner, long activatedAt, bool newUnownedWindow = false)
+    private void FollowForeground(
+        long hwnd,
+        long rootOwner,
+        long activatedAt,
+        bool newUnownedWindow = false,
+        uint? inputTickAtEvent = null,
+        uint? sysTickAtEvent = null)
     {
         var candidates = _followCandidates.ToList();
         _followCandidates.Clear();
+        var pendingFromSwitcher = _pendingFollowFromTaskSwitcher;
+        var pendingSwitcherOpenedAt = _pendingFollowSwitcherOpenedAt;
+        var pendingSwitcherScope = _pendingFollowSwitcherScope;
+        var pendingSwitchKey = _pendingFollowSwitchKeyActive;
+        var pendingSwitchKeyScope = _pendingFollowSwitchKeyScope;
+        _pendingFollowFromTaskSwitcher = false;
+        _pendingFollowSwitcherScope = null;
+        _pendingFollowSwitchKeyActive = false;
+        _pendingFollowSwitchKeyScope = null;
+        _pendingHiddenFollowTarget = null;
 
         if (_shuttingDown || _displaySettling || _platform.IsOverviewVisible) return;
-        if (_platform.GetForegroundWindow() != hwnd) return;
 
+        var curFg = _platform.GetForegroundWindow();
         var before = LocateHiddenForeground(hwnd, rootOwner);
+        var effectiveHwnd = hwnd;
+        var effectiveRootOwner = rootOwner;
         if (before is null)
         {
-            if (newUnownedWindow) FollowBlockedPeer(hwnd, activatedAt);
-            return;
+            if (curFg == hwnd)
+            {
+                if (newUnownedWindow) FollowBlockedPeer(hwnd, activatedAt, inputTickAtEvent, sysTickAtEvent);
+                return;
+            }
+            // 60ms 待機中に非管理の一時窓が割り込んでタイマーを上書きしても、現在の前面が隠しスペース窓なら追従を継続する
+            if (curFg <= 0) return;
+            var curRoot = _platform.GetRootOwnerWindow(curFg);
+            var curHidden = LocateHiddenForeground(curFg, curRoot);
+            if (curHidden is null) return;
+            before = curHidden;
+            effectiveHwnd = curFg;
+            effectiveRootOwner = curRoot;
+            var curScope = (curHidden.Value.MonitorId, curHidden.Value.SpaceIndex);
+            if (!pendingFromSwitcher && _taskSwitcherActive)
+            {
+                var withinGrace = _taskSwitcherGraceStartAt is not long gs ||
+                                  _manager.ElapsedBetween(gs, _manager.CurrentTimestamp).TotalSeconds <= TaskSwitcherShellGraceSeconds;
+                if (withinGrace)
+                {
+                    pendingFromSwitcher = true;
+                    pendingSwitcherOpenedAt = _taskSwitcherOpenedAt;
+                    pendingSwitcherScope = curScope;
+                }
+                _taskSwitcherActive = false;
+                _taskSwitcherGraceStartAt = null;
+            }
+            if (!pendingSwitchKey && _platform.IsWindowSwitchKeyActiveOrPressed())
+            {
+                pendingSwitchKey = true;
+                pendingSwitchKeyScope = curScope;
+                activatedAt = _manager.CurrentTimestamp;
+                inputTickAtEvent = _platform.GetLastInputTick();
+                sysTickAtEvent = _platform.GetCurrentTickCount();
+            }
         }
-        if (HiddenJustNow(before.Value.Handle, activatedAt)) return;
+        else if (curFg != hwnd)
+        {
+            // 60ms 待機の間に UWP (CoreWindow) や所有子窓へフォーカスが移った場合も、同じ隠しスペースの窓なら追従を継続する
+            var curRootOwner = curFg > 0 ? _platform.GetRootOwnerWindow(curFg) : 0;
+            var curLoc = curFg > 0 ? LocateHiddenForeground(curFg, curRootOwner) : null;
+            if (curLoc is null ||
+                !string.Equals(curLoc.Value.MonitorId, before.Value.MonitorId, StringComparison.Ordinal) ||
+                curLoc.Value.SpaceIndex != before.Value.SpaceIndex)
+            {
+                return;
+            }
+            before = curLoc;
+            effectiveHwnd = curFg;
+            effectiveRootOwner = curRootOwner;
+        }
+
+        var targetScope = (before.Value.MonitorId, before.Value.SpaceIndex);
+        var fromTaskSwitcher = pendingFromSwitcher && pendingSwitcherScope == targetScope;
+        var switchKeyActive = pendingSwitchKey && pendingSwitchKeyScope == targetScope;
+        if (HiddenJustNow(before.Value.Handle, activatedAt, fromTaskSwitcher, pendingSwitcherOpenedAt, inputTickAtEvent, sysTickAtEvent, switchKeyActive)) return;
 
         var (beforeHandle, beforeMonId, beforeIndex) = before.Value;
         var keep = new HashSet<long> { beforeHandle };
@@ -1400,19 +1621,30 @@ public sealed class SpacesController
 
         var visibleOnScreen = Reconcile(showNotice: false, keepInPlace: keep);
 
-        var after = LocateHiddenForeground(hwnd, rootOwner);
+        var after = LocateHiddenForeground(effectiveHwnd, effectiveRootOwner);
         if (after is null) return;
         var (handle, monId, index) = after.Value;
-        if (HiddenJustNow(handle, activatedAt)) return;
+        if (HiddenJustNow(handle, activatedAt, fromTaskSwitcher, pendingSwitcherOpenedAt, inputTickAtEvent, sysTickAtEvent, switchKeyActive)) return;
 
         var mon = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monId);
         if (mon is null) return;
 
-        NoteLastUsedInActiveSpace(monId, excludeA: handle, excludeB: hwnd);
+        _hider.ClearUserMinimized(handle);
+        NoteLastUsedInActiveSpace(monId, excludeA: handle, excludeB: effectiveHwnd);
         _manager.SetSpaceFocus(monId, index, handle);
-        _log?.Info($"前面化された hwnd=0x{handle:X} を追ってスペース {index + 1} へ切り替えます（{monId}）");
+        _log?.Info($"前面化された hwnd=0x{handle:X} を追ってスペース {index + 1} へ切り替えます（{monId}, task_switcher={fromTaskSwitcher}）");
 
-        var contaminated = keep.Any(visibleOnScreen.Contains) || hwnd != handle;
+        // 追従切替へ進む時点で前面がスイッチャーでなければ、切替先スライドのフォーカス設定を阻害しないよう状態を確定解除する
+        if (_taskSwitcherActive)
+        {
+            var fgNow = _platform.GetForegroundWindow();
+            if (fgNow <= 0 || !_platform.IsTaskSwitcherWindow(fgNow))
+            {
+                _taskSwitcherActive = false;
+                _taskSwitcherGraceStartAt = null;
+            }
+        }
+        var contaminated = fromTaskSwitcher || keep.Any(visibleOnScreen.Contains) || effectiveHwnd != handle;
         SwitchToIndex(
             mon,
             index,
@@ -1433,12 +1665,12 @@ public sealed class SpacesController
     /// 持ち主のない新しいダイアログが前面に出て、同じスレッドの窓が別スペースで操作不能（モーダル待ち）になっていれば、
     /// その窓のスペースへ切り替え、ダイアログも連れていく。誤って切り替えないよう、該当する窓がちょうど 1 つのときだけ追う。
     /// </summary>
-    private void FollowBlockedPeer(long hwnd, long activatedAt)
+    private void FollowBlockedPeer(long hwnd, long activatedAt, uint? inputTickAtEvent = null, uint? sysTickAtEvent = null)
     {
         var peer = LocateBlockedPeer(hwnd);
         if (peer is null) return;
         var (handle, monId, index) = peer.Value;
-        if (HiddenJustNow(handle, activatedAt)) return;
+        if (HiddenJustNow(handle, activatedAt, inputTickAtEvent: inputTickAtEvent, sysTickAtEvent: sysTickAtEvent)) return;
 
         var mon = _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monId);
         if (mon is null) return;
@@ -1476,6 +1708,9 @@ public sealed class SpacesController
     {
         var seen = new HashSet<long>();
         if (hwnd > 0 && seen.Add(hwnd)) yield return hwnd;
+        // UWP (CoreWindow) など子ウィンドウ前面化時にトップレベル祖先 (ApplicationFrameWindow 等) へ解決する
+        var root = hwnd > 0 ? _platform.GetRootWindow(hwnd) : 0;
+        if (root > 0 && seen.Add(root)) yield return root;
         // GA_ROOTOWNER は WS_POPUP を持たない所有窓の持ち主へ届かないため、持ち主を 1 段ずつたどる
         foreach (var owner in _platform.GetOwnerChain(hwnd))
         {
@@ -1501,13 +1736,34 @@ public sealed class SpacesController
         return null;
     }
 
-    private bool HiddenJustNow(long handle, long activatedAt)
+    private bool IsTrackedActiveSpaceWindow(long hwnd, long rootOwner)
+    {
+        foreach (var candidate in ForegroundCandidates(hwnd, rootOwner))
+        {
+            var loc = _manager.LocateWindow(candidate);
+            if (loc is null) continue;
+            var status = _manager.GetStatus(loc.Value.MonitorId);
+            return loc.Value.SpaceIndex == status.Current - 1;
+        }
+        return false;
+    }
+
+    private bool HiddenJustNow(
+        long handle,
+        long activatedAt,
+        bool fromTaskSwitcher = false,
+        long switcherOpenedAt = 0,
+        uint? inputTickAtEvent = null,
+        uint? sysTickAtEvent = null,
+        bool switchKeyActive = false)
     {
         if (!_manager.HasRecentHideRequest(handle)) return false;
 
+        var hiddenAtOpt = _manager.HideRequestAt(handle);
+
         // v1.4.1: 隠した直後（2秒以内）でも、隠した後にタスクバーが押され 0.5 秒以内に前面化した退避窓なら追従する
         if (_lastTaskbarClickAt is long clicked &&
-            _manager.HideRequestAt(handle) is long hiddenAt &&
+            hiddenAtOpt is long hiddenAt &&
             clicked > hiddenAt)
         {
             var dt = _manager.ElapsedBetween(clicked, activatedAt).TotalSeconds;
@@ -1520,7 +1776,98 @@ public sealed class SpacesController
                 }
             }
         }
+
+        // Alt+Tab / Win+Tab タスクスイッチャーが隠蔽後に開いていた場合は、保持時間によらずユーザー明示選択として即座に追従する
+        if (fromTaskSwitcher &&
+            hiddenAtOpt is long hAtSw &&
+            switcherOpenedAt > hAtSw)
+        {
+            return false;
+        }
+
+        // クイック Alt+Tab / Alt+Esc（スイッチャー UI が出ない高速切替）: 通常の文字入力・マウス移動を除外するため、
+        // Alt+Tab / Alt+Esc キー操作が確認でき、かつ前面化直近 180ms 以内に新たなユーザー入力がある場合のみ 2 秒待たずに追従する
+        if (switchKeyActive &&
+            hiddenAtOpt is long hAtInput &&
+            _manager.ElapsedBetween(hAtInput, activatedAt).TotalSeconds >= UserInputQuickFollowMinSeconds &&
+            _hideInputTicks.TryGetValue(handle, out var hideTick) &&
+            inputTickAtEvent is uint evTick &&
+            unchecked((int)(evTick - hideTick)) >= UserInputAdvanceMinMs)
+        {
+            if (sysTickAtEvent is not uint nowSysTick)
+            {
+                return false;
+            }
+            var inputAgeMs = unchecked((int)(nowSysTick - evTick));
+            if (inputAgeMs >= -30 && inputAgeMs <= UserInputRecencyMaxMs)
+            {
+                return false;
+            }
+        }
+
         return true;
+    }
+
+    private bool SyncTaskSwitcherExpiry(long fg)
+    {
+        if (!_taskSwitcherActive)
+        {
+            return false;
+        }
+        if (fg > 0 && _platform.IsTaskSwitcherWindow(fg))
+        {
+            _taskSwitcherGraceStartAt = null;
+            return true;
+        }
+        if (fg > 0 && _platform.IsOwnProcessWindow(fg))
+        {
+            // WINEVENT_SKIPOWNPROCESS で OnForegroundChanged が来ない自プロセス窓へ戻っていたら即時解除する
+            _taskSwitcherActive = false;
+            _taskSwitcherGraceStartAt = null;
+            return false;
+        }
+        if (fg > 0 && _platform.IsForegroundStagingWindow(fg))
+        {
+            return true;
+        }
+        // WinEvent 遅延中や欠落（fg == 0 等）時は猶予を開始し、450ms 以内は譲歩しつつ有限時間で自動収束させる
+        var now = _manager.CurrentTimestamp;
+        _taskSwitcherGraceStartAt ??= now;
+        if (_manager.ElapsedBetween(_taskSwitcherGraceStartAt.Value, now).TotalSeconds > TaskSwitcherShellGraceSeconds)
+        {
+            _taskSwitcherActive = false;
+            _taskSwitcherGraceStartAt = null;
+            return false;
+        }
+        return true;
+    }
+
+    private bool IsTaskSwitcherOpenNow()
+    {
+        var fg = _platform.GetForegroundWindow();
+        if (fg > 0 && _platform.IsTaskSwitcherWindow(fg))
+        {
+            return true;
+        }
+        return SyncTaskSwitcherExpiry(fg);
+    }
+
+    private bool ShouldYieldFocusToUserSwitch()
+    {
+        if (_shuttingDown || _displaySettling || _platform.IsOverviewVisible)
+        {
+            return true;
+        }
+        if (IsTaskSwitcherOpenNow())
+        {
+            return true;
+        }
+        var fg = _platform.GetForegroundWindow();
+        if (fg > 0 && _platform.IsOwnProcessWindow(fg))
+        {
+            return true;
+        }
+        return _pendingHiddenFollowTarget is not null;
     }
 
     private void NoteRecentForeground(long hwnd, long rootOwner)
@@ -1617,6 +1964,7 @@ public sealed class SpacesController
         UpdateWindowPlacements(visible, onScreenRects, monitors);
 
         var fg = _platform.GetForegroundWindow();
+        SyncTaskSwitcherExpiry(fg);
         if (fg > 0)
         {
             var fgMon = _platform.MonitorFromWindow(fg);
@@ -1683,6 +2031,10 @@ public sealed class SpacesController
         {
             _windowPlacements.Remove(stale);
         }
+        foreach (var stale in _hideInputTicks.Keys.Where(h => !tracked.Contains(h)).ToList())
+        {
+            _hideInputTicks.Remove(stale);
+        }
         _platform.PruneSpaceSnapshots(_manager.AllSpaceIds(), tracked);
         SyncPreCoverArmed();
         return (visibleOnScreen, restoredTopology);
@@ -1734,6 +2086,7 @@ public sealed class SpacesController
         var targetIdx = statusBefore.Current - 1 + delta;
         if (targetIdx < 0 || targetIdx >= statusBefore.Total)
         {
+            _platform.ClearWindowSwitchKeyLatch();
             _platform.ShowOverlay(monitor, statusBefore);
             return;
         }
@@ -1757,6 +2110,7 @@ public sealed class SpacesController
         var direction = targetIndex > (statusBefore.Current - 1) ? 1 : -1;
 
         var fg = _platform.GetForegroundWindow();
+        SyncTaskSwitcherExpiry(fg);
         if (fg > 0) _manager.NoteFocus(monitor.Id, fg);
 
         var before = _manager.SnapshotState();
@@ -1793,7 +2147,13 @@ public sealed class SpacesController
 
             if (focusTarget is long fh && fh > 0)
             {
-                _timers.SetOnce(TimerPreFocus, PreFocusDelayMs, () => _platform.TryActivateWindow(fh, restoreMinimized: false, behindOverlay: true));
+                _timers.SetOnce(TimerPreFocus, PreFocusDelayMs, () =>
+                {
+                    if (!ShouldYieldFocusToUserSwitch())
+                    {
+                        _platform.TryActivateWindow(fh, restoreMinimized: false, behindOverlay: true);
+                    }
+                });
             }
 
             _platform.AnimateSpaceTransition(
@@ -1803,7 +2163,7 @@ public sealed class SpacesController
                 onFinished: () =>
                 {
                     _platform.ShowOverlay(monitor, statusAfter);
-                    if (focusTarget is long f && f > 0)
+                    if (focusTarget is long f && f > 0 && !ShouldYieldFocusToUserSwitch())
                     {
                         _platform.TryActivateWindow(f, restoreMinimized: false, behindOverlay: false);
                     }
@@ -2360,19 +2720,27 @@ public sealed class SpacesController
             foreach (var w in activeWindows)
             {
                 if (!_platform.IsSameWindowAlive(w)) continue;
-                var rect = ResolveOverviewWindowRect(w.Handle, mon.Id);
+                var isMinimized = _platform.IsWindowMinimized(w.Handle);
+                var rect = isMinimized ? (_platform.GetWindowNormalRect(w.Handle) ?? ResolveOverviewWindowRect(w.Handle, mon.Id)) : ResolveOverviewWindowRect(w.Handle, mon.Id);
+                var isZoomed = !isMinimized && _platform.IsWindowZoomed(w.Handle);
+                var isFullWorkArea = !isMinimized && rect is { } r &&
+                                     r.Width >= mon.WorkArea.Width - 8 &&
+                                     r.Height >= mon.WorkArea.Height - 8;
+                var isMaximized = isZoomed || isFullWorkArea;
+                var cardW = isMaximized ? Math.Max(mon.WorkArea.Width, rect?.Width ?? mon.WorkArea.Width) : (rect?.Width ?? 0);
+                var cardH = isMaximized ? Math.Max(mon.WorkArea.Height, rect?.Height ?? mon.WorkArea.Height) : (rect?.Height ?? 0);
                 var title = _platform.GetWindowTitle(w.Handle);
                 var proc = _platform.GetProcessDisplayName(w.ProcessId);
-                var isMinimized = _platform.IsWindowMinimized(w.Handle);
                 cards.Add(new WindowCardInfo(
                     w.Handle,
                     title,
                     proc,
-                    rect?.Width ?? 900,
-                    rect?.Height ?? 600,
+                    cardW,
+                    cardH,
                     rect,
                     IsFocused: activeFocus.HasValue && activeFocus.Value == w.Handle,
-                    IsMinimized: isMinimized));
+                    IsMinimized: isMinimized,
+                    IsMaximized: isMaximized));
             }
 
             result.Add(new OverviewState(
@@ -2483,8 +2851,12 @@ public sealed class SpacesController
         if (aliveHidden.Count > 0)
         {
             _manager.NoteHidden(aliveHidden);
+            var hideInputTick = _platform.GetLastInputTick();
+            _platform.ClearWindowSwitchKeyLatch();
             foreach (var w in aliveHidden)
             {
+                if (hideInputTick.HasValue) _hideInputTicks[w.Handle] = hideInputTick.Value;
+                else _hideInputTicks.Remove(w.Handle);
                 if (!_hider.Hide(w)) failed++;
             }
         }
@@ -2641,7 +3013,7 @@ public sealed class SpacesController
         if (hwnd <= 0) return;
         _timers.SetOnce(TimerDelayedFocus, DelayedFocusRetryMs, () =>
         {
-            if (_shuttingDown || _platform.IsOverviewVisible) return;
+            if (ShouldYieldFocusToUserSwitch()) return;
             var loc = _manager.LocateWindow(hwnd);
             if (loc is null) return;
             var status = _manager.GetStatus(loc.Value.MonitorId);
@@ -2720,10 +3092,14 @@ public sealed class SpacesController
         var hideSet = plan.Hide.Select(w => w.Handle).ToHashSet();
 
         // 1. Hide（別モニターへ移しながら隠すウィンドウは HideWhileMoving で移動先へ映さずに隠蔽）
+        var hideInputTick = plan.Hide.Count > 0 ? _platform.GetLastInputTick() : null;
+        if (plan.Hide.Count > 0) _platform.ClearWindowSwitchKeyLatch();
         var hideFailed = new List<WindowRef>();
         foreach (var w in plan.Hide)
         {
             _pendingShow.Remove(w);
+            if (hideInputTick.HasValue) _hideInputTicks[w.Handle] = hideInputTick.Value;
+            else _hideInputTicks.Remove(w.Handle);
             bool ok;
             if (relocMap.TryGetValue(w.Handle, out var targetMonId) && monById.TryGetValue(targetMonId, out var targetMon))
             {

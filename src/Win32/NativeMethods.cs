@@ -143,6 +143,7 @@ public static unsafe class NativeMethods
 
     public const int HTCLIENT = 1;
     public const uint TME_LEAVE = 0x00000002;
+    public const int VK_TAB = 0x09;
     public const int VK_RETURN = 0x0D;
     public const int VK_ESCAPE = 0x1B;
     public const int VK_LEFT = 0x25;
@@ -225,6 +226,13 @@ public static unsafe class NativeMethods
         public uint flags;
         public uint time;
         public nuint dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LASTINPUTINFO
+    {
+        public uint cbSize;
+        public uint dwTime;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -439,6 +447,7 @@ public static unsafe class NativeMethods
     [DllImport("user32.dll", SetLastError = true)] public static extern bool GetWindowPlacement(nint hwnd, ref WINDOWPLACEMENT lpwndpl);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowPlacement(nint hwnd, ref WINDOWPLACEMENT lpwndpl);
     [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
     [DllImport("user32.dll")] public static extern nint MonitorFromWindow(nint hwnd, uint dwFlags);
     [DllImport("user32.dll")] public static extern nint MonitorFromPoint(POINT pt, uint dwFlags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool GetMonitorInfoW(nint hMonitor, ref MONITORINFOEXW lpmi);
@@ -457,6 +466,7 @@ public static unsafe class NativeMethods
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessageW(nint hwnd, uint msg, nuint wParam, nint lParam);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern nint SendMessageW(nint hwnd, uint msg, nuint wParam, nint lParam);
     [DllImport("user32.dll")] public static extern short GetKeyState(int nVirtKey);
+    [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll", SetLastError = true)] public static extern nint SetWindowsHookExW(int idHook, HookProc lpfn, nint hMod, uint dwThreadId);
     [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(nint hhk);
     [DllImport("user32.dll")] public static extern nint CallNextHookEx(nint hhk, int nCode, nuint wParam, nint lParam);

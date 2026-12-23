@@ -147,12 +147,26 @@ internal sealed class FloatingDragGhost : IDisposable
         _dpiScale = Math.Clamp(dpiScale, 0.75, 4.0);
         _virtualBounds = virtualBounds;
 
-        var minW = (int)Math.Round(190 * _dpiScale);
-        var maxW = (int)Math.Round(360 * _dpiScale);
-        var minH = (int)Math.Round(122 * _dpiScale);
-        var maxH = (int)Math.Round(236 * _dpiScale);
-        _fullW = Math.Clamp(cardW, minW, Math.Max(minW, maxW));
-        _fullH = Math.Clamp(cardH, minH, Math.Max(minH, maxH));
+        var srcW = Math.Max(1, cardW);
+        var srcH = Math.Max(1, cardH);
+        var minW = 140.0 * _dpiScale;
+        var maxW = 360.0 * _dpiScale;
+        var minH = 100.0 * _dpiScale;
+        var maxH = 260.0 * _dpiScale;
+        var fitScale = 1.0;
+        if (srcW > maxW || srcH > maxH)
+        {
+            fitScale = Math.Min(maxW / srcW, maxH / srcH);
+        }
+        var scaledW = srcW * fitScale;
+        var scaledH = srcH * fitScale;
+        if (scaledW < minW && scaledH < minH)
+        {
+            var upScale = Math.Min(Math.Min(maxW / srcW, maxH / srcH), Math.Max(minW / srcW, minH / srcH));
+            if (upScale > fitScale) fitScale = upScale;
+        }
+        _fullW = Math.Clamp((int)Math.Round(srcW * fitScale), (int)Math.Round(96 * _dpiScale), (int)Math.Round(maxW));
+        _fullH = Math.Clamp((int)Math.Round(srcH * fitScale), (int)Math.Round(72 * _dpiScale), (int)Math.Round(maxH));
 
         _anchorFracX = Math.Clamp(grabOffsetX / (double)Math.Max(1, cardW), 0.05, 0.95);
         _anchorFracY = Math.Clamp(grabOffsetY / (double)Math.Max(1, cardH), 0.05, 0.95);
@@ -2074,18 +2088,23 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 
         // 上部ヘッダー帯: フォーカス時 6.5s アクセントドット + タイトル/アプリ名
         var titleX = card.TitleRect.X;
-        if (card.IsFocused && !isDraggedSelf)
+        if (card.IsFocused && !isDraggedSelf && card.TitleRect.Width >= (int)Math.Round(18 * s))
         {
-            var dotSz = 6.5f * s;
+            var dotSz = Math.Min(6.5f * s, Math.Max(4f, card.TitleRect.Height * 0.28f));
             GdiPlusHelper.DrawRoundedBox(g, titleX, card.TitleRect.CenterY - dotSz * 0.5f, dotSz, dotSz, dotSz * 0.5f, theme.AccentArgb);
             titleX += (int)Math.Round(dotSz + 6 * s);
         }
         var displayTitle = !string.IsNullOrWhiteSpace(card.Title)
             ? card.Title
             : (!string.IsNullOrWhiteSpace(card.ProcessName) ? card.ProcessName : "(無題)");
-        GdiPlusHelper.DrawText(g, family, displayTitle,
-            new LayoutRect(titleX, card.TitleRect.Y, Math.Max(16, card.TitleRect.Right - titleX), card.TitleRect.Height),
-            11.5f * s, isDraggedSelf ? 0x77A6A6AAu : theme.TextPrimaryArgb, bold: card.IsFocused, align: 0);
+        var titleAvailW = card.TitleRect.Right - titleX;
+        if (titleAvailW >= 8)
+        {
+            var titleFontPx = Math.Min(11.5f * s, Math.Max(8f, card.TitleRect.Height * 0.46f));
+            GdiPlusHelper.DrawText(g, family, displayTitle,
+                new LayoutRect(titleX, card.TitleRect.Y, titleAvailW, card.TitleRect.Height),
+                titleFontPx, isDraggedSelf ? 0x77A6A6AAu : theme.TextPrimaryArgb, bold: card.IsFocused, align: 0);
+        }
 
         // ホバー時のみ表示する隣スペースクイック移動ピル (← N / M →)
         if (isHovered)
@@ -2095,14 +2114,16 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 var hov = _hover.Kind == "move_left" && _hover.Value == card.Hwnd;
                 GdiPlusHelper.DrawRoundedBox(g, ml, ml.Height * 0.5f, hov ? theme.AccentArgb : 0xCC363636u, hov ? theme.AccentBrightArgb : 0x48FFFFFFu, 1f);
                 var txt = ml.Width >= (int)Math.Round(36 * s) ? $"← {card.MoveLeftSpaceNumber}" : "←";
-                GdiPlusHelper.DrawText(g, family, txt, ml, 10.5f * s, hov ? theme.AccentFgArgb : theme.TextPrimaryArgb, bold: true, align: 1);
+                var pillFontPx = Math.Min(10.5f * s, Math.Max(7.5f, ml.Height * 0.52f));
+                GdiPlusHelper.DrawText(g, family, txt, ml, pillFontPx, hov ? theme.AccentFgArgb : theme.TextPrimaryArgb, bold: true, align: 1);
             }
             if (card.MoveRightRect is { } mr)
             {
                 var hov = _hover.Kind == "move_right" && _hover.Value == card.Hwnd;
                 GdiPlusHelper.DrawRoundedBox(g, mr, mr.Height * 0.5f, hov ? theme.AccentArgb : 0xCC363636u, hov ? theme.AccentBrightArgb : 0x48FFFFFFu, 1f);
                 var txt = mr.Width >= (int)Math.Round(36 * s) ? $"{card.MoveRightSpaceNumber} →" : "→";
-                GdiPlusHelper.DrawText(g, family, txt, mr, 10.5f * s, hov ? theme.AccentFgArgb : theme.TextPrimaryArgb, bold: true, align: 1);
+                var pillFontPx = Math.Min(10.5f * s, Math.Max(7.5f, mr.Height * 0.52f));
+                GdiPlusHelper.DrawText(g, family, txt, mr, pillFontPx, hov ? theme.AccentFgArgb : theme.TextPrimaryArgb, bold: true, align: 1);
             }
         }
 
@@ -2110,7 +2131,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         var tr = card.ThumbRect;
         if (card.IsMinimized || !_thumbs.ContainsKey(card.Hwnd))
         {
-            // 最小化中 / 非 DWM: すりガラスカード + 「最小化中」ピルバッジ + 1〜2 行タイトル
+            // 最小化中 / 非 DWM: すりガラスカード + 「最小化中」ピルバッジ + 収まる場合のみ 1〜2 行タイトル
             GdiPlusHelper.DrawRoundedBox(g, tr, 6f * s, 0xCC1E222Au, 0x2CFFFFFFu, 1f);
             if (!card.IsMinimized)
             {
@@ -2121,14 +2142,37 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                     return;
                 }
             }
-            var badgeW = Math.Min(tr.Width - 16, (int)Math.Round(76 * s));
-            var badgeH = Math.Max(18, (int)Math.Round(22 * s));
-            var badgeR = new LayoutRect(tr.CenterX - badgeW / 2, tr.CenterY - badgeH - (int)Math.Round(4 * s), badgeW, badgeH);
-            GdiPlusHelper.DrawRoundedBox(g, badgeR, badgeH * 0.5f, 0x38FFFFFFu, 0x44FFFFFFu, 1f);
-            GdiPlusHelper.DrawText(g, family, card.IsMinimized ? "最小化中" : "プレビューなし", badgeR, 10.2f * s, theme.TextPrimaryArgb, bold: true, align: 1);
-            GdiPlusHelper.DrawText(g, family, displayTitle,
-                new LayoutRect(tr.X + 12, badgeR.Bottom + (int)Math.Round(6 * s), Math.Max(20, tr.Width - 24), (int)Math.Round(34 * s)),
-                11.2f * s, theme.TextSecondaryArgb, bold: false, align: 1, lineAlign: 0, singleLine: false);
+            var badgeText = card.IsMinimized ? "最小化中" : "プレビューなし";
+            var badgeH = Math.Min(Math.Max(14, (int)Math.Round(22 * s)), Math.Max(0, tr.Height - 4));
+            var badgeFontPx = Math.Min(10.2f * s, Math.Max(7.5f, badgeH * 0.50f));
+            var badgePadX = Math.Max(6, (int)Math.Round(badgeH * 0.5f));
+            var badgeW = Math.Clamp(EstimatePillWidth(badgeText, badgeFontPx, badgePadX), 0, Math.Max(0, tr.Width - 8));
+            if (badgeW >= 24 && badgeH >= 14)
+            {
+                var badgeTextPad = Math.Min(badgePadX, Math.Max(2, badgeW / 6));
+                var subGap = Math.Max(2, (int)Math.Round(6 * s));
+                var minSubH = Math.Max(12, (int)Math.Round(16 * s));
+                if (tr.Width >= 32 && tr.Height >= badgeH + subGap + minSubH + 6)
+                {
+                    var subH = Math.Min((int)Math.Round(34 * s), tr.Height - badgeH - subGap - 6);
+                    var totalH = badgeH + subGap + subH;
+                    var topY = tr.Y + (tr.Height - totalH) / 2;
+                    var badgeR = new LayoutRect(tr.CenterX - badgeW / 2, topY, badgeW, badgeH);
+                    var badgeTextR = new LayoutRect(badgeR.X + badgeTextPad, badgeR.Y, Math.Max(8, badgeR.Width - badgeTextPad * 2), badgeR.Height);
+                    GdiPlusHelper.DrawRoundedBox(g, badgeR, badgeH * 0.5f, 0x38FFFFFFu, 0x44FFFFFFu, 1f);
+                    GdiPlusHelper.DrawText(g, family, badgeText, badgeTextR, badgeFontPx, theme.TextPrimaryArgb, bold: true, align: 1);
+                    GdiPlusHelper.DrawText(g, family, displayTitle,
+                        new LayoutRect(tr.X + 8, badgeR.Bottom + subGap, Math.Max(12, tr.Width - 16), subH),
+                        Math.Min(11.2f * s, Math.Max(8f, subH * 0.48f)), theme.TextSecondaryArgb, bold: false, align: 1, lineAlign: 0, singleLine: subH < (int)Math.Round(26 * s));
+                }
+                else
+                {
+                    var badgeR = new LayoutRect(tr.CenterX - badgeW / 2, tr.Y + (tr.Height - badgeH) / 2, badgeW, badgeH);
+                    var badgeTextR = new LayoutRect(badgeR.X + badgeTextPad, badgeR.Y, Math.Max(8, badgeR.Width - badgeTextPad * 2), badgeR.Height);
+                    GdiPlusHelper.DrawRoundedBox(g, badgeR, badgeH * 0.5f, 0x38FFFFFFu, 0x44FFFFFFu, 1f);
+                    GdiPlusHelper.DrawText(g, family, badgeText, badgeTextR, badgeFontPx, theme.TextPrimaryArgb, bold: true, align: 1);
+                }
+            }
         }
         else
         {

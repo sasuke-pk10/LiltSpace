@@ -165,6 +165,24 @@ public interface IPlatformAdapter
     void CancelPreCover(bool keepCapture = false) { }
     void SetPreCoverArmed(bool armed) { }
     bool IsTaskbarWindow(long hwnd) => false;
+    /// <summary>Windows の Alt+Tab / Win+Tab タスクスイッチャー等のシェル切替 UI ウィンドウなら true。</summary>
+    bool IsTaskSwitcherWindow(long hwnd) => false;
+    /// <summary>Windows 11 の遷移中ステージング窓 (ForegroundStaging) なら true。</summary>
+    bool IsForegroundStagingWindow(long hwnd) => false;
+    /// <summary>自プロセス（設定ウィンドウ・トレイメニュー等）が所有するウィンドウなら true。</summary>
+    bool IsOwnProcessWindow(long hwnd) => false;
+    /// <summary>最後のユーザー入力（キーボード・マウス）のシステムティック（ms）。取得不能時は null。</summary>
+    uint? GetLastInputTick() => null;
+    /// <summary>現在のシステムティック（ms、GetLastInputTick と同基準）。取得不能時は null。</summary>
+    uint? GetCurrentTickCount() => null;
+    /// <summary>Alt+Tab / Alt+Esc のウィンドウ切替キーが押下中または直前の隠蔽以降に押されたなら true。</summary>
+    bool IsWindowSwitchKeyActiveOrPressed() => false;
+    /// <summary>隠蔽操作前の Alt/Tab/Esc 押下ラッチを掃き出す。</summary>
+    void ClearWindowSwitchKeyLatch() { }
+    /// <summary>GA_ROOT 相当のトップレベル祖先 HWND（UWP の CoreWindow → ApplicationFrameWindow 解決用）。</summary>
+    long GetRootWindow(long hwnd) => hwnd;
+    /// <summary>GA_ROOTOWNER 相当のルート所有者 HWND。</summary>
+    long GetRootOwnerWindow(long hwnd) => hwnd;
     void RefreshTaskbarRects() { }
 
     void PruneSpaceSnapshots(HashSet<int> validSpaceIds, HashSet<long>? validWindowHandles = null);
