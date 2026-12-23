@@ -158,6 +158,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public Action? OnEndSessionCanceled { get; set; }
     public Action<bool>? OnEndSession { get; set; }
     public Action<long, long>? OnForegroundChanged { get; set; }
+    public Action? OnOwnWindowActivated { get; set; }
     public Action<long, long>? OnWindowMinimized { get; set; }
     public Action<long, long>? OnWindowRestored { get; set; }
     public Action<bool>? OnTaskbarMouseDown { get; set; }
@@ -207,7 +208,10 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             },
         };
         _flyout = new Win32TrayFlyoutMenu(this, DispatchMenuCommand, _ => { }, _themeId);
-        _settingsWindow = new Win32SettingsWindow();
+        _settingsWindow = new Win32SettingsWindow
+        {
+            OnActivated = () => OnOwnWindowActivated?.Invoke(),
+        };
 
         AddOrUpdateTrayIcon(add: true);
     }
@@ -662,6 +666,14 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         return false;
     }
 
+    private static readonly HashSet<string> TaskSwitcherClasses = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "XamlExplorerHostIslandWindow",
+        "MultitaskingViewFrame",
+        "TaskSwitcherWnd",
+        "TaskSwitcherOverlayWnd",
+    };
+
     public bool IsTaskbarWindow(long hwnd)
     {
         if (hwnd <= 0) return false;
@@ -678,6 +690,80 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         if (ShellNonTaskbarClasses.Contains(cls)) return false;
         NativeMethods.GetWindowThreadProcessId(root, out var pid);
         return pid != 0 && pid == _trayPid;
+    }
+
+    public bool IsTaskSwitcherWindow(long hwnd)
+    {
+        if (hwnd <= 0) return false;
+        var root = NativeMethods.GetAncestor((nint)hwnd, NativeMethods.GA_ROOT);
+        if (root == 0) root = (nint)hwnd;
+        var cls = Win32WindowEnumerator.GetClassName(root);
+        if (!TaskSwitcherClasses.Contains(cls)) return false;
+        if (string.Equals(cls, "XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase))
+        {
+            EnsureTaskbarInfo();
+            NativeMethods.GetWindowThreadProcessId(root, out var pid);
+            if (_trayPid == 0 || pid != _trayPid) return false;
+            // タスクバー直上の小さな XAML フライアウト/オーバーフロー窓を除外し、Alt+Tab / Win+Tab 本体のみを対象にする
+            if (!NativeMethods.GetWindowRect(root, out var r) ||
+                (r.Right - r.Left) < 260 || (r.Bottom - r.Top) < 140)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public bool IsForegroundStagingWindow(long hwnd)
+    {
+        if (hwnd <= 0) return false;
+        var root = NativeMethods.GetAncestor((nint)hwnd, NativeMethods.GA_ROOT);
+        if (root == 0) root = (nint)hwnd;
+        return string.Equals(Win32WindowEnumerator.GetClassName(root), "ForegroundStaging", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public bool IsOwnProcessWindow(long hwnd)
+    {
+        if (hwnd <= 0) return false;
+        NativeMethods.GetWindowThreadProcessId((nint)hwnd, out var pid);
+        return pid != 0 && (int)pid == OwnPid;
+    }
+
+    public uint? GetLastInputTick()
+    {
+        var info = new NativeMethods.LASTINPUTINFO { cbSize = (uint)Marshal.SizeOf<NativeMethods.LASTINPUTINFO>() };
+        return NativeMethods.GetLastInputInfo(ref info) ? info.dwTime : null;
+    }
+
+    public uint? GetCurrentTickCount() => unchecked((uint)Environment.TickCount);
+
+    public void ClearWindowSwitchKeyLatch()
+    {
+        _ = NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU);
+        _ = NativeMethods.GetAsyncKeyState(NativeMethods.VK_TAB);
+        _ = NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE);
+    }
+
+    public bool IsWindowSwitchKeyActiveOrPressed()
+    {
+        var alt = NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU);
+        var tab = NativeMethods.GetAsyncKeyState(NativeMethods.VK_TAB);
+        var esc = NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE);
+        return (alt & 0x8001) != 0 && ((tab & 0x8001) != 0 || (esc & 0x8001) != 0);
+    }
+
+    public long GetRootWindow(long hwnd)
+    {
+        if (hwnd <= 0) return 0;
+        var root = (long)NativeMethods.GetAncestor((nint)hwnd, NativeMethods.GA_ROOT);
+        return root > 0 ? root : hwnd;
+    }
+
+    public long GetRootOwnerWindow(long hwnd)
+    {
+        if (hwnd <= 0) return 0;
+        var root = (long)NativeMethods.GetAncestor((nint)hwnd, NativeMethods.GA_ROOTOWNER);
+        return root > 0 ? root : hwnd;
     }
 
     private static bool IsTaskbarThumbnailVisible()

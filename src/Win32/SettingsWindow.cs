@@ -329,6 +329,8 @@ public sealed class Win32SettingsWindow : IDisposable
         if (_visible) Redraw();
     }
 
+    public Action? OnActivated { get; set; }
+
     public Win32SettingsWindow()
     {
         _wndProcDelegate = WndProc;
@@ -890,6 +892,15 @@ public sealed class Win32SettingsWindow : IDisposable
     {
         if (msg == NativeMethods.WM_ERASEBKGND) return 1;
         if (msg == NativeMethods.WM_PAINT) { OnPaint(); return 0; }
+
+        if (msg == NativeMethods.WM_ACTIVATE)
+        {
+            if ((wParam & 0xFFFF) != 0 && ((wParam >> 16) & 0xFFFF) == 0)
+            {
+                OnActivated?.Invoke();
+            }
+            return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
 
         if (msg == NativeMethods.WM_CLOSE)
         {

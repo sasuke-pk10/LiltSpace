@@ -300,6 +300,7 @@ public static class Program
                 if (isAppUpdate) StopWatchdog();
             };
             host.OnForegroundChanged = controller.OnForegroundChanged;
+            host.OnOwnWindowActivated = controller.OnOwnWindowActivated;
             host.OnWindowMinimized = controller.OnWindowMinimized;
             host.OnWindowRestored = controller.OnWindowRestored;
             host.OnTaskbarMouseDown = controller.OnTaskbarMouseDown;

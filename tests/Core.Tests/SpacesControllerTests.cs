@@ -37,6 +37,7 @@ public sealed partial class SpacesControllerTests
         public readonly HashSet<long> KeptMinimizedHandles = [];
         public readonly List<long> HideCalls = [];
         public readonly List<long> ShowCalls = [];
+        public readonly List<long> ClearedUserMinimized = [];
         public Action<long>? OnHideCallback { get; set; }
         public bool ParkEnabled { get; set; } = true;
         public string HideMode { get; private set; } = AppSettings.DefaultHideMode;
@@ -64,6 +65,11 @@ public sealed partial class SpacesControllerTests
 
         public bool IsParked(WindowRef window) => ParkedHandles.Contains(window.Handle);
         public bool IsKeptMinimized(WindowRef window) => KeptMinimizedHandles.Contains(window.Handle);
+        public void ClearUserMinimized(long hwnd)
+        {
+            ClearedUserMinimized.Add(hwnd);
+            KeptMinimizedHandles.Remove(hwnd);
+        }
         public bool ParksWindows() => ParkEnabled && HideMode == AppSettings.HideModeMinimize;
         public bool HasMinimizedHidden() => HideMode == AppSettings.HideModeMinimize && HiddenHandles.Except(ParkedHandles).Any();
     }
@@ -147,7 +153,27 @@ public sealed partial class SpacesControllerTests
         public Dictionary<long, List<long>> OwnerChains { get; } = [];
         public HashSet<long> DisabledHandles { get; } = [];
         public Dictionary<long, int> ThreadIds { get; } = [];
+        public HashSet<long> TaskSwitcherHandles { get; } = [];
+        public HashSet<long> ForegroundStagingHandles { get; } = [];
+        public HashSet<long> OwnProcessHandles { get; } = [];
+        public uint? LastInputTick { get; set; }
+        public uint? CurrentTickCount { get; set; }
+        public bool WindowSwitchKeyActive { get; set; }
+        public bool DeferSlideFinish { get; set; }
+        public Action? PendingSlideFinish { get; private set; }
+        public Dictionary<long, long> RootWindows { get; } = [];
+        public Dictionary<long, long> RootOwnerWindows { get; } = [];
+        public List<(string MonitorId, bool CacheSource, bool PreferCached)> TransitionBegins { get; } = [];
         public IReadOnlyList<long> GetOwnerChain(long hwnd) => OwnerChains.TryGetValue(hwnd, out var chain) ? chain : [];
+        public bool IsTaskSwitcherWindow(long hwnd) => TaskSwitcherHandles.Contains(hwnd);
+        public bool IsForegroundStagingWindow(long hwnd) => ForegroundStagingHandles.Contains(hwnd);
+        public bool IsOwnProcessWindow(long hwnd) => OwnProcessHandles.Contains(hwnd);
+        public uint? GetLastInputTick() => LastInputTick;
+        public uint? GetCurrentTickCount() => CurrentTickCount;
+        public bool IsWindowSwitchKeyActiveOrPressed() => WindowSwitchKeyActive;
+        public void ClearWindowSwitchKeyLatch() => WindowSwitchKeyActive = false;
+        public long GetRootWindow(long hwnd) => RootWindows.TryGetValue(hwnd, out var r) ? r : hwnd;
+        public long GetRootOwnerWindow(long hwnd) => RootOwnerWindows.TryGetValue(hwnd, out var r) ? r : hwnd;
         public bool IsWindowEnabled(long hwnd) => !DisabledHandles.Contains(hwnd);
         public int GetWindowThreadId(long hwnd) => ThreadIds.TryGetValue(hwnd, out var tid) ? tid : 0;
         public bool TryActivateWindow(long hwnd, bool restoreMinimized = true, bool behindOverlay = false)
@@ -184,6 +210,7 @@ public sealed partial class SpacesControllerTests
         {
             SlideBeginCount++;
             IsPreCoverActive = false;
+            TransitionBegins.Add((monitor.Id, cacheSourceSnapshot, preferCachedSource));
             Events.Add($"slide_begin:{monitor.Id}");
         }
         public void AnimateSpaceTransition(int targetSpaceId = 0, IEnumerable<long>? targetWindowHandles = null, Action? onPanStarted = null, Action? onFinished = null, SlideLanding? landing = null)
@@ -192,6 +219,11 @@ public sealed partial class SpacesControllerTests
             LastLanding = landing;
             Events.Add("slide_pan_start");
             onPanStarted?.Invoke();
+            if (DeferSlideFinish)
+            {
+                PendingSlideFinish = onFinished;
+                return;
+            }
             Events.Add("slide_finish");
             onFinished?.Invoke();
         }
@@ -1384,6 +1416,370 @@ public sealed partial class SpacesControllerTests
             var hideIdx = platform2.Events.IndexOf($"hide:{wInactiveLive.Handle}");
             Assert.True(capIdx >= 0 && hideIdx > capIdx, $"Expected pre-capture before hide, got: {string.Join(", ", platform2.Events)}");
             Assert.DoesNotContain(wInactiveMin.Handle, platform2.CapturedPreviews);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void AltTab_TaskSwitcher_And_UserInput_Follow_Hidden_Window_With_Slide_On_Its_Monitor()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var time = new ManualTimeProvider();
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var timers = new FakeTimerScheduler();
+            var wM1a = new WindowRef(101, 1, "AppM1A");
+            var wM1b = new WindowRef(102, 2, "AppM1B");
+            var wM2a = new WindowRef(201, 3, "AppM2A");
+            var wM2b = new WindowRef(202, 4, "AppM2B");
+            platform.AllWindows.Add(new(wM1a, "M1"));
+            platform.AllWindows.Add(new(wM2a, "M2"));
+            platform.LastInputTick = 10_000;
+
+            var ctrl = new SpacesController(
+                new SpaceManager(time), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+
+            // M1, M2 それぞれにスペース 2 を作り、wM1a / wM2a を非アクティブスペース 1 に隠した直後を作る
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            platform.AllWindows.Add(new(wM1b, "M1"));
+            ctrl.AddSpaceOnTargetMonitor("M2");
+            platform.AllWindows.Add(new(wM2b, "M2"));
+            ctrl.Reconcile(showNotice: false);
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M1"));
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M2"));
+
+            // 1. OS フォーカス跳ね返り（入力時刻が進んでおらず、スイッチャー経由でもない）は 2 秒以内なら従来どおり抑止
+            time.AdvanceSeconds(0.15);
+            platform.ForegroundHwnd = wM1a.Handle;
+            ctrl.OnForegroundChanged(wM1a.Handle, wM1a.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M1"));
+
+            // 2a. 切替から 0.4 秒後、通常のマウス移動・タイピング（Alt+Tab/Alt+Esc キーなし）で入力時刻が直近 50ms にあっても OS 跳ね返りは抑止
+            time.AdvanceSeconds(0.40);
+            platform.LastInputTick = 10_550;
+            platform.CurrentTickCount = 10_600;
+            platform.WindowSwitchKeyActive = false;
+            platform.ForegroundHwnd = wM1a.Handle;
+            ctrl.OnForegroundChanged(wM1a.Handle, wM1a.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M1"));
+
+            // 2b. クイック Alt+Tab（Alt+Tab キー確認 + 入力時刻が 400ms 進行かつ直近 180ms 以内）で M1 の wM1a を選択 → スライド付きで M1 スペース 1 へ移動
+            platform.WindowSwitchKeyActive = true;
+            platform.Events.Clear();
+            platform.TransitionBegins.Clear();
+            platform.ForegroundHwnd = wM1a.Handle;
+            ctrl.OnForegroundChanged(wM1a.Handle, wM1a.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(1, 2), ctrl.Manager.GetStatus("M1"));
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M2"));
+            Assert.Contains("slide_begin:M1", platform.Events);
+
+            // 3. Alt+Tab タスクスイッチャー窓が前面化 → 直後に別モニター M2 のスペース 1 にある wM2a を選択（2 秒以内でも即追従）
+            //    さらに UWP/子窓へフォーカスが移った場合も M2 側のみスライド移動し、スイッチャー残像をキャッシュしないこと
+            const long switcherHwnd = 9001;
+            const long childHwnd = 9002;
+            platform.TaskSwitcherHandles.Add(switcherHwnd);
+            platform.RootWindows[childHwnd] = wM2a.Handle;
+            platform.RootOwnerWindows[childHwnd] = wM2a.Handle;
+
+            time.AdvanceSeconds(0.10);
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+
+            time.AdvanceSeconds(0.12);
+            platform.Events.Clear();
+            platform.TransitionBegins.Clear();
+            platform.ForegroundHwnd = childHwnd;
+            ctrl.OnForegroundChanged(wM2a.Handle, wM2a.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+
+            Assert.Equal(new SpaceStatus(1, 2), ctrl.Manager.GetStatus("M1"));
+            Assert.Equal(new SpaceStatus(1, 2), ctrl.Manager.GetStatus("M2"));
+            Assert.Contains("slide_begin:M2", platform.Events);
+            var tr = Assert.Single(platform.TransitionBegins);
+            Assert.Equal("M2", tr.MonitorId);
+            Assert.False(tr.CacheSource);
+            Assert.True(tr.PreferCached);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void BuildOverviewStates_Reports_Maximized_And_Small_Window_Sizes_Into_Proportional_Layout()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var wMax = new WindowRef(401, 1, "Browser");
+            var wSmall = new WindowRef(402, 2, "Notes");
+            platform.AllWindows.Add(new(wMax, "M1"));
+            platform.AllWindows.Add(new(wSmall, "M1"));
+            platform.ZoomedHandles.Add(wMax.Handle);
+            platform.WindowRects[wMax.Handle] = new PixelRect(0, 0, 1920, 1040);
+            platform.WindowRects[wSmall.Handle] = new PixelRect(120, 120, 760, 560);
+
+            var ctrl = new SpacesController(
+                new SpaceManager(), platform, hider, new FakeTimerScheduler(),
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+            ctrl.OpenOverview();
+
+            var m1 = platform.LastOverviewStates!.First(s => s.Monitor.Id == "M1");
+            var maxInfo = m1.Windows.Single(w => w.Hwnd == wMax.Handle);
+            var smallInfo = m1.Windows.Single(w => w.Hwnd == wSmall.Handle);
+            Assert.True(maxInfo.IsMaximized);
+            Assert.False(smallInfo.IsMaximized);
+            Assert.Equal(1920, maxInfo.Width);
+            Assert.Equal(640, smallInfo.Width);
+
+            var layout = OverviewLayoutCalculator.Compute(m1);
+            var maxCard = layout.WindowCards.Single(c => c.Hwnd == wMax.Handle).CardRect;
+            var smallCard = layout.WindowCards.Single(c => c.Hwnd == wSmall.Handle).CardRect;
+            Assert.True(maxCard.Width > smallCard.Width * 1.4, $"Maximized card {maxCard} should be visibly larger than small card {smallCard}");
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void AltTab_LongHold_EscCancel_StaleInput_ForegroundStaging_And_UserMinimized_Are_Handled_Safely()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var time = new ManualTimeProvider();
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider);
+            var timers = new FakeTimerScheduler();
+            var w1 = new WindowRef(501, 1, "App1");
+            var w2 = new WindowRef(502, 2, "App2");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.LastInputTick = 20_000;
+            platform.CurrentTickCount = 20_000;
+
+            var ctrl = new SpacesController(
+                new SpaceManager(time), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            platform.AllWindows.Add(new(w2, "M1"));
+            ctrl.Reconcile(showNotice: false);
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M1"));
+
+            // 1. ForegroundStaging はタスクバークリックの PreCover を解除せず、スイッチャー判定も誤発動させない
+            const long stagingHwnd = 9100;
+            platform.ForegroundStagingHandles.Add(stagingHwnd);
+            platform.IsPreCoverActive = true;
+            platform.ForegroundHwnd = stagingHwnd;
+            ctrl.OnForegroundChanged(stagingHwnd, stagingHwnd);
+            Assert.True(platform.IsPreCoverActive);
+
+            // 2. 新スペースでの通常操作から 600ms 経過した古い入力時刻では OS 跳ね返りを抑止する
+            time.AdvanceSeconds(0.90);
+            platform.LastInputTick = 20_300;
+            platform.CurrentTickCount = 20_900; // 入力から 600ms > 180ms 経過
+            platform.ForegroundHwnd = w1.Handle;
+            ctrl.OnForegroundChanged(w1.Handle, w1.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M1"));
+
+            // 3. Alt+Tab を開いて Esc キャンセル（同じスペースの w2 へ戻る）するとワンショット状態が消費され、
+            //    直後の隠し窓跳ね返りは抑止される
+            const long switcherHwnd = 9200;
+            platform.TaskSwitcherHandles.Add(switcherHwnd);
+            time.AdvanceSeconds(0.10);
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+            platform.ForegroundHwnd = w2.Handle;
+            ctrl.OnForegroundChanged(w2.Handle, w2.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+
+            time.AdvanceSeconds(0.10);
+            platform.CurrentTickCount = 21_100; // 古い入力のまま
+            platform.ForegroundHwnd = w1.Handle;
+            ctrl.OnForegroundChanged(w1.Handle, w1.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M1"));
+
+            // 3b. Alt+Tab を Esc キャンセルして自プロセス設定窓へ戻った場合（OnOwnWindowActivated）もスイッチャー状態が消費される
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+            ctrl.OnOwnWindowActivated();
+            platform.ForegroundHwnd = w1.Handle;
+            ctrl.OnForegroundChanged(w1.Handle, w1.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(2, 2), ctrl.Manager.GetStatus("M1"));
+
+            // 4. Alt+Tab を 4 秒間長押ししてから、Windows 11 の遷移中シェル窓（ForegroundStaging / Shell_TrayWnd）や
+            //    60ms 待機中の一時非管理窓が挟まっても、最終的に前面のユーザー最小化済み隠し窓 w1 へ追従し ClearUserMinimized を呼ぶ
+            hider.KeptMinimizedHandles.Add(w1.Handle);
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+            time.AdvanceSeconds(4.0);
+            platform.ForegroundHwnd = stagingHwnd;
+            ctrl.OnForegroundChanged(stagingHwnd, stagingHwnd);
+            const long transientShellHwnd = 9150;
+            platform.ForegroundHwnd = transientShellHwnd;
+            ctrl.OnForegroundChanged(transientShellHwnd, transientShellHwnd);
+            time.AdvanceSeconds(0.10);
+
+            platform.TransitionBegins.Clear();
+            hider.ClearedUserMinimized.Clear();
+            platform.ForegroundHwnd = w1.Handle;
+            ctrl.OnForegroundChanged(w1.Handle, w1.Handle);
+            // 60ms 待機中に一時的な非管理窓が割り込んでも、発火時点で前面が w1 なら取りこぼさない
+            const long transientPopupHwnd = 9160;
+            ctrl.OnForegroundChanged(transientPopupHwnd, transientPopupHwnd);
+            platform.ForegroundHwnd = w1.Handle;
+            timers.FireOnce("ctrl_follow_foreground");
+
+            Assert.Equal(new SpaceStatus(1, 2), ctrl.Manager.GetStatus("M1"));
+            Assert.Contains(w1.Handle, hider.ClearedUserMinimized);
+            var tr = Assert.Single(platform.TransitionBegins);
+            Assert.False(tr.CacheSource);
+            Assert.True(tr.PreferCached);
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Slide_Focus_Callbacks_Activate_Normally_And_Yield_Only_For_Genuine_User_Switch()
+    {
+        var dir = NewTempDir();
+        try
+        {
+            var time = new ManualTimeProvider();
+            var hider = new FakeWindowHider();
+            var platform = new FakePlatform(hider) { DeferSlideFinish = true };
+            var timers = new FakeTimerScheduler();
+            var w1 = new WindowRef(601, 1, "App1");
+            var w2 = new WindowRef(602, 2, "App2");
+            platform.AllWindows.Add(new(w1, "M1"));
+            platform.LastInputTick = 30_000;
+            platform.CurrentTickCount = 30_000;
+
+            var ctrl = new SpacesController(
+                new SpaceManager(time), platform, hider, timers,
+                new RecoveryJournal(Path.Combine(dir, "recovery.json")),
+                AppSettings.Defaults(), Path.Combine(dir, "settings.json"));
+            ctrl.Start();
+            ctrl.AddSpaceOnTargetMonitor("M1");
+            platform.AllWindows.Add(new(w2, "M1"));
+            ctrl.Reconcile(showNotice: false);
+            // スペース 1 に戻し、w1 が前面の状態を作る
+            ctrl.SwitchSpace(platform.Monitors[0], -1, useSlide: false);
+            platform.ForegroundHwnd = w1.Handle;
+
+            // 1. 通常スライド切替（前面が旧スペース窓 w1 のまま / Shell_TrayWnd 一時前面化 / 抑止される OS 跳ね返り）では
+            //    PreFocus も onFinished も確実に切替先 w2 をアクティブ化する
+            platform.ActivatedHandles.Clear();
+            ctrl.SwitchSpace(platform.Monitors[0], 1, useSlide: true);
+            Assert.NotNull(platform.PendingSlideFinish);
+            // 退避に伴う Shell_TrayWnd 一時前面化が挟まっても阻害されない
+            const long trayHwnd = 9250;
+            ctrl.OnForegroundChanged(trayHwnd, trayHwnd);
+            // 隠蔽直後の OS 跳ね返り（スイッチャーなし・切替キーなし）が来ても阻害されない
+            ctrl.OnForegroundChanged(w1.Handle, w1.Handle);
+            timers.FireOnce("ctrl_pre_focus");
+            platform.PendingSlideFinish!.Invoke();
+            Assert.Equal(2, platform.ActivatedHandles.Count(h => h == w2.Handle));
+
+            // 2. スライド中に Alt+Tab スイッチャーが開かれたら、PreFocus も onFinished もフォーカスを奪わない
+            platform.ActivatedHandles.Clear();
+            ctrl.SwitchSpace(platform.Monitors[0], -1, useSlide: true);
+            const long switcherHwnd = 9300;
+            platform.TaskSwitcherHandles.Add(switcherHwnd);
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+            timers.FireOnce("ctrl_pre_focus");
+            platform.PendingSlideFinish!.Invoke();
+            Assert.Empty(platform.ActivatedHandles);
+
+            // 3. スライド中にユーザー明示の Alt+Tab 選択で別スペース隠し窓へ切り替わった（Shell_TrayWnd 猶予中・WinEvent 遅延中含む）ときも
+            //    ReconcileCore / PreFocus / onFinished はスイッチャー状態を消さずフォーカスを譲歩し、その後の追従が成功する
+            ctrl.OnOwnWindowActivated();
+            platform.ActivatedHandles.Clear();
+            ctrl.SwitchSpace(platform.Monitors[0], 1, useSlide: true);
+            time.AdvanceSeconds(0.10);
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+            // Alt+Tab 解放直後、OS の GetForegroundWindow は w1 だが WinEvent 配送前に Reconcile と onFinished が割り込むレース
+            platform.ForegroundHwnd = w1.Handle;
+            ctrl.Reconcile(showNotice: false);
+            timers.FireOnce("ctrl_pre_focus");
+            platform.PendingSlideFinish!.Invoke();
+            Assert.Empty(platform.ActivatedHandles);
+            // その後 Shell_TrayWnd 一時窓が挟まって猶予中でも譲歩し、続いて届いた OnForegroundChanged(w1) で追従する
+            ctrl.OnForegroundChanged(trayHwnd, trayHwnd);
+            platform.PendingSlideFinish!.Invoke();
+            Assert.Empty(platform.ActivatedHandles);
+            platform.ForegroundHwnd = w1.Handle;
+            ctrl.OnForegroundChanged(w1.Handle, w1.Handle);
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(1, 2), ctrl.Manager.GetStatus("M1"));
+
+            // 4. スライド中に自プロセス設定窓が前面化したら、PreFocus も onFinished も設定窓からフォーカスを奪わない
+            const long ownSettingsHwnd = 9400;
+            platform.OwnProcessHandles.Add(ownSettingsHwnd);
+            platform.ActivatedHandles.Clear();
+            ctrl.SwitchSpace(platform.Monitors[0], 1, useSlide: true);
+            platform.ForegroundHwnd = ownSettingsHwnd;
+            ctrl.OnOwnWindowActivated();
+            timers.FireOnce("ctrl_pre_focus");
+            platform.PendingSlideFinish!.Invoke();
+            Assert.Empty(platform.ActivatedHandles);
+
+            // 5. Alt+Tab 解放後に Shell_TrayWnd だけで OnForegroundChanged が来て w1 の WinEvent が遅れても、
+            //    FollowForeground が curFg==w1 でスイッチャー状態を引き継ぎ消費し、新スライドのフォーカス設定も阻害しない
+            platform.TransitionBegins.Clear();
+            platform.ActivatedHandles.Clear();
+            time.AdvanceSeconds(0.10);
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+            platform.ForegroundHwnd = trayHwnd;
+            ctrl.OnForegroundChanged(trayHwnd, trayHwnd);
+            platform.ForegroundHwnd = w1.Handle;
+            timers.FireOnce("ctrl_follow_foreground");
+            Assert.Equal(new SpaceStatus(1, 2), ctrl.Manager.GetStatus("M1"));
+            var trFollow = Assert.Single(platform.TransitionBegins);
+            Assert.False(trFollow.CacheSource);
+            Assert.True(trFollow.PreferCached);
+            timers.FireOnce("ctrl_pre_focus");
+            platform.PendingSlideFinish!.Invoke();
+            Assert.Contains(w1.Handle, platform.ActivatedHandles);
+
+            // 6. スイッチャー終了後に WinEvent が欠落（fg == 0 等）しても、猶予 450ms 超過後は自動収束し永続リークしない
+            ctrl.SwitchSpace(platform.Monitors[0], 1, useSlide: true);
+            platform.ForegroundHwnd = switcherHwnd;
+            ctrl.OnForegroundChanged(switcherHwnd, switcherHwnd);
+            platform.ForegroundHwnd = 0;
+            ctrl.Reconcile(showNotice: false); // 猶予開始
+            time.AdvanceSeconds(0.50);         // 450ms 超過で自動収束
+            platform.ActivatedHandles.Clear();
+            platform.PendingSlideFinish!.Invoke();
+            Assert.Single(platform.ActivatedHandles, h => h == w2.Handle);
         }
         finally
         {
