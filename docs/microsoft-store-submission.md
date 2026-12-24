@@ -63,7 +63,7 @@ v1.0.1 の画像と説明文（1 枚につき 200 文字まで）：
 | `04-switch.png` | Ctrl + Alt + ← / → で、隣のスペースへなめらかに切り替わります。 | Press Ctrl + Alt + Left / Right to slide smoothly to the next space. |
 | `05-settings.png` | テーマ・ショートカットキー・自動起動などを、1つの画面で変更できます。 | Change the theme, shortcuts, startup and more in a single window. |
 
-`01-per-monitor-spaces.png` は、2 つのスペースの画面をモニターの枠に並べた説明図です。
+`01-per-monitor-spaces.png` は、2 つのスペースの画面をモニターの枠に並べた説明図です。README にも `01` と `02` を載せているので、撮り直したら `docs/images/` の 2 枚も差し替えます。
 
 ### 審査員向けメモ（Notes for certification — そのまま英語でコピペ可能）
 

@@ -10,6 +10,10 @@ Per-User MSI インストーラ（管理者権限・UAC 不要）または単一
 > **English Summary:** *LiltSpace* is a free, open-source, lightweight native Win32 utility for Windows 10/11 that gives every monitor its own independent virtual spaces, complete with VSync-synchronized slide transitions, a frosted Spaces Overview with live DWM thumbnails, taskbar click-to-follow, and 5-layer crash recovery.  
 > [Releases](https://github.com/sasuke-pk10/LiltSpace/releases) · [Privacy Policy](PRIVACY.md) · [Support](SUPPORT.md) · [Security](SECURITY.md) · [License (MIT)](LICENSE)
 
+![2台のモニターで、左はスペース1のまま、右だけスペース2に切り替えた様子](docs/images/per-monitor-spaces.png)
+
+![スペース一覧。上部にスペースのカード、下に開いているウィンドウが実際の位置関係に近い並びで表示されている](docs/images/overview.png)
+
 ---
 
 ## 主な機能
