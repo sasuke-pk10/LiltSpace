@@ -328,8 +328,11 @@ internal sealed class FloatingDragGhost : IDisposable
         _flightBaseAlpha = _lastBaseAlpha;
         _flight = create(x + w / 2.0, y + h / 2.0, w, h, target);
         _flightStartTicks = 0;
+        // 別モニターへ落とすと、移動先の一覧が前面に出てゴーストを覆うので、上へ戻してから飛ばす
+        NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
         _clock.Subscribe(FlightClockKey, OnFlightFrame, defersWork: true);
-        _scheduler.SetOnce(TimerFlightFailsafe, GhostFlight.DurationMs + 400, End);
+        _scheduler.SetOnce(TimerFlightFailsafe, _flight.LengthMs + 400, End);
     }
 
     /// <summary>飛び始めの絵を複製し、以降のフレームで使う GDI+ の描画先を固定の描画面に 1 度だけ用意する。</summary>
@@ -1212,7 +1215,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         _scheduler.SetOnce(_appearFailsafeTimerName, animation.LengthMs + 400, FinishAppearAnimation);
     }
 
-    /// <summary>離したスペースを移す間だけ指定する。次の状態更新で、そのカードを着地として出す（0 で解除）。</summary>
+    /// <summary>離したスペースを移す間だけ指定する。次の状態更新を、そのスペースの着地として動かす（0 で解除）。</summary>
     public void ExpectLanding(int spaceId) => _landingSpaceId = spaceId;
 
     /// <summary>元と同じ場所で離したとき。順番は変えず、そのカードへ着地させる。</summary>
@@ -3285,16 +3288,19 @@ public sealed class MultiMonitorOverview : IDisposable
             }
             else
             {
-                ov.ExpectLanding(spaceId);
+                foreach (var any in _overlays.Values) any.ExpectLanding(spaceId);
                 if (isSame) Callbacks.OnReorderSpace?.Invoke(srcMonitorId, spaceId, target);
                 else Callbacks.OnMoveSpaceToMonitor?.Invoke(srcMonitorId, fromIndex, ov.MonitorId, target);
-                ov.ExpectLanding(0);
+                foreach (var any in _overlays.Values) any.ExpectLanding(0);
             }
 
-            var card = ov.Layout?.SpaceCards.FirstOrDefault(c => c.SpaceId == spaceId && c.Index == target);
-            if (card is null) break;
+            if (ov.State is null || ov.Layout is null || !ov.State.Spaces.Any(s => s.SpaceId == spaceId && s.Index == target)) break;
+            // 隠れたページへ入ったときは、そのページへ送るボタンに着地させる
+            var place = ov.Layout.SpaceCards.FirstOrDefault(c => c.SpaceId == spaceId)?.Rect
+                        ?? (target < ov.Layout.FirstVisibleSpaceIndex ? ov.Layout.PrevPageRect : ov.Layout.NextPageRect);
             var wa = ov.State.Monitor.WorkArea;
-            _ghost.LandOn(new PixelRect(wa.Left + card.Rect.X, wa.Top + card.Rect.Y, wa.Left + card.Rect.Right, wa.Top + card.Rect.Bottom));
+            if (place is { } p) _ghost.LandOn(new PixelRect(wa.Left + p.X, wa.Top + p.Y, wa.Left + p.Right, wa.Top + p.Bottom));
+            else _ghost.End();
             return true;
         }
         CancelAllDrags();

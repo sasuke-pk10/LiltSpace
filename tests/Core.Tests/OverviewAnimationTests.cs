@@ -255,18 +255,19 @@ public sealed class OverviewAnimationTests
         Assert.Equal((1800.0, 90.0, 1.0, 1.0), (flight.At(0).CenterX, flight.At(0).CenterY, flight.At(0).Scale, flight.At(0).Opacity));
         Assert.Equal(0, anim.NewCardAlpha(0));
 
-        for (var ms = 0; ms <= anim.LengthMs; ms++)
+        for (var ms = 0; ms <= flight.LengthMs; ms++)
         {
             var ghost = flight.At(ms);
-            var alpha = anim.NewCardAlpha(ms / (double)anim.LengthMs);
-            Assert.Equal(card, anim.NewCardRect(ms / (double)anim.LengthMs));
-            // 飛んでいるカードが薄くなり始めるのは、置き場所のカードが完全に見えてから
-            Assert.True(ghost.Opacity >= 1.0 || alpha == 255, $"gap at {ms}ms");
+            var t = Math.Min(1.0, ms / (double)anim.LengthMs);
+            var alpha = anim.NewCardAlpha(t);
+            Assert.Equal(card, anim.NewCardRect(t));
+            // 飛んでいるカードが薄くなり始めるのは、置き場所のカードの動きが終わってから（小窓の表示は動きが終わるまで止めている）
+            Assert.True(ghost.Opacity >= 1.0 || (t >= 1.0 && alpha == 255), $"gap at {ms}ms");
             // 置き場所のカードが見え始めるのは、飛んでいるカードがほぼ着いてから
             Assert.True(alpha == 0 || Math.Abs(ghost.CenterX - (card.X + card.Width / 2.0)) < card.Width, $"double at {ms}ms");
         }
 
-        var end = flight.At(anim.LengthMs);
+        var end = flight.At(flight.LengthMs);
         Assert.Equal(card.X + card.Width / 2.0, end.CenterX, 3);
         Assert.Equal(card.Width, card.Width * 1.06 * end.Scale, 3);
         Assert.Equal(0.0, end.Opacity, 3);
@@ -290,6 +291,24 @@ public sealed class OverviewAnimationTests
         Assert.Equal(moved.Rect, anim.CardRect(moved, 1));
         Assert.Equal(10, anim.NewSpaceId);
         Assert.Null(SpaceAppearAnimation.TryLand(fromState, shown, toState, to, 99));
+    }
+
+    [Fact]
+    public void The_Bar_A_Space_Was_Dragged_Out_Of_Closes_Up_From_Where_The_Cards_Are_Shown()
+    {
+        var (fromState, from) = Snapshot(3);
+        var toState = fromState with { Spaces = fromState.Spaces.Skip(1).Select((s, i) => s with { Index = i }).ToList() };
+        var to = OverviewLayoutCalculator.Compute(toState);
+        var shown = SpaceAppearAnimation.Displaced(from, new Dictionary<int, double> { [11] = -190, [12] = -190 }, -190);
+
+        var anim = SpaceAppearAnimation.TryLand(fromState, shown, toState, to, 10)!;
+
+        var card = to.SpaceCards.First(c => c.SpaceId == 11);
+        Assert.Equal(from.SpaceCards.First(c => c.SpaceId == 11).Rect.X - 190, anim.CardRect(card, 0).X);
+        Assert.Equal(card.Rect, anim.CardRect(card, 1));
+        Assert.Equal(from.AddSpaceRect!.Value.X - 190, anim.AddSpaceRect(0)!.Value.X);
+        // 手で移したときだけの動き。カードを消しただけなら動かさない
+        Assert.Null(SpaceAppearAnimation.TryStart(fromState, shown, toState, to));
     }
 
     [Fact]

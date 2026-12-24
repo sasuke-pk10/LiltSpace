@@ -108,11 +108,13 @@ Partner Center へ提出する前に手元の Windows PC で実機確認する�
 ```text
 ・スペース一覧のウィンドウの並び方を一新しました。実際の位置関係をなるべく保ったまま、画面いっぱいに、重ならない最大の大きさで並びます。
 ・最大化したウィンドウが何枚もあるときも、互い違いに並んで見分けやすくなりました。
+・スペースを別のモニターへ移すとき、上部バーのどこで離しても、一番近いスペースの隣に置けるようになりました。
 ```
 
 ```text
 - Spaces Overview has a new window layout: windows stay close to their on-screen arrangement and use the whole screen at the largest size that fits without overlapping.
 - Several maximized windows are now staggered, so they are easier to tell apart.
+- When you move a space to another monitor, you can now drop it anywhere on the top bar, and it lands next to the nearest space.
 ```
 
 ### v0.1.3 の「このバージョンの新機能」の例
