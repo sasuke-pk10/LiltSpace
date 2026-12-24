@@ -50,6 +50,21 @@ Microsoft Store では、外部から HTTPS で閲覧できる **プライバシ
 - 300×300 アプリロゴ：`installer/LiltSpace.Msix/Assets/Square150x150Logo.scale-200.png`
 - 620×300 ワイドロゴ：`installer/LiltSpace.Msix/Assets/Wide310x150Logo.scale-200.png`
 
+### ストア掲載用のスクリーンショット
+デスクトップ用は PNG で最大 10 枚まで登録でき、4 枚以上が推奨されています。見た目が変わる版では撮り直し、古い画像を **ストア登録情報 → スクリーンショット** から削除して差し替えます。画像は `dist/store-submit/screenshots-v<バージョン>/` に置きます（`dist/` は Git の管理外）。
+
+v1.0.1 の画像と説明文（1 枚につき 200 文字まで）：
+
+| ファイル | 説明文（日本語） | 説明文（英語） |
+| --- | --- | --- |
+| `01-per-monitor-spaces.png` | モニターごとに独立したスペース。片方を切り替えても、もう片方の画面はそのままです。 | Every monitor has its own spaces. Switch one and the other stays exactly as it is. |
+| `02-overview.png` | スペース一覧。開いているウィンドウを、実際の位置関係に近い並びでひと目で見渡せます。 | Spaces Overview shows your open windows at a glance, arranged close to where they really are. |
+| `03-drag-window.png` | ウィンドウを上のスペースへドラッグするだけで、別のスペースへ移せます。 | Drag a window onto a space at the top to move it there. |
+| `04-switch.png` | Ctrl + Alt + ← / → で、隣のスペースへなめらかに切り替わります。 | Press Ctrl + Alt + Left / Right to slide smoothly to the next space. |
+| `05-settings.png` | テーマ・ショートカットキー・自動起動などを、1つの画面で変更できます。 | Change the theme, shortcuts, startup and more in a single window. |
+
+`01-per-monitor-spaces.png` は、2 つのスペースの画面をモニターの枠に並べた説明図です。
+
 ### 審査員向けメモ（Notes for certification — そのまま英語でコピペ可能）
 
 `runFullTrust` およびタスクバークリック検知用 `WH_MOUSE_LL` の利用目的を明確に伝えておくと、審査がスムーズに通ります：
@@ -97,9 +112,10 @@ Partner Center へ提出する前に手元の Windows PC で実機確認する�
 3. Partner Center でアプリの概要ページを開き、**「更新」（Update）** を押して新しい申請を作成します。前回の申請の内容が引き継がれます。
 4. **パッケージ**：新しい `.msix` をアップロードします。前回の `.msix` が一覧に残っていても新しいバージョンが優先して配られますが、不要なら削除してかまいません。
 5. **ストア登録情報 → このバージョンの新機能（What's new in this version）**：変更点を記入します（下の例）。
-6. **審査員向けメモ**：手順 4 の「審査員向けメモ」を最新の文面に貼り替えます（v0.1.2 から「4. Updates」の内容が変わっています）。
-7. **プライバシーポリシー**：`PRIVACY.md` を変更した版では、手順 3 の掲載先が最新になっていることを確認します（v0.1.2 では更新時の通信の説明を変更しています）。
-8. 申請を提出します。審査に通ると、インストール済みのユーザーには Microsoft Store の更新として届きます。
+6. **ストア登録情報 → スクリーンショット**：見た目が変わった版では、手順 4 の「ストア掲載用のスクリーンショット」のとおり差し替えます。
+7. **審査員向けメモ**：手順 4 の「審査員向けメモ」を最新の文面に貼り替えます（v0.1.2 から「4. Updates」の内容が変わっています）。
+8. **プライバシーポリシー**：`PRIVACY.md` を変更した版では、手順 3 の掲載先が最新になっていることを確認します（v0.1.2 では更新時の通信の説明を変更しています）。
+9. 申請を提出します。審査に通ると、インストール済みのユーザーには Microsoft Store の更新として届きます。
 
 ### v1.0.1 の「このバージョンの新機能」の例
 
