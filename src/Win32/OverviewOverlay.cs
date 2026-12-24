@@ -83,6 +83,7 @@ internal sealed class FloatingDragGhost : IDisposable
     private GhostFlight? _flight;
     private long _flightStartTicks;
     private nint _flightMaster;
+    private nint _flightPixels;
     private nint _flightBitmap;
     private nint _flightGraphics;
     private byte _flightBaseAlpha;
@@ -340,21 +341,14 @@ internal sealed class FloatingDragGhost : IDisposable
     {
         if (_memDc == 0 || _bits == 0 || _surfW <= 0 || _surfH <= 0) return false;
         var stride = _surfW * 4;
-        if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _bits, out var view) != 0 || view == 0)
+        // GDI+ の複製は元の画素メモリを共有し、描画面を消すと一緒に消えるので、画素を自前のメモリへ写す
+        var size = stride * _surfH;
+        _flightPixels = Marshal.AllocHGlobal(size);
+        unsafe { Buffer.MemoryCopy((void*)_bits, (void*)_flightPixels, size, size); }
+        if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _flightPixels, out _flightMaster) != 0 || _flightMaster == 0)
         {
+            FreeFlightSurface();
             return false;
-        }
-        try
-        {
-            if (NativeMethods.GdipCloneBitmapAreaI(0, 0, _surfW, _surfH, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, view, out _flightMaster) != 0 || _flightMaster == 0)
-            {
-                _flightMaster = 0;
-                return false;
-            }
-        }
-        finally
-        {
-            NativeMethods.GdipDisposeImage(view);
         }
 
         if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _bits, out _flightBitmap) != 0 || _flightBitmap == 0 ||
@@ -412,6 +406,7 @@ internal sealed class FloatingDragGhost : IDisposable
         if (_flightGraphics != 0) { NativeMethods.GdipDeleteGraphics(_flightGraphics); _flightGraphics = 0; }
         if (_flightBitmap != 0) { NativeMethods.GdipDisposeImage(_flightBitmap); _flightBitmap = 0; }
         if (_flightMaster != 0) { NativeMethods.GdipDisposeImage(_flightMaster); _flightMaster = 0; }
+        if (_flightPixels != 0) { Marshal.FreeHGlobal(_flightPixels); _flightPixels = 0; }
     }
 
     private void StopAnimations()
