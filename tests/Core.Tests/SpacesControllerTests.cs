@@ -1525,7 +1525,10 @@ public sealed partial class SpacesControllerTests
         var platform = new FakePlatform(hider);
         var normal = new WindowRef(402, 2, "Notes");
         var zoomed = new WindowRef(403, 3, "Browser");
+        var minimized = new WindowRef(404, 4, "Player");
         platform.AllWindows.Add(new VisibleWindow(normal, "M1"));
+        platform.AllWindows.Add(new VisibleWindow(minimized, "M1"));
+        platform.WindowRects[minimized.Handle] = new PixelRect(120, 120, 760, 560);
         platform.AllWindows.Add(new VisibleWindow(zoomed, "M1"));
         platform.WindowRects[normal.Handle] = new PixelRect(120, 120, 760, 560);
         platform.WindowRects[zoomed.Handle] = new PixelRect(0, 0, 1920, 1040);
@@ -1537,16 +1540,19 @@ public sealed partial class SpacesControllerTests
         ctrl.OpenOverview();
         OverviewState Destination() => platform.LastOverviewStates!.First(s => s.Monitor.Id == "M2");
         var spaceId = Destination().Spaces.First(s => s.IsActive).SpaceId;
+        platform.MinimizedHandles.Add(minimized.Handle);
 
         // FakePlatform は記憶位置のない窓の矩形を動かさないので、着地前と同じく移動元の矩形が返り続ける
         Assert.True(ctrl.OnOverviewMoveWindowToSpace(normal.Handle, "M2", spaceId));
         Assert.True(ctrl.OnOverviewMoveWindowToSpace(zoomed.Handle, "M2", spaceId));
+        Assert.True(ctrl.OnOverviewMoveWindowToSpace(minimized.Handle, "M2", spaceId));
 
         var workArea = Destination().Monitor.WorkArea;
         var shown = Destination().Windows.Single(c => c.Hwnd == normal.Handle).ScreenRect!.Value;
         Assert.Equal((640, 440), (shown.Width, shown.Height));
         Assert.True(shown.Left >= workArea.Left && shown.Right <= workArea.Right, $"{shown} {workArea}");
         Assert.Equal(workArea, Destination().Windows.Single(c => c.Hwnd == zoomed.Handle).ScreenRect);
+        Assert.Equal(shown, Destination().Windows.Single(c => c.Hwnd == minimized.Handle).ScreenRect);
     }
 
     [Fact]

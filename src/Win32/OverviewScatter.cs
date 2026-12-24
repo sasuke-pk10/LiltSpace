@@ -22,6 +22,10 @@ public static class OverviewScatter
     // 隣とのずれがカードの寸法のこの割合に満たなければ、まっすぐ並んで見える
     private const double StaggerRatio = 0.1;
     private const double StraightPenalty = 0.1;
+    // 余白がなくてずらせないとき、この割合まで縮めて余白を作る
+    private const double LoosenedScale = 0.92;
+    // 元の位置が分かる窓の組を互い違いにするときの、元の位置からのずれ幅
+    private const double PileSpread = 0.4;
 
     /// <summary>作業領域に対する窓の位置を 0〜1 で表す。Spot は「動ける範囲のどこにいたか」（端に付いていれば 0 か 1、作業領域いっぱいで動けなければ null）。</summary>
     public static ScatterItem Describe(PixelRect window, PixelRect workArea)
@@ -84,19 +88,26 @@ public static class OverviewScatter
         var bestScale = candidates.Max(c => c.Scale);
         Box[]? best = null;
         var bestCost = double.PositiveInfinity;
-        foreach (var (scale, boxes) in candidates)
+        void Consider(double scale, Box[] boxes)
         {
-            if (scale < bestScale * ScaleSlack) continue;
-            Settle(boxes, SpotsFor(boxes, targets, piles, stage), stage);
             if (IsStraight(boxes)) StaggerRows(boxes, stage);
             if (IsStraight(boxes)) StaggerColumns(boxes, stage);
             SortPilesInReadingOrder(boxes, piles);
-            var cost = Cost(boxes, targets, piles, stage) - scale / bestScale;
-            if (cost < bestCost)
-            {
-                bestCost = cost;
-                best = boxes;
-            }
+            var cost = Cost(boxes, items, piles, stage) - scale / bestScale;
+            if (cost >= bestCost) return;
+            bestCost = cost;
+            best = boxes;
+        }
+
+        foreach (var (scale, boxes) in candidates)
+        {
+            if (scale < bestScale * ScaleSlack) continue;
+            Settle(boxes, SpotsFor(boxes, items, piles, stage), stage);
+            Consider(scale, boxes);
+            if (!IsStraight(boxes)) continue;
+            var loosened = Shrink(boxes, i => sizeAt(i, scale * LoosenedScale));
+            PushRowsToAlternateSides(loosened, stage);
+            Consider(scale * LoosenedScale, loosened);
         }
         return best!.Select(b => new LayoutRect((int)b.X, (int)b.Y, (int)b.W, (int)b.H)).ToArray();
     }
@@ -286,8 +297,8 @@ public static class OverviewScatter
         return null;
     }
 
-    /// <summary>各カードを寄せる先（0〜1）。重なっていた窓には元の位置がないので、段ごとに左詰め・両端まで広げる・右詰めと変え、列ごとに上下へずらす。</summary>
-    private static (double X, double Y)[] SpotsFor(Box[] boxes, ScatterItem[] targets, int[] piles, Stage stage)
+    /// <summary>各カードを寄せる先（0〜1）。重なっていた窓は、段ごとに左詰め・両端まで広げる・右詰めと変え、列ごとに上下へずらす。</summary>
+    private static (double X, double Y)[] SpotsFor(Box[] boxes, List<ScatterItem> items, int[] piles, Stage stage)
     {
         var columns = Depths(boxes, b => b.X, (a, b) => a.Right <= b.X && a.SharesRowWith(b));
         var columnsAfter = Depths(boxes, b => -b.X, (a, b) => b.Right <= a.X && a.SharesRowWith(b));
@@ -299,18 +310,29 @@ public static class OverviewScatter
             if (piles[i] < 0)
             {
                 spots[i] = (
-                    targets[i].SpotX ?? box.X / Math.Max(1, stage.W - box.W),
-                    targets[i].SpotY ?? box.Y / Math.Max(1, stage.H - box.H));
+                    items[i].SpotX ?? box.X / Math.Max(1, stage.W - box.W),
+                    items[i].SpotY ?? box.Y / Math.Max(1, stage.H - box.H));
                 continue;
             }
             var spread = columns[i] / (double)Math.Max(1, columns[i] + columnsAfter[i]);
             var isLowest = !boxes.Any(b => b.Y >= box.Bottom && b.SharesColumnWith(box));
             spots[i] = (
-                (rows[i] % 4) switch { 0 => 0, 2 => 1, _ => spread },
-                columns[i] % 2 == 1 ? 1 : rows[i] > 0 && isLowest ? 0.5 : 0);
+                Around(items[i].SpotX, (rows[i] % 4) switch { 0 => 0, 2 => 1, _ => spread }),
+                Around(items[i].SpotY, columns[i] % 2 == 1 ? 1 : rows[i] > 0 && isLowest ? 0.5 : 0));
         }
         return spots;
     }
+
+    /// <summary>互い違いの位置を、元の位置が分かる窓ではその周りに、分からない窓（作業領域いっぱい）では余白全体に取る。</summary>
+    private static double Around(double? spot, double pattern) =>
+        spot is { } s ? Math.Clamp(s + (pattern - 0.5) * PileSpread, 0, 1) : pattern;
+
+    private static Box[] Shrink(Box[] boxes, Func<int, (int Width, int Height)> size) =>
+        boxes.Select((b, i) =>
+        {
+            var (w, h) = size(i);
+            return new Box(b.CenterX - w / 2.0, b.CenterY - h / 2.0, w, h);
+        }).ToArray();
 
     private static int[] Depths(Box[] boxes, Func<Box, double> position, Func<Box, Box, bool> isBefore)
     {
@@ -385,6 +407,20 @@ public static class OverviewScatter
         }
     }
 
+    /// <summary>1 段おきに、左端と右端へ寄せる。</summary>
+    private static void PushRowsToAlternateSides(Box[] boxes, Stage stage)
+    {
+        var rows = Depths(boxes, b => b.Y, (a, b) => a.Bottom <= b.Y && a.SharesColumnWith(b));
+        foreach (var i in Enumerable.Range(0, boxes.Length).Where(i => rows[i] % 2 == 0).OrderBy(i => boxes[i].X))
+        {
+            boxes[i] = boxes[i] with { X = boxes[i].X + FreeMoveX(boxes, i, -boxes[i].X, stage) };
+        }
+        foreach (var i in Enumerable.Range(0, boxes.Length).Where(i => rows[i] % 2 == 1).OrderByDescending(i => boxes[i].X))
+        {
+            boxes[i] = boxes[i] with { X = boxes[i].X + FreeMoveX(boxes, i, stage.W - boxes[i].Right, stage) };
+        }
+    }
+
     /// <summary>1 列おきに、上下の余白の半分だけ上と下へずらす。</summary>
     private static void StaggerColumns(Box[] boxes, Stage stage)
     {
@@ -430,17 +466,17 @@ public static class OverviewScatter
         return sorted;
     }
 
-    private static double Cost(Box[] boxes, ScatterItem[] targets, int[] piles, Stage stage)
+    private static double Cost(Box[] boxes, List<ScatterItem> items, int[] piles, Stage stage)
     {
         double distance = 0;
         var aligned = 0;
         for (var i = 0; i < boxes.Length; i++)
         {
             var a = boxes[i];
-            if (piles[i] < 0)
+            if (piles[i] < 0 || items[i].SpotX is not null || items[i].SpotY is not null)
             {
-                var dx = (a.X - (targets[i].SpotX ?? 0.5) * (stage.W - a.W)) / stage.W;
-                var dy = (a.Y - (targets[i].SpotY ?? 0.5) * (stage.H - a.H)) / stage.H;
+                var dx = (a.X - (items[i].SpotX ?? 0.5) * (stage.W - a.W)) / stage.W;
+                var dy = (a.Y - (items[i].SpotY ?? 0.5) * (stage.H - a.H)) / stage.H;
                 distance += dx * dx + dy * dy;
             }
             for (var j = i + 1; j < boxes.Length; j++)

@@ -2667,21 +2667,27 @@ public sealed class SpacesController
     private PixelRect? ResolveOverviewWindowRect(long hwnd, MonitorInfo monitor, IReadOnlyList<MonitorInfo> monitors)
     {
         var rect = _platform.GetWindowRect(hwnd);
-        var hasSaved = _savedWindowRects.TryGetValue((hwnd, monitor.Id), out var saved);
         if (rect is { Width: > 0, Height: > 0 } r && r.Left > -20000 && r.Top > -20000)
         {
-            if (!monitors.Any(m => m.Id != monitor.Id && ContainsCenter(m.Bounds, r))) return rect;
-
-            // 別モニターへの移動は非同期で、着地するまでは移動元の矩形が返る。MoveWindowToMonitor と同じ計算で行き先を求める
-            if (_platform.IsWindowZoomed(hwnd)) return monitor.WorkArea;
-            var (x, y, w, h) = Win32WindowControl.FitRectToWorkArea(r, monitor.WorkArea, hasSaved ? saved : null);
-            return new PixelRect(x, y, x + w, y + h);
+            return ToDestinationIfMoving(hwnd, r, monitor, monitors);
         }
-        if (hasSaved && saved.Width > 0 && saved.Height > 0)
+        if (_savedWindowRects.TryGetValue((hwnd, monitor.Id), out var saved) && saved.Width > 0 && saved.Height > 0)
         {
             return saved;
         }
         return _platform.GetWindowNormalRect(hwnd);
+    }
+
+    /// <summary>
+    /// 別モニターへの移動は非同期で、着地するまでは移動元の矩形が返る。その間は MoveWindowToMonitor と同じ計算で行き先を求める。
+    /// </summary>
+    private PixelRect ToDestinationIfMoving(long hwnd, PixelRect rect, MonitorInfo monitor, IReadOnlyList<MonitorInfo> monitors)
+    {
+        if (!monitors.Any(m => m.Id != monitor.Id && ContainsCenter(m.Bounds, rect))) return rect;
+        if (_platform.IsWindowZoomed(hwnd)) return monitor.WorkArea;
+        PixelRect? saved = _savedWindowRects.TryGetValue((hwnd, monitor.Id), out var s) ? s : null;
+        var (x, y, w, h) = Win32WindowControl.FitRectToWorkArea(rect, monitor.WorkArea, saved);
+        return new PixelRect(x, y, x + w, y + h);
     }
 
     private static bool ContainsCenter(PixelRect bounds, PixelRect rect)
@@ -2733,7 +2739,9 @@ public sealed class SpacesController
             {
                 if (!_platform.IsSameWindowAlive(w)) continue;
                 var isMinimized = _platform.IsWindowMinimized(w.Handle);
-                var rect = isMinimized ? (_platform.GetWindowNormalRect(w.Handle) ?? ResolveOverviewWindowRect(w.Handle, mon, ordered)) : ResolveOverviewWindowRect(w.Handle, mon, ordered);
+                var rect = isMinimized && _platform.GetWindowNormalRect(w.Handle) is { } normal
+                    ? ToDestinationIfMoving(w.Handle, normal, mon, ordered)
+                    : ResolveOverviewWindowRect(w.Handle, mon, ordered);
                 var isZoomed = !isMinimized && _platform.IsWindowZoomed(w.Handle);
                 var isFullWorkArea = !isMinimized && rect is { } r &&
                                      r.Width >= mon.WorkArea.Width - 8 &&

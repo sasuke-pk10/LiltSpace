@@ -102,7 +102,7 @@ public sealed class OverviewScatterLayoutTests
             Assert.True(IsStaggered(cards), $"{name}: {string.Join(" ", cards)}");
         }
 
-        foreach (var n in new[] { 2, 3, 4, 5, 7 }) AssertStaggered($"maximized x{n}", Enumerable.Repeat(At(0, 0, w, h), n));
+        foreach (var n in new[] { 2, 3, 4, 5, 6, 7 }) AssertStaggered($"maximized x{n}", Enumerable.Repeat(At(0, 0, w, h), n));
         // 同じアプリを続けて開くと、同じ大きさの窓が少しずつ右下へずれる
         var step = (int)(26 * dpi);
         foreach (var n in new[] { 2, 3, 4, 5 })
@@ -127,6 +127,17 @@ public sealed class OverviewScatterLayoutTests
                 }
             }
         }
+    }
+
+    [Fact]
+    public void Cascaded_Windows_Stay_On_Their_Side_Of_The_Screen()
+    {
+        var pair = Compute([At(1300, 560, 480, 360), At(1338, 582, 480, 360)]);
+        Assert.True(pair.WindowCards.Average(c => c.CardRect.CenterX) > pair.StageRect.CenterX, string.Join(" ", pair.WindowCards.Select(c => c.CardRect)));
+
+        var layout = Compute([At(200, 40, 1500, 420), At(1000, 540, 700, 440), At(1038, 562, 700, 440)]);
+        Assert.True(Card(layout, 1).CenterY < Card(layout, 2).CenterY && Card(layout, 1).CenterY < Card(layout, 3).CenterY,
+            string.Join(" ", layout.WindowCards.Select(c => c.CardRect)));
     }
 
     [Fact]
