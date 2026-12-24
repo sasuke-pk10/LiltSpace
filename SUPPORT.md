@@ -28,7 +28,7 @@ LiltSpace includes an automatic watchdog that restores hidden or parked windows 
    & "$env:LOCALAPPDATA\Programs\LiltSpace\LiltSpace.exe" --restore
    ```
 
-### Windows Defender SmartScreen warning on pre-release builds / 初回起動時に SmartScreen が表示される
+### Windows Defender SmartScreen warning on unsigned builds / 初回起動時に SmartScreen が表示される
 Unsigned MSI and portable builds may trigger a SmartScreen prompt until code signing / reputation is established. Verify the SHA-256 checksum against the `.sha256` file attached to the official GitHub Release before running.
 
 ### How to completely uninstall / 完全アンインストール手順

@@ -8,17 +8,29 @@ public sealed class OverviewScatterLayoutTests
     private const int W = 1920;
     private const int H = 1040;
 
-    private static OverviewLayout Compute(IReadOnlyList<PixelRect> rects, int offsetX = 0) =>
+    // 解像度と拡大率のよくある組み合わせ（作業領域はタスクバー 48 DIP を除いた高さ）
+    public static TheoryData<int, int, double> Screens => new()
+    {
+        { 1920, 1032, 1.0 }, { 1920, 1020, 1.25 }, { 1920, 1008, 1.5 }, { 1366, 720, 1.0 },
+        { 2560, 1392, 1.0 }, { 2560, 1368, 1.5 }, { 3840, 2088, 1.5 }, { 3840, 2064, 2.0 }, { 3440, 1392, 1.0 },
+    };
+
+    private static OverviewLayout Compute(IReadOnlyList<PixelRect> rects, int offsetX = 0, int width = W, int height = H, double dpi = 1.0) =>
         OverviewLayoutCalculator.Compute(new OverviewState(
-            new MonitorInfo("M1", new PixelRect(offsetX, 0, offsetX + W, 1080), new PixelRect(offsetX, 0, offsetX + W, H), IsPrimary: true, DpiScale: 1.0),
+            new MonitorInfo("M1", new PixelRect(offsetX, 0, offsetX + width, height + 40), new PixelRect(offsetX, 0, offsetX + width, height), IsPrimary: true, DpiScale: dpi),
             [new(10, 0, rects.Count, IsActive: true), new(11, 1, 0, IsActive: false)],
             rects.Select((r, i) => new WindowCardInfo(
                 i + 1, $"W{i}", "App", r.Width, r.Height,
                 new PixelRect(r.Left + offsetX, r.Top, r.Right + offsetX, r.Bottom),
-                IsMaximized: r.Width == W && r.Height == H)).ToList()));
+                IsMaximized: r.Width == width && r.Height == height)).ToList()));
 
     private static PixelRect At(int x, int y, int w, int h) => new(x, y, x + w, y + h);
     private static PixelRect Full => At(0, 0, W, H);
+
+    private static bool IsStaggered(IReadOnlyList<LayoutRect> cards) => cards.Any(a => cards.Any(b =>
+        (Math.Abs(a.Y - b.Y) >= a.Height / 10 && a.Y < b.Bottom && b.Y < a.Bottom) ||
+        (Math.Abs(a.X - b.X) >= a.Width / 10 && a.X < b.Right && b.X < a.Right)));
+
     private static LayoutRect Card(OverviewLayout layout, long hwnd) => layout.WindowCards.Single(c => c.Hwnd == hwnd).CardRect;
 
     [Fact]
@@ -76,25 +88,64 @@ public sealed class OverviewScatterLayoutTests
     {
         var cards = Compute(Enumerable.Repeat(Full, count).ToList()).WindowCards.Select(c => c.CardRect).ToList();
 
-        var tops = cards.Select(c => c.Y).Distinct().Count();
-        var lefts = cards.Select(c => c.X).Distinct().Count();
-        var step = cards[0].Height / 10;
-        var staggered = cards.Any(a => cards.Any(b =>
-            (Math.Abs(a.Y - b.Y) >= step && a.Y < b.Bottom && b.Y < a.Bottom) ||
-            (Math.Abs(a.X - b.X) >= step && a.X < b.Right && b.X < a.Right)));
-        Assert.True(staggered, $"count={count} tops={tops} lefts={lefts}: {string.Join(" ", cards)}");
+        Assert.True(IsStaggered(cards), $"count={count}: {string.Join(" ", cards)}");
         Assert.Single(cards.Select(c => (c.Width, c.Height)).Distinct());
     }
 
-    [Fact]
-    public void Four_Maximized_Windows_Read_From_Top_Left_In_Order()
+    [Theory]
+    [MemberData(nameof(Screens))]
+    public void Same_Sized_Windows_Do_Not_Line_Up_Straight_On_Common_Screens(int w, int h, double dpi)
     {
-        var layout = Compute([Full, Full, Full, Full]);
+        void AssertStaggered(string name, IEnumerable<PixelRect> rects)
+        {
+            var cards = Compute(rects.ToList(), 0, w, h, dpi).WindowCards.Select(c => c.CardRect).ToList();
+            Assert.True(IsStaggered(cards), $"{name}: {string.Join(" ", cards)}");
+        }
 
-        Assert.True(Card(layout, 1).Right <= Card(layout, 2).X);
-        Assert.True(Card(layout, 3).Right <= Card(layout, 4).X);
-        Assert.True(Card(layout, 1).Bottom <= Card(layout, 3).Y);
-        Assert.True(Card(layout, 2).Bottom <= Card(layout, 4).Y);
+        foreach (var n in new[] { 2, 3, 4, 5, 7 }) AssertStaggered($"maximized x{n}", Enumerable.Repeat(At(0, 0, w, h), n));
+        // 同じアプリを続けて開くと、同じ大きさの窓が少しずつ右下へずれる
+        var step = (int)(26 * dpi);
+        foreach (var n in new[] { 2, 3, 4, 5 })
+            AssertStaggered($"cascaded x{n}", Enumerable.Range(1, n).Select(i => At(i * step, i * step, w * 6 / 10, h * 6 / 10)));
+        AssertStaggered("snapped quarters", [At(0, 0, w / 2, h / 2), At(w / 2, 0, w / 2, h / 2), At(0, h / 2, w / 2, h / 2), At(w / 2, h / 2, w / 2, h / 2)]);
+    }
+
+    [Theory]
+    [MemberData(nameof(Screens))]
+    public void Maximized_Windows_Read_From_Top_Left_In_Order(int w, int h, double dpi)
+    {
+        for (var n = 2; n <= 12; n++)
+        {
+            var cards = Compute(Enumerable.Repeat(At(0, 0, w, h), n).ToList(), 0, w, h, dpi).WindowCards.Select(c => c.CardRect).ToList();
+            for (var i = 0; i < n; i++)
+            {
+                for (var j = i + 1; j < n; j++)
+                {
+                    var (first, second) = (cards[i], cards[j]);
+                    var backwards = second.Bottom <= first.Y || (second.Right <= first.X && Math.Abs(second.Y - first.Y) < first.Height / 4);
+                    Assert.False(backwards, $"n={n} {i + 1}:{first} {j + 1}:{second}");
+                }
+            }
+        }
+    }
+
+    [Fact]
+    public void Placement_Depends_On_Window_Positions_Not_On_Their_Order()
+    {
+        var rnd = new Random(8);
+        for (var round = 0; round < 60; round++)
+        {
+            var rects = Enumerable.Range(0, 3 + round % 6).Select(_ =>
+            {
+                var (w, h) = (rnd.Next(300, W), rnd.Next(250, H));
+                return At(rnd.Next(0, W - w), rnd.Next(0, H - h), w, h);
+            }).ToList();
+            var expected = Compute(rects).WindowCards.Select(c => c.CardRect).ToList();
+
+            var moved = Compute([.. rects.Skip(1), rects[0]]).WindowCards.Select(c => c.CardRect).ToList();
+
+            Assert.Equal(expected, [moved[^1], .. moved.SkipLast(1)]);
+        }
     }
 
     [Fact]
@@ -107,40 +158,74 @@ public sealed class OverviewScatterLayoutTests
         Assert.Equal(first, Compute(rects, offsetX: -1920).WindowCards.Select(c => c.CardRect));
     }
 
-    [Fact]
-    public void Cards_Are_Never_Larger_Than_The_Real_Window()
+    [Theory]
+    [InlineData(1920, 1040, 1.0, 700, 500)]
+    [InlineData(1920, 1040, 1.0, 320, 220)]
+    [InlineData(3840, 2120, 1.5, 400, 300)]
+    public void Windows_Are_Never_Shown_Larger_Than_They_Are(int w, int h, double dpi, int winW, int winH)
     {
-        var layout = Compute([At(100, 100, 700, 500)]);
+        var layout = Compute([At(100, 100, winW, winH)], 0, w, h, dpi);
 
-        var thumb = layout.WindowCards[0].ThumbRect;
-        Assert.True(thumb.Width <= 700 && thumb.Height <= 500, $"{thumb}");
-        Assert.True(thumb.Width >= 690, $"{thumb}");
+        var shown = OverviewLayoutCalculator.FitThumbnailRect(layout.WindowCards[0].ThumbRect, winW, winH);
+        Assert.True(shown.Width <= winW && shown.Height <= winH, $"{shown}");
+        Assert.True(shown.Width >= winW * 0.95, $"{shown}");
     }
 
     [Fact]
-    public void Random_Arrangements_Never_Overlap_Or_Leave_The_Stage()
+    public void Cards_Are_As_Large_As_The_Stage_Allows()
+    {
+        static double UsedShare(OverviewLayout layout) =>
+            layout.WindowCards.Sum(c => (double)c.CardRect.Width * c.CardRect.Height) /
+            (layout.StageRect.Width * (double)(layout.StageRect.Bottom - layout.StageHeaderRect!.Value.Bottom));
+
+        Assert.True(UsedShare(Compute([Full, Full, Full, Full])) >= 0.6);
+        Assert.True(UsedShare(Compute([Full, At(508, 484, 1230, 520), At(508, 122, 962, 742)])) >= 0.65);
+    }
+
+    [Theory]
+    [InlineData(1920, 1040, 1, 150)]
+    [InlineData(640, 480, 9, 200)]
+    public void Random_Arrangements_Never_Overlap_Or_Leave_The_Stage(int width, int height, int minCount, int rounds)
     {
         var rnd = new Random(20261224);
-        for (var round = 0; round < 150; round++)
+        for (var round = 0; round < rounds; round++)
         {
-            var rects = Enumerable.Range(0, 1 + round % 12).Select(_ =>
+            var rects = Enumerable.Range(0, minCount + round % (13 - minCount)).Select(_ =>
             {
-                var (w, h) = (rnd.Next(200, W + 1), rnd.Next(150, H + 1));
-                return At(rnd.Next(-200, W - w + 200), rnd.Next(-100, H - h + 100), w, h);
+                var (w, h) = (rnd.Next(200, width + 1), rnd.Next(150, height + 1));
+                return At(rnd.Next(-200, width - w + 200), rnd.Next(-100, height - h + 100), w, h);
             }).ToList();
-            var layout = Compute(rects);
-            var cards = layout.WindowCards.Select(c => c.CardRect).ToList();
-            var top = layout.StageHeaderRect!.Value.Bottom;
-            for (var i = 0; i < cards.Count; i++)
+            AssertSeparateAndInsideStage(Compute(rects, 0, width, height), $"round={round}");
+        }
+    }
+
+    [Fact]
+    public void Tiny_Screen_That_Cannot_Fit_Every_Card_Still_Keeps_Them_Separate()
+    {
+        // 最小サイズのカードを置き切れず、均等グリッドへ切り替わる配置
+        PixelRect[] rects =
+        [
+            At(-60, 67, 548, 207), At(-49, -96, 265, 243), At(407, -43, 243, 313), At(134, 215, 494, 297), At(79, 257, 616, 269),
+            At(389, -79, 381, 186), At(238, 212, 358, 170), At(127, 237, 477, 153), At(42, 83, 487, 217), At(197, 0, 330, 260),
+            At(-54, 127, 365, 208), At(175, 24, 523, 199), At(220, 256, 517, 201),
+        ];
+
+        AssertSeparateAndInsideStage(Compute(rects, 0, 640, 480), "tiny");
+    }
+
+    private static void AssertSeparateAndInsideStage(OverviewLayout layout, string name)
+    {
+        var cards = layout.WindowCards.Select(c => c.CardRect).ToList();
+        var top = layout.StageHeaderRect?.Bottom ?? layout.StageRect.Y;
+        for (var i = 0; i < cards.Count; i++)
+        {
+            var a = cards[i];
+            Assert.True(a.X >= layout.StageRect.X && a.Right <= layout.StageRect.Right && a.Y >= top && a.Bottom <= layout.StageRect.Bottom,
+                $"{name} i={i} {a} stage={layout.StageRect}");
+            for (var j = i + 1; j < cards.Count; j++)
             {
-                var a = cards[i];
-                Assert.True(a.X >= layout.StageRect.X && a.Right <= layout.StageRect.Right && a.Y >= top && a.Bottom <= layout.StageRect.Bottom,
-                    $"round={round} i={i} {a} stage={layout.StageRect}");
-                for (var j = i + 1; j < cards.Count; j++)
-                {
-                    var b = cards[j];
-                    Assert.False(a.X < b.Right && b.X < a.Right && a.Y < b.Bottom && b.Y < a.Bottom, $"round={round} {i}:{a} {j}:{b}");
-                }
+                var b = cards[j];
+                Assert.False(a.X < b.Right && b.X < a.Right && a.Y < b.Bottom && b.Y < a.Bottom, $"{name} {i}:{a} {j}:{b}");
             }
         }
     }

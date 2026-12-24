@@ -17,6 +17,11 @@ public static class OverviewScatter
     // 最大の縮尺だけで選ぶと、わずかな大きさの差のために窓が元と反対側へ飛ぶ。この割合までは元の位置への近さも見て選ぶ
     private const double ScaleSlack = 0.95;
     private const double SamePlace = 0.01;
+    // 続けて開いた窓が少しずつずれて並ぶ幅。同じ大きさでこの範囲に連なる窓は、ほぼ同じ場所にあるとみなす
+    private const double CascadeStep = 0.05;
+    // 隣とのずれがカードの寸法のこの割合に満たなければ、まっすぐ並んで見える
+    private const double StaggerRatio = 0.1;
+    private const double StraightPenalty = 0.1;
 
     /// <summary>作業領域に対する窓の位置を 0〜1 で表す。Spot は「動ける範囲のどこにいたか」（端に付いていれば 0 か 1、作業領域いっぱいで動けなければ null）。</summary>
     public static ScatterItem Describe(PixelRect window, PixelRect workArea)
@@ -45,10 +50,26 @@ public static class OverviewScatter
         int gapY,
         double maxScale)
     {
-        var n = items.Count;
-        if (n == 0) return [];
-        var stage = new Stage(stageW, stageH, gapX, gapY);
-        var (targets, piled) = SeparatePiledItems(items);
+        // 押し離しは処理する順に左右されるので、位置の順にそろえて、渡された順で並びが変わらないようにする
+        var order = Enumerable.Range(0, items.Count)
+            .OrderBy(i => items[i].CenterX).ThenBy(i => items[i].CenterY)
+            .ThenByDescending(i => sizeAt(i, maxScale)).ThenBy(i => i)
+            .ToArray();
+        var placed = ArrangeInOrder(
+            order.Select(i => items[i]).ToList(), (i, k) => sizeAt(order[i], k), new Stage(stageW, stageH, gapX, gapY), maxScale);
+        if (placed is null) return null;
+
+        var result = new LayoutRect[order.Length];
+        for (var i = 0; i < order.Length; i++) result[order[i]] = placed[i];
+        return result;
+    }
+
+    private static LayoutRect[]? ArrangeInOrder(
+        List<ScatterItem> items, Func<int, double, (int Width, int Height)> sizeAt, Stage stage, double maxScale)
+    {
+        if (items.Count == 0) return [];
+        var piles = FindPiles(items, i => sizeAt(i, maxScale));
+        var targets = SeparatePiles(items, piles);
 
         var candidates = new List<(double Scale, Box[] Boxes)>();
         foreach (var start in StartingPoints(targets, i => sizeAt(i, maxScale)))
@@ -66,8 +87,11 @@ public static class OverviewScatter
         foreach (var (scale, boxes) in candidates)
         {
             if (scale < bestScale * ScaleSlack) continue;
-            Settle(boxes, SpotsFor(boxes, targets, piled, stage), stage);
-            var cost = Cost(boxes, targets, piled, stage) - scale / bestScale;
+            Settle(boxes, SpotsFor(boxes, targets, piles, stage), stage);
+            if (IsStraight(boxes)) StaggerRows(boxes, stage);
+            if (IsStraight(boxes)) StaggerColumns(boxes, stage);
+            SortPilesInReadingOrder(boxes, piles);
+            var cost = Cost(boxes, targets, piles, stage) - scale / bestScale;
             if (cost < bestCost)
             {
                 bestCost = cost;
@@ -89,33 +113,54 @@ public static class OverviewScatter
         public bool SharesColumnWith(Box o) => X < o.Right && o.X < Right;
     }
 
-    /// <summary>最大化した窓どうしなど同じ場所に重なった窓は、元の位置から並びを決められないので、渡された順に左上から右下へ割り振る。</summary>
-    private static (ScatterItem[] Targets, bool[] Piled) SeparatePiledItems(IReadOnlyList<ScatterItem> items)
+    /// <summary>
+    /// 最大化した窓どうしや、続けて開いて少しずつずれた窓のように、ほぼ同じ場所に重なった窓の組。番号が同じなら同じ組、-1 はどの組でもない。
+    /// </summary>
+    private static int[] FindPiles(List<ScatterItem> items, Func<int, (int Width, int Height)> size)
     {
-        var targets = items.ToArray();
-        var piled = new bool[items.Count];
+        bool IsPiledOn(int i, int j)
+        {
+            var apart = Math.Max(Math.Abs(items[i].CenterX - items[j].CenterX), Math.Abs(items[i].CenterY - items[j].CenterY));
+            return apart < SamePlace || (apart < CascadeStep && size(i) == size(j));
+        }
+
+        var piles = Enumerable.Repeat(-1, items.Count).ToArray();
         for (var i = 0; i < items.Count; i++)
         {
-            int count = 0, order = 0;
-            for (var j = 0; j < items.Count; j++)
+            if (piles[i] >= 0) continue;
+            var members = new List<int> { i };
+            for (var k = 0; k < members.Count; k++)
             {
-                if (Math.Abs(items[j].CenterX - items[i].CenterX) >= SamePlace || Math.Abs(items[j].CenterY - items[i].CenterY) >= SamePlace) continue;
-                if (j < i) order++;
-                count++;
+                members.AddRange(Enumerable.Range(0, items.Count).Where(j => piles[j] < 0 && !members.Contains(j) && IsPiledOn(members[k], j)));
             }
-            if (count < 2) continue;
-            piled[i] = true;
-            var shift = order / (double)(count - 1) - 0.5;
-            targets[i] = items[i] with
-            {
-                CenterX = items[i].CenterX + shift * 0.02,
-                CenterY = items[i].CenterY + shift * 0.02,
-                SpotX = Math.Clamp((items[i].SpotX ?? 0.5) + shift, 0, 1),
-                SpotY = Math.Clamp((items[i].SpotY ?? 0.5) + shift, 0, 1),
-            };
+            if (members.Count < 2) continue;
+            foreach (var j in members) piles[j] = i;
         }
-        return (targets, piled);
+        return piles;
     }
+
+    /// <summary>重なった窓は元の位置から並びを決められないので、順に左上から右下へ割り振る。</summary>
+    private static ScatterItem[] SeparatePiles(List<ScatterItem> items, int[] piles)
+    {
+        var targets = items.ToArray();
+        foreach (var pile in Members(piles))
+        {
+            for (var k = 0; k < pile.Count; k++)
+            {
+                var item = items[pile[k]];
+                var shift = k / (double)(pile.Count - 1) - 0.5;
+                targets[pile[k]] = new ScatterItem(
+                    item.CenterX + shift * 0.02,
+                    item.CenterY + shift * 0.02,
+                    Math.Clamp((item.SpotX ?? 0.5) + shift, 0, 1),
+                    Math.Clamp((item.SpotY ?? 0.5) + shift, 0, 1));
+            }
+        }
+        return targets;
+    }
+
+    private static List<List<int>> Members(int[] piles) =>
+        Enumerable.Range(0, piles.Length).Where(i => piles[i] >= 0).GroupBy(i => piles[i]).Select(g => g.ToList()).ToList();
 
     /// <summary>押し離しの結果は出発点で変わるため、元の位置そのままのものと、位置順に行・列へ割ったものを試す。</summary>
     private static List<(double X, double Y)[]> StartingPoints(ScatterItem[] items, Func<int, (int Width, int Height)> size)
@@ -242,7 +287,7 @@ public static class OverviewScatter
     }
 
     /// <summary>各カードを寄せる先（0〜1）。重なっていた窓には元の位置がないので、段ごとに左詰め・両端まで広げる・右詰めと変え、列ごとに上下へずらす。</summary>
-    private static (double X, double Y)[] SpotsFor(Box[] boxes, ScatterItem[] targets, bool[] piled, Stage stage)
+    private static (double X, double Y)[] SpotsFor(Box[] boxes, ScatterItem[] targets, int[] piles, Stage stage)
     {
         var columns = Depths(boxes, b => b.X, (a, b) => a.Right <= b.X && a.SharesRowWith(b));
         var columnsAfter = Depths(boxes, b => -b.X, (a, b) => b.Right <= a.X && a.SharesRowWith(b));
@@ -251,7 +296,7 @@ public static class OverviewScatter
         for (var i = 0; i < boxes.Length; i++)
         {
             var box = boxes[i];
-            if (!piled[i])
+            if (piles[i] < 0)
             {
                 spots[i] = (
                     targets[i].SpotX ?? box.X / Math.Max(1, stage.W - box.W),
@@ -324,14 +369,75 @@ public static class OverviewScatter
         return wanted;
     }
 
-    private static double Cost(Box[] boxes, ScatterItem[] targets, bool[] piled, Stage stage)
+    /// <summary>隣り合うカードの上下左右の端がどれもほぼそろい、格子や一列に見えるか。</summary>
+    private static bool IsStraight(Box[] boxes) => boxes.Length > 1 && !boxes.Any(a => boxes.Any(b =>
+        (a.SharesRowWith(b) && Math.Abs(a.Y - b.Y) >= a.H * StaggerRatio) ||
+        (a.SharesColumnWith(b) && Math.Abs(a.X - b.X) >= a.W * StaggerRatio)));
+
+    /// <summary>1 段おきに、右の余白の半分だけ右へずらす。</summary>
+    private static void StaggerRows(Box[] boxes, Stage stage)
+    {
+        var rows = Depths(boxes, b => b.Y, (a, b) => a.Bottom <= b.Y && a.SharesColumnWith(b));
+        foreach (var i in Enumerable.Range(0, boxes.Length).Where(i => rows[i] % 2 == 1).OrderByDescending(i => boxes[i].X))
+        {
+            var room = FreeMoveX(boxes, i, stage.W - boxes[i].Right, stage);
+            boxes[i] = boxes[i] with { X = boxes[i].X + room / 2 };
+        }
+    }
+
+    /// <summary>1 列おきに、上下の余白の半分だけ上と下へずらす。</summary>
+    private static void StaggerColumns(Box[] boxes, Stage stage)
+    {
+        var columns = Depths(boxes, b => b.X, (a, b) => a.Right <= b.X && a.SharesRowWith(b));
+        foreach (var i in Enumerable.Range(0, boxes.Length).Where(i => columns[i] % 2 == 0).OrderBy(i => boxes[i].Y))
+        {
+            boxes[i] = boxes[i] with { Y = boxes[i].Y + FreeMoveY(boxes, i, -boxes[i].Y, stage) / 2 };
+        }
+        foreach (var i in Enumerable.Range(0, boxes.Length).Where(i => columns[i] % 2 == 1).OrderByDescending(i => boxes[i].Y))
+        {
+            boxes[i] = boxes[i] with { Y = boxes[i].Y + FreeMoveY(boxes, i, stage.H - boxes[i].Bottom, stage) / 2 };
+        }
+    }
+
+    /// <summary>重なっていた同じ大きさの窓が左上から順に読めないとき、枠を交換して順にそろえる。</summary>
+    private static void SortPilesInReadingOrder(Box[] boxes, int[] piles)
+    {
+        foreach (var pile in Members(piles))
+        {
+            foreach (var same in pile.GroupBy(i => (boxes[i].W, boxes[i].H)).Select(g => g.ToList()))
+            {
+                if (!same.Any(a => same.Any(b => a < b && ReadsBackwards(boxes[a], boxes[b])))) continue;
+                var slots = InReadingOrder(same.Select(i => boxes[i]));
+                for (var k = 0; k < same.Count; k++) boxes[same[k]] = slots[k];
+            }
+        }
+    }
+
+    private static bool ReadsBackwards(Box first, Box second) =>
+        second.Bottom <= first.Y || (second.Right <= first.X && Math.Abs(second.Y - first.Y) < first.H / 4);
+
+    /// <summary>後から読むべき枠を飛ばしながら、上にある枠から順に取り出す。</summary>
+    private static List<Box> InReadingOrder(IEnumerable<Box> boxes)
+    {
+        var rest = boxes.OrderBy(b => b.Y).ThenBy(b => b.X).ToList();
+        var sorted = new List<Box>();
+        while (rest.Count > 0)
+        {
+            var next = Math.Max(0, rest.FindIndex(b => !rest.Any(other => ReadsBackwards(b, other))));
+            sorted.Add(rest[next]);
+            rest.RemoveAt(next);
+        }
+        return sorted;
+    }
+
+    private static double Cost(Box[] boxes, ScatterItem[] targets, int[] piles, Stage stage)
     {
         double distance = 0;
-        int aligned = 0, outOfOrder = 0;
+        var aligned = 0;
         for (var i = 0; i < boxes.Length; i++)
         {
             var a = boxes[i];
-            if (!piled[i])
+            if (piles[i] < 0)
             {
                 var dx = (a.X - (targets[i].SpotX ?? 0.5) * (stage.W - a.W)) / stage.W;
                 var dy = (a.Y - (targets[i].SpotY ?? 0.5) * (stage.H - a.H)) / stage.H;
@@ -340,21 +446,10 @@ public static class OverviewScatter
             for (var j = i + 1; j < boxes.Length; j++)
             {
                 var b = boxes[j];
-                if (Math.Abs(a.CenterX - b.CenterX) < stage.W * SamePlace || Math.Abs(a.CenterY - b.CenterY) < stage.H * SamePlace)
-                {
-                    aligned++;
-                }
-                if (piled[i] && piled[j] && !ReadsInOrder(a, b)) outOfOrder++;
+                if (Math.Abs(a.CenterX - b.CenterX) < stage.W * SamePlace || Math.Abs(a.CenterY - b.CenterY) < stage.H * SamePlace) aligned++;
             }
         }
         var pairs = Math.Max(1, boxes.Length * (boxes.Length - 1) / 2);
-        return Math.Sqrt(distance / boxes.Length) + (0.06 * aligned + 0.5 * outOfOrder) / pairs;
-    }
-
-    private static bool ReadsInOrder(Box first, Box second)
-    {
-        var below = second.CenterY - first.CenterY;
-        var sameRow = Math.Abs(below) <= Math.Min(first.H, second.H) / 2;
-        return sameRow ? second.CenterX >= first.CenterX : below > 0;
+        return Math.Sqrt(distance / boxes.Length) + 0.06 * aligned / pairs + (IsStraight(boxes) ? StraightPenalty : 0);
     }
 }

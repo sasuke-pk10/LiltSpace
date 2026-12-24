@@ -310,6 +310,9 @@ public static class OverviewLayoutCalculator
             {
                 (baseW[i], baseH[i]) = ComputeLogicalWindowSize(renderedWindows[i], w, h);
             }
+            // 小窓は見やすさのため論理サイズを引き上げてあるので、縮尺とは別に実寸で頭打ちにする
+            var maxW = renderedWindows.Select(win => win.Width > 0 && !win.IsMinimized ? win.Width : double.MaxValue).ToArray();
+            var maxH = renderedWindows.Select(win => win.Height > 0 && !win.IsMinimized ? win.Height : double.MaxValue).ToArray();
             var minWinCardW = Math.Min(S(150, scale), Math.Max(chromeW + 24, stageRect.Width / 7));
             var minWinCardH = Math.Min(S(110, scale), Math.Max(chromeH + 24, gridAvailH / 5));
             var items = renderedWindows
@@ -318,8 +321,8 @@ public static class OverviewLayoutCalculator
             var cards = OverviewScatter.Arrange(
                     items,
                     (i, k) => (
-                        Math.Max(minWinCardW, (int)Math.Round(baseW[i] * k) + chromeW),
-                        Math.Max(minWinCardH, (int)Math.Round(baseH[i] * k) + chromeH)),
+                        Math.Max(minWinCardW, (int)Math.Min(Math.Round(baseW[i] * k), maxW[i]) + chromeW),
+                        Math.Max(minWinCardH, (int)Math.Min(Math.Round(baseH[i] * k), maxH[i]) + chromeH)),
                     stageRect.Width, gridAvailH, wGap, hGap, maxScale: 1.0)
                 ?? EvenGrid(n, stageRect.Width, gridAvailH, wGap, hGap);
 

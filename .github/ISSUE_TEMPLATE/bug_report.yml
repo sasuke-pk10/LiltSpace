@@ -6,7 +6,7 @@ body:
     id: version
     attributes:
       label: LiltSpace Version / バージョン
-      placeholder: e.g. v0.1.0 (MSI / Portable)
+      placeholder: e.g. vX.Y.Z (MSI / Portable)
     validations:
       required: true
   - type: input

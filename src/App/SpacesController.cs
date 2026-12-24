@@ -2664,18 +2664,30 @@ public sealed class SpacesController
         _platform.UpdateOverview(states, activeMonitorId);
     }
 
-    private PixelRect? ResolveOverviewWindowRect(long hwnd, string monitorId)
+    private PixelRect? ResolveOverviewWindowRect(long hwnd, MonitorInfo monitor, IReadOnlyList<MonitorInfo> monitors)
     {
         var rect = _platform.GetWindowRect(hwnd);
-        if (rect is { Width: > 0, Height: > 0 } && rect.Value.Left > -20000 && rect.Value.Top > -20000)
+        var hasSaved = _savedWindowRects.TryGetValue((hwnd, monitor.Id), out var saved);
+        if (rect is { Width: > 0, Height: > 0 } r && r.Left > -20000 && r.Top > -20000)
         {
-            return rect;
+            if (!monitors.Any(m => m.Id != monitor.Id && ContainsCenter(m.Bounds, r))) return rect;
+
+            // 別モニターへの移動は非同期で、着地するまでは移動元の矩形が返る。MoveWindowToMonitor と同じ計算で行き先を求める
+            if (_platform.IsWindowZoomed(hwnd)) return monitor.WorkArea;
+            var (x, y, w, h) = Win32WindowControl.FitRectToWorkArea(r, monitor.WorkArea, hasSaved ? saved : null);
+            return new PixelRect(x, y, x + w, y + h);
         }
-        if (_savedWindowRects.TryGetValue((hwnd, monitorId), out var saved) && saved.Width > 0 && saved.Height > 0)
+        if (hasSaved && saved.Width > 0 && saved.Height > 0)
         {
             return saved;
         }
         return _platform.GetWindowNormalRect(hwnd);
+    }
+
+    private static bool ContainsCenter(PixelRect bounds, PixelRect rect)
+    {
+        var (x, y) = ((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2);
+        return x >= bounds.Left && x < bounds.Right && y >= bounds.Top && y < bounds.Bottom;
     }
 
     private List<OverviewState> BuildOverviewStates()
@@ -2698,7 +2710,7 @@ public sealed class SpacesController
                     var rawWinRects = new List<(long Hwnd, PixelRect Rect)>();
                     foreach (var w in sourceWins)
                     {
-                        var r = ResolveOverviewWindowRect(w.Handle, mon.Id);
+                        var r = ResolveOverviewWindowRect(w.Handle, mon, ordered);
                         if (r.HasValue) rawWinRects.Add((w.Handle, r.Value));
                     }
                     var winRects = OverviewPreviewPlanner.OrderSpaceWindowRects(rawWinRects, front, mon.WorkArea);
@@ -2721,7 +2733,7 @@ public sealed class SpacesController
             {
                 if (!_platform.IsSameWindowAlive(w)) continue;
                 var isMinimized = _platform.IsWindowMinimized(w.Handle);
-                var rect = isMinimized ? (_platform.GetWindowNormalRect(w.Handle) ?? ResolveOverviewWindowRect(w.Handle, mon.Id)) : ResolveOverviewWindowRect(w.Handle, mon.Id);
+                var rect = isMinimized ? (_platform.GetWindowNormalRect(w.Handle) ?? ResolveOverviewWindowRect(w.Handle, mon, ordered)) : ResolveOverviewWindowRect(w.Handle, mon, ordered);
                 var isZoomed = !isMinimized && _platform.IsWindowZoomed(w.Handle);
                 var isFullWorkArea = !isMinimized && rect is { } r &&
                                      r.Width >= mon.WorkArea.Width - 8 &&

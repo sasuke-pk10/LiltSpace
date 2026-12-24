@@ -106,12 +106,12 @@ Partner Center へ提出する前に手元の Windows PC で実機確認する�
 前回 Store で公開した版が v0.3.0 より前なら、その間の変更も書き足します。
 
 ```text
-・スペース一覧のウィンドウの並び方を一新しました。実際の位置関係を保ったまま、画面いっぱいに、重ならない最大の大きさで並びます。
+・スペース一覧のウィンドウの並び方を一新しました。実際の位置関係をなるべく保ったまま、画面いっぱいに、重ならない最大の大きさで並びます。
 ・最大化したウィンドウが何枚もあるときも、互い違いに並んで見分けやすくなりました。
 ```
 
 ```text
-- Spaces Overview has a new window layout: windows keep their on-screen arrangement and use the whole screen at the largest size that fits without overlapping.
+- Spaces Overview has a new window layout: windows stay close to their on-screen arrangement and use the whole screen at the largest size that fits without overlapping.
 - Several maximized windows are now staggered, so they are easier to tell apart.
 ```
 
