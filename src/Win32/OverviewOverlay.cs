@@ -276,7 +276,7 @@ internal sealed class FloatingDragGhost : IDisposable
     /// </summary>
     public void FlyTo(PixelRect target)
     {
-        if (!_visible || _isSpaceMode || _hwnd == 0 || target.Width <= 0 || target.Height <= 0 || _flight is not null)
+        if (!_visible || _isSpaceMode)
         {
             End();
             return;
@@ -285,6 +285,40 @@ internal sealed class FloatingDragGhost : IDisposable
 
         // いまの見た目をそのまま描いた描画面を、飛行の元絵として 1 回だけ写し取る
         RenderAndPosition(show: false);
+        StartFlight(target, (fx, fy, fw, fh, t) => new GhostFlight(fx, fy, fw, fh, t));
+    }
+
+    /// <summary>
+    /// 離した直後、移動を実行する前に呼ぶ。行き先の案内を消し、置いたあとの番号に描き直す。
+    /// 移動するとスペースの画面の記録が消えるので、飛ばす絵はここで描いておく。
+    /// </summary>
+    public void PrepareLanding(int spaceNumber)
+    {
+        if (!_visible || !_isSpaceMode || _flight is not null) return;
+        _title = $"スペース {spaceNumber}";
+        _badgeMonitorNumber = 0;
+        _badgeCancel = false;
+        RenderAndPosition(show: false);
+    }
+
+    /// <summary>離したスペースのゴーストを、置き場所のカード（スクリーン座標）へ重ねてから消す。</summary>
+    public void LandOn(PixelRect card)
+    {
+        if (!_visible || !_isSpaceMode)
+        {
+            End();
+            return;
+        }
+        StartFlight(card, GhostFlight.Landing);
+    }
+
+    private void StartFlight(PixelRect target, Func<double, double, double, double, PixelRect, GhostFlight> create)
+    {
+        if (_hwnd == 0 || target.Width <= 0 || target.Height <= 0 || _flight is not null)
+        {
+            End();
+            return;
+        }
         var (x, y, w, h) = ComputeBody();
         if (!BeginFlightSurface())
         {
@@ -292,7 +326,7 @@ internal sealed class FloatingDragGhost : IDisposable
             return;
         }
         _flightBaseAlpha = _lastBaseAlpha;
-        _flight = new GhostFlight(x + w / 2.0, y + h / 2.0, w, h, target);
+        _flight = create(x + w / 2.0, y + h / 2.0, w, h, target);
         _flightStartTicks = 0;
         _clock.Subscribe(FlightClockKey, OnFlightFrame, defersWork: true);
         _scheduler.SetOnce(TimerFlightFailsafe, GhostFlight.DurationMs + 400, End);
@@ -702,6 +736,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     private SpaceAppearAnimation? _appear;
     private long _appearStartTicks;
     private long _appearNowTicks;
+    private int _landingSpaceId;
 
     // 外部（ウィンドウ D&D）からのドロップ強調
     private WindowDropTarget _externalDrop = new("none");
@@ -868,15 +903,9 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
         else
         {
-            StopAppearAnimation();
-            _appear = SpaceAppearAnimation.TryStart(prevState, shownLayout, state, _layout);
-            if (_appear is not null)
-            {
-                // 次の画面更新から動かす。同じドロップで飛ぶゴーストと同じフレームで始まる
-                _appearStartTicks = 0;
-                _owner.Clock.Subscribe(_appearClockKey, OnAppearFrame, defersWork: true);
-                _scheduler.SetOnce(_appearFailsafeTimerName, SpaceAppearAnimation.DurationMs + 400, FinishAppearAnimation);
-            }
+            StartAppearAnimation(
+                SpaceAppearAnimation.TryLand(prevState, shownLayout, state, _layout, _landingSpaceId)
+                ?? SpaceAppearAnimation.TryStart(prevState, shownLayout, state, _layout));
         }
 
         // 開いたときの画面は切替前のスペースなので、閉じる直前に切替先の画面へ撮り直すまでクロスフェードに使わない
@@ -1153,7 +1182,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     private double AppearProgress() =>
         _appear is null ? 1.0
         : _appearStartTicks == 0 ? 0.0
-        : (_appearNowTicks - _appearStartTicks) * 1000.0 / Stopwatch.Frequency / SpaceAppearAnimation.DurationMs;
+        : (_appearNowTicks - _appearStartTicks) * 1000.0 / Stopwatch.Frequency / _appear.LengthMs;
 
     private bool OnAppearFrame(long nowTicks)
     {
@@ -1171,6 +1200,30 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
         Redraw();
         return true;
+    }
+
+    private void StartAppearAnimation(SpaceAppearAnimation? animation)
+    {
+        StopAppearAnimation();
+        if (animation is null) return;
+        _appear = animation;
+        // 次の画面更新から動かす。同じドロップで飛ぶゴーストと同じフレームで始まる
+        _owner.Clock.Subscribe(_appearClockKey, OnAppearFrame, defersWork: true);
+        _scheduler.SetOnce(_appearFailsafeTimerName, animation.LengthMs + 400, FinishAppearAnimation);
+    }
+
+    /// <summary>離したスペースを移す間だけ指定する。次の状態更新で、そのカードを着地として出す（0 で解除）。</summary>
+    public void ExpectLanding(int spaceId) => _landingSpaceId = spaceId;
+
+    /// <summary>元と同じ場所で離したとき。順番は変えず、そのカードへ着地させる。</summary>
+    public void LandInPlace(int spaceId)
+    {
+        if (!_visible || _state is null || _layout is null) return;
+        var shown = SpaceAppearAnimation.Displaced(_layout, _slideCurrent, _addSlideCurrent);
+        ClearSpaceSlideState();
+        StartAppearAnimation(SpaceAppearAnimation.TryLand(_state, shown, _state, _layout, spaceId));
+        SyncMiniThumbnails();
+        Redraw();
     }
 
     private void StopAppearAnimation()
@@ -2422,7 +2475,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 _draggedToOtherMonitor = toOther;
                 if (!toOther)
                 {
-                    _reorderTargetIndex = OverviewLayoutCalculator.HitTestSpaceReorderTarget(_layout, lx, ly, _downSpaceIndex);
+                    _reorderTargetIndex = OverviewLayoutCalculator.HitTestSpaceReorderTarget(_layout, lx, ly);
                 }
                 else
                 {
@@ -3183,7 +3236,7 @@ public sealed class MultiMonitorOverview : IDisposable
 
             if (isSame)
             {
-                if (OverviewLayoutCalculator.IsInSpaceDragBar(ov.Layout, lx, ly))
+                if (OverviewLayoutCalculator.IsInSpaceDragBar(ov.Layout, ly))
                 {
                     overAnyBar = true;
                 }
@@ -3206,15 +3259,12 @@ public sealed class MultiMonitorOverview : IDisposable
         return (toOther, targetMonNum, isCancel);
     }
 
+    /// <returns>スペースを置いたか。false ならキャンセル扱いで、周囲のカードを元へ戻す。</returns>
     internal bool EndSpaceDrag(string srcMonitorId, int spaceId, int fromIndex, int screenX, int screenY)
     {
-        _ghost.End();
         foreach (var ov in _overlays.Values)
         {
-            if (!string.Equals(ov.MonitorId, srcMonitorId, StringComparison.Ordinal))
-            {
-                ov.SetIncomingSpaceSlot(-1);
-            }
+            if (!ov.TryGetScreenPoint(screenX, screenY, out _, out _)) ov.SetIncomingSpaceSlot(-1);
         }
 
         foreach (var ov in _overlays.Values)
@@ -3222,27 +3272,32 @@ public sealed class MultiMonitorOverview : IDisposable
             if (!ov.IsVisible || ov.Layout is null || ov.State is null) continue;
             if (!ov.TryGetScreenPoint(screenX, screenY, out var lx, out var ly)) continue;
 
-            if (string.Equals(ov.MonitorId, srcMonitorId, StringComparison.Ordinal))
+            var isSame = string.Equals(ov.MonitorId, srcMonitorId, StringComparison.Ordinal);
+            var target = isSame
+                ? OverviewLayoutCalculator.HitTestSpaceReorderTarget(ov.Layout, lx, ly)
+                : OverviewLayoutCalculator.HitTestSpaceInsertSlot(ov.Layout, lx, ly);
+            if (target < 0) break;
+
+            _ghost.PrepareLanding(target + 1);
+            if (isSame && target == fromIndex)
             {
-                var targetIdx = OverviewLayoutCalculator.HitTestSpaceReorderTarget(ov.Layout, lx, ly, fromIndex);
-                if (targetIdx >= 0 && targetIdx != fromIndex)
-                {
-                    Callbacks.OnReorderSpace?.Invoke(srcMonitorId, spaceId, targetIdx);
-                    return true;
-                }
-                return false;
+                ov.LandInPlace(spaceId);
             }
             else
             {
-                var slot = OverviewLayoutCalculator.HitTestSpaceInsertSlot(ov.Layout, lx, ly);
-                if (slot >= 0)
-                {
-                    Callbacks.OnMoveSpaceToMonitor?.Invoke(srcMonitorId, fromIndex, ov.MonitorId, slot);
-                    return true;
-                }
-                return false;
+                ov.ExpectLanding(spaceId);
+                if (isSame) Callbacks.OnReorderSpace?.Invoke(srcMonitorId, spaceId, target);
+                else Callbacks.OnMoveSpaceToMonitor?.Invoke(srcMonitorId, fromIndex, ov.MonitorId, target);
+                ov.ExpectLanding(0);
             }
+
+            var card = ov.Layout?.SpaceCards.FirstOrDefault(c => c.SpaceId == spaceId && c.Index == target);
+            if (card is null) break;
+            var wa = ov.State.Monitor.WorkArea;
+            _ghost.LandOn(new PixelRect(wa.Left + card.Rect.X, wa.Top + card.Rect.Y, wa.Left + card.Rect.Right, wa.Top + card.Rect.Bottom));
+            return true;
         }
+        CancelAllDrags();
         return false;
     }
 

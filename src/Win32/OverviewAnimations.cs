@@ -3,6 +3,7 @@ namespace LiltSpace.Win32;
 /// <summary>
 /// スペースが 1 つ増えたときだけ、既存カードと「+」を旧位置から新位置へ滑らせ、新しいカードを縮小・透明・少し下から出現させる。
 /// ページ送りや複数の増減など、位置の対応が付かない変化ではアニメーションしない。
+/// ドラッグして離したスペースでは、飛んでくるゴーストが着くまでカードを隠し、着いた所で入れ替わる。
 /// </summary>
 public sealed class SpaceAppearAnimation
 {
@@ -12,12 +13,15 @@ public sealed class SpaceAppearAnimation
 
     private readonly OverviewLayout _from;
     private readonly Dictionary<int, SpaceCardLayout> _fromCards;
+    private readonly bool _landing;
     private OverviewLayout _to;
 
     public int NewSpaceId { get; }
+    public int LengthMs => _landing ? GhostFlight.DurationMs : DurationMs;
 
-    private SpaceAppearAnimation(OverviewLayout from, OverviewLayout to, int newSpaceId)
+    private SpaceAppearAnimation(OverviewLayout from, OverviewLayout to, int newSpaceId, bool landing = false)
     {
+        _landing = landing;
         _from = from;
         _fromCards = from.SpaceCards.ToDictionary(c => c.SpaceId);
         _to = to;
@@ -37,6 +41,16 @@ public sealed class SpaceAppearAnimation
         var added = toIds.First(id => !fromIds.Contains(id));
         if (!to.SpaceCards.Any(c => c.SpaceId == added)) return null;
         return new SpaceAppearAnimation(from, to, added);
+    }
+
+    /// <summary>ドラッグして離したスペースの着地。ページが変わったときは、ほかのカードは滑らせない。</summary>
+    public static SpaceAppearAnimation? TryLand(OverviewState? fromState, OverviewLayout? from, OverviewState toState, OverviewLayout to, int spaceId)
+    {
+        if (fromState is null || from is null) return null;
+        if (fromState.Monitor.Id != toState.Monitor.Id || fromState.Monitor.WorkArea != toState.Monitor.WorkArea) return null;
+        if (!to.SpaceCards.Any(c => c.SpaceId == spaceId)) return null;
+        var samePage = from.FirstVisibleSpaceIndex == to.FirstVisibleSpaceIndex;
+        return new SpaceAppearAnimation(samePage ? from : to, to, spaceId, landing: true);
     }
 
     /// <summary>同じ配置での再同期ならアニメーションを続け、描画内容だけ新しいレイアウトへ差し替える。</summary>
@@ -84,6 +98,7 @@ public sealed class SpaceAppearAnimation
     public LayoutRect NewCardRect(double t)
     {
         var final = _to.SpaceCards.First(c => c.SpaceId == NewSpaceId).Rect;
+        if (_landing) return final;
         var e = Ease(t);
         var scale = StartScale + (1.0 - StartScale) * e;
         var w = (int)Math.Round(final.Width * scale);
@@ -96,7 +111,9 @@ public sealed class SpaceAppearAnimation
             h);
     }
 
-    public byte NewCardAlpha(double t) => (byte)Math.Round(255 * Ease(t));
+    public byte NewCardAlpha(double t) => (byte)Math.Round(255 * (_landing
+        ? Easing.SmoothStep(GhostFlight.LandingRevealStart, GhostFlight.LandingFadeStart, t)
+        : Ease(t)));
 
     private static LayoutRect Lerp(LayoutRect a, LayoutRect b, double e) => new(
         (int)Math.Round(a.X + (b.X - a.X) * e),
@@ -164,6 +181,7 @@ public readonly record struct GhostFlightFrame(double CenterX, double CenterY, d
 
 /// <summary>
 /// ドロップしたウィンドウのゴーストを、移動先スペースのプレビュー中心へ縮めながら吸い込ませる。
+/// ドロップしたスペースのゴーストは、置き場所のカードと同じ大きさにして重ねる（<see cref="Landing"/>）。
 /// 位置と大きさは小数のまま返し、描画側で丸めない（中心が 1px 揺れないように）。
 /// </summary>
 public sealed class GhostFlight
@@ -176,19 +194,36 @@ public sealed class GhostFlight
     /// <summary>この進み具合まではくっきり見せ、残りで溶けるように消す。</summary>
     public const double FadeStart = 0.42;
 
+    /// <summary>スペースの着地で、置き場所のカードが見え始める進み具合。ゴーストはほぼ着いている。</summary>
+    public const double LandingRevealStart = 0.42;
+
+    /// <summary>スペースの着地で、置き場所のカードが完全に見え、ゴーストが消え始める進み具合。</summary>
+    public const double LandingFadeStart = 0.62;
+
     private readonly double _fromX, _fromY;
     private readonly double _toX, _toY;
+    private readonly double _fadeStart;
 
     public double EndScale { get; }
 
     public GhostFlight(double fromCenterX, double fromCenterY, double fromWidth, double fromHeight, PixelRect target)
+        : this(fromCenterX, fromCenterY, fromWidth, fromHeight, target, EndFitRatio, FadeStart)
     {
+    }
+
+    public static GhostFlight Landing(double fromCenterX, double fromCenterY, double fromWidth, double fromHeight, PixelRect card) =>
+        new(fromCenterX, fromCenterY, fromWidth, fromHeight, card, endFitRatio: 1.0, LandingFadeStart);
+
+    private GhostFlight(
+        double fromCenterX, double fromCenterY, double fromWidth, double fromHeight, PixelRect target, double endFitRatio, double fadeStart)
+    {
+        _fadeStart = fadeStart;
         _fromX = fromCenterX;
         _fromY = fromCenterY;
         _toX = target.Left + target.Width / 2.0;
         _toY = target.Top + target.Height / 2.0;
         var fit = Math.Min(target.Width / Math.Max(1.0, fromWidth), target.Height / Math.Max(1.0, fromHeight));
-        EndScale = Math.Min(1.0, fit * EndFitRatio);
+        EndScale = Math.Min(1.0, fit * endFitRatio);
     }
 
     public bool IsFinished(double elapsedMs) => elapsedMs >= DurationMs;
@@ -201,7 +236,7 @@ public sealed class GhostFlight
             _fromX + (_toX - _fromX) * e,
             _fromY + (_toY - _fromY) * e,
             1.0 + (EndScale - 1.0) * e,
-            1.0 - Easing.SmoothStep(FadeStart, 1.0, t));
+            1.0 - Easing.SmoothStep(_fadeStart, 1.0, t));
     }
 }
 

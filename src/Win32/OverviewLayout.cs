@@ -616,25 +616,18 @@ public static class OverviewLayoutCalculator
         return new WindowDropTarget("space", active.SpaceId, active.Index, IsStageDrop: true);
     }
 
-    /// <summary>スペースカードドラッグ時にバー内（ドロップ有効範囲）に収まっているか。</summary>
-    public static bool IsInSpaceDragBar(OverviewLayout layout, int px, int py, bool includeAddButton = false)
+    /// <summary>スペースカードを離せる高さか。バーの横幅はカードのない両端まで、すべて受け付ける。</summary>
+    public static bool IsInSpaceDragBar(OverviewLayout layout, int py)
     {
         if (layout.SpaceCards.Count == 0) return false;
         var padY = Math.Max(20, S(28, layout.DpiScale));
-        var padX = Math.Max(18, S(24, layout.DpiScale));
-        if (py < layout.TopBarRect.Y - padY || py > layout.TopBarRect.Bottom + padY)
-        {
-            return false;
-        }
-        var minX = layout.SpaceCards[0].Rect.X - padX;
-        var maxX = (includeAddButton ? (layout.AddSpaceRect?.Right ?? layout.SpaceCards[^1].Rect.Right) : layout.SpaceCards[^1].Rect.Right) + padX;
-        return px >= minX && px <= maxX;
+        return py >= layout.TopBarRect.Y - padY && py <= layout.TopBarRect.Bottom + padY;
     }
 
     /// <summary>基準（ずらす前）スペースカード列から同モニター内並べ替え先の 0 始まりインデックスを返す（最近接中心・振動防止）。</summary>
-    public static int HitTestSpaceReorderTarget(OverviewLayout layout, int px, int py, int fromIndex)
+    public static int HitTestSpaceReorderTarget(OverviewLayout layout, int px, int py)
     {
-        if (!IsInSpaceDragBar(layout, px, py, includeAddButton: false) || layout.SpaceCards.Count == 0) return -1;
+        if (!IsInSpaceDragBar(layout, py)) return -1;
         var cards = layout.SpaceCards;
         var bestIndex = cards[0].Index;
         var bestDist = Math.Abs(px - cards[0].Rect.CenterX);
@@ -653,7 +646,7 @@ public static class OverviewLayoutCalculator
     /// <summary>別モニターへのスペース挿入スロット（0..totalSpaces、ページ送りの FirstVisibleSpaceIndex 補正込み）を返す。</summary>
     public static int HitTestSpaceInsertSlot(OverviewLayout layout, int px, int py)
     {
-        if (!IsInSpaceDragBar(layout, px, py, includeAddButton: true) || layout.SpaceCards.Count == 0) return -1;
+        if (!IsInSpaceDragBar(layout, py)) return -1;
         var cards = layout.SpaceCards;
         for (var i = 0; i < cards.Count; i++)
         {
