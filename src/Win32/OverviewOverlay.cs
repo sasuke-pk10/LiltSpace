@@ -3284,9 +3284,20 @@ public sealed class MultiMonitorOverview : IDisposable
             else
             {
                 foreach (var any in _overlays.Values) any.ExpectLanding(spaceId);
-                if (isSame) Callbacks.OnReorderSpace?.Invoke(srcMonitorId, spaceId, target);
-                else Callbacks.OnMoveSpaceToMonitor?.Invoke(srcMonitorId, fromIndex, ov.MonitorId, target);
-                foreach (var any in _overlays.Values) any.ExpectLanding(0);
+                try
+                {
+                    if (isSame) Callbacks.OnReorderSpace?.Invoke(srcMonitorId, spaceId, target);
+                    else Callbacks.OnMoveSpaceToMonitor?.Invoke(srcMonitorId, fromIndex, ov.MonitorId, target);
+                }
+                catch
+                {
+                    CancelAllDrags();
+                    throw;
+                }
+                finally
+                {
+                    foreach (var any in _overlays.Values) any.ExpectLanding(0);
+                }
             }
 
             if (ov.State is null || ov.Layout is null || !ov.State.Spaces.Any(s => s.SpaceId == spaceId && s.Index == target)) break;
