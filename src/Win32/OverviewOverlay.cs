@@ -83,6 +83,7 @@ internal sealed class FloatingDragGhost : IDisposable
     private GhostFlight? _flight;
     private long _flightStartTicks;
     private nint _flightMaster;
+    private nint _flightPixels;
     private nint _flightBitmap;
     private nint _flightGraphics;
     private byte _flightBaseAlpha;
@@ -276,7 +277,7 @@ internal sealed class FloatingDragGhost : IDisposable
     /// </summary>
     public void FlyTo(PixelRect target)
     {
-        if (!_visible || _isSpaceMode || _hwnd == 0 || target.Width <= 0 || target.Height <= 0 || _flight is not null)
+        if (!_visible || _isSpaceMode)
         {
             End();
             return;
@@ -285,6 +286,40 @@ internal sealed class FloatingDragGhost : IDisposable
 
         // いまの見た目をそのまま描いた描画面を、飛行の元絵として 1 回だけ写し取る
         RenderAndPosition(show: false);
+        StartFlight(target, (fx, fy, fw, fh, t) => new GhostFlight(fx, fy, fw, fh, t));
+    }
+
+    /// <summary>
+    /// 離した直後、移動を実行する前に呼ぶ。行き先の案内を消し、置いたあとの番号に描き直す。
+    /// 移動するとスペースの画面の記録が消えるので、飛ばす絵はここで描いておく。
+    /// </summary>
+    public void PrepareLanding(int spaceNumber)
+    {
+        if (!_visible || !_isSpaceMode || _flight is not null) return;
+        _title = $"スペース {spaceNumber}";
+        _badgeMonitorNumber = 0;
+        _badgeCancel = false;
+        RenderAndPosition(show: false);
+    }
+
+    /// <summary>離したスペースのゴーストを、置き場所のカード（スクリーン座標）へ重ねてから消す。</summary>
+    public void LandOn(PixelRect card)
+    {
+        if (!_visible || !_isSpaceMode)
+        {
+            End();
+            return;
+        }
+        StartFlight(card, GhostFlight.Landing);
+    }
+
+    private void StartFlight(PixelRect target, Func<double, double, double, double, PixelRect, GhostFlight> create)
+    {
+        if (_hwnd == 0 || target.Width <= 0 || target.Height <= 0 || _flight is not null)
+        {
+            End();
+            return;
+        }
         var (x, y, w, h) = ComputeBody();
         if (!BeginFlightSurface())
         {
@@ -292,10 +327,13 @@ internal sealed class FloatingDragGhost : IDisposable
             return;
         }
         _flightBaseAlpha = _lastBaseAlpha;
-        _flight = new GhostFlight(x + w / 2.0, y + h / 2.0, w, h, target);
+        _flight = create(x + w / 2.0, y + h / 2.0, w, h, target);
         _flightStartTicks = 0;
+        // 別モニターへ落とすと、移動先の一覧が前面に出てゴーストを覆うので、上へ戻してから飛ばす
+        NativeMethods.SetWindowPos(_hwnd, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
+            NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
         _clock.Subscribe(FlightClockKey, OnFlightFrame, defersWork: true);
-        _scheduler.SetOnce(TimerFlightFailsafe, GhostFlight.DurationMs + 400, End);
+        _scheduler.SetOnce(TimerFlightFailsafe, _flight.LengthMs + 400, End);
     }
 
     /// <summary>飛び始めの絵を複製し、以降のフレームで使う GDI+ の描画先を固定の描画面に 1 度だけ用意する。</summary>
@@ -303,21 +341,14 @@ internal sealed class FloatingDragGhost : IDisposable
     {
         if (_memDc == 0 || _bits == 0 || _surfW <= 0 || _surfH <= 0) return false;
         var stride = _surfW * 4;
-        if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _bits, out var view) != 0 || view == 0)
+        // GDI+ の複製は元の画素メモリを共有し、描画面を消すと一緒に消えるので、画素を自前のメモリへ写す
+        var size = stride * _surfH;
+        _flightPixels = Marshal.AllocHGlobal(size);
+        unsafe { Buffer.MemoryCopy((void*)_bits, (void*)_flightPixels, size, size); }
+        if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _flightPixels, out _flightMaster) != 0 || _flightMaster == 0)
         {
+            FreeFlightSurface();
             return false;
-        }
-        try
-        {
-            if (NativeMethods.GdipCloneBitmapAreaI(0, 0, _surfW, _surfH, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, view, out _flightMaster) != 0 || _flightMaster == 0)
-            {
-                _flightMaster = 0;
-                return false;
-            }
-        }
-        finally
-        {
-            NativeMethods.GdipDisposeImage(view);
         }
 
         if (NativeMethods.GdipCreateBitmapFromScan0(_surfW, _surfH, stride, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, _bits, out _flightBitmap) != 0 || _flightBitmap == 0 ||
@@ -375,6 +406,7 @@ internal sealed class FloatingDragGhost : IDisposable
         if (_flightGraphics != 0) { NativeMethods.GdipDeleteGraphics(_flightGraphics); _flightGraphics = 0; }
         if (_flightBitmap != 0) { NativeMethods.GdipDisposeImage(_flightBitmap); _flightBitmap = 0; }
         if (_flightMaster != 0) { NativeMethods.GdipDisposeImage(_flightMaster); _flightMaster = 0; }
+        if (_flightPixels != 0) { Marshal.FreeHGlobal(_flightPixels); _flightPixels = 0; }
     }
 
     private void StopAnimations()
@@ -702,6 +734,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     private SpaceAppearAnimation? _appear;
     private long _appearStartTicks;
     private long _appearNowTicks;
+    private int _landingSpaceId;
 
     // 外部（ウィンドウ D&D）からのドロップ強調
     private WindowDropTarget _externalDrop = new("none");
@@ -868,15 +901,9 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
         else
         {
-            StopAppearAnimation();
-            _appear = SpaceAppearAnimation.TryStart(prevState, shownLayout, state, _layout);
-            if (_appear is not null)
-            {
-                // 次の画面更新から動かす。同じドロップで飛ぶゴーストと同じフレームで始まる
-                _appearStartTicks = 0;
-                _owner.Clock.Subscribe(_appearClockKey, OnAppearFrame, defersWork: true);
-                _scheduler.SetOnce(_appearFailsafeTimerName, SpaceAppearAnimation.DurationMs + 400, FinishAppearAnimation);
-            }
+            StartAppearAnimation(
+                SpaceAppearAnimation.TryLand(prevState, shownLayout, state, _layout, _landingSpaceId)
+                ?? SpaceAppearAnimation.TryStart(prevState, shownLayout, state, _layout));
         }
 
         // 開いたときの画面は切替前のスペースなので、閉じる直前に切替先の画面へ撮り直すまでクロスフェードに使わない
@@ -1153,7 +1180,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     private double AppearProgress() =>
         _appear is null ? 1.0
         : _appearStartTicks == 0 ? 0.0
-        : (_appearNowTicks - _appearStartTicks) * 1000.0 / Stopwatch.Frequency / SpaceAppearAnimation.DurationMs;
+        : (_appearNowTicks - _appearStartTicks) * 1000.0 / Stopwatch.Frequency / _appear.LengthMs;
 
     private bool OnAppearFrame(long nowTicks)
     {
@@ -1171,6 +1198,30 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
         Redraw();
         return true;
+    }
+
+    private void StartAppearAnimation(SpaceAppearAnimation? animation)
+    {
+        StopAppearAnimation();
+        if (animation is null) return;
+        _appear = animation;
+        // 次の画面更新から動かす。同じドロップで飛ぶゴーストと同じフレームで始まる
+        _owner.Clock.Subscribe(_appearClockKey, OnAppearFrame, defersWork: true);
+        _scheduler.SetOnce(_appearFailsafeTimerName, animation.LengthMs + 400, FinishAppearAnimation);
+    }
+
+    /// <summary>離したスペースを移す間だけ指定する。次の状態更新を、そのスペースの着地として動かす（0 で解除）。</summary>
+    public void ExpectLanding(int spaceId) => _landingSpaceId = spaceId;
+
+    /// <summary>元と同じ場所で離したとき。順番は変えず、そのカードへ着地させる。</summary>
+    public void LandInPlace(int spaceId)
+    {
+        if (!_visible || _state is null || _layout is null) return;
+        var shown = SpaceAppearAnimation.Displaced(_layout, _slideCurrent, _addSlideCurrent);
+        ClearSpaceSlideState();
+        StartAppearAnimation(SpaceAppearAnimation.TryLand(_state, shown, _state, _layout, spaceId));
+        SyncMiniThumbnails();
+        Redraw();
     }
 
     private void StopAppearAnimation()
@@ -2422,7 +2473,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 _draggedToOtherMonitor = toOther;
                 if (!toOther)
                 {
-                    _reorderTargetIndex = OverviewLayoutCalculator.HitTestSpaceReorderTarget(_layout, lx, ly, _downSpaceIndex);
+                    _reorderTargetIndex = OverviewLayoutCalculator.HitTestSpaceReorderTarget(_layout, lx, ly);
                 }
                 else
                 {
@@ -3183,7 +3234,7 @@ public sealed class MultiMonitorOverview : IDisposable
 
             if (isSame)
             {
-                if (OverviewLayoutCalculator.IsInSpaceDragBar(ov.Layout, lx, ly))
+                if (OverviewLayoutCalculator.IsInSpaceDragBar(ov.Layout, ly))
                 {
                     overAnyBar = true;
                 }
@@ -3206,15 +3257,12 @@ public sealed class MultiMonitorOverview : IDisposable
         return (toOther, targetMonNum, isCancel);
     }
 
+    /// <returns>スペースを置いたか。false ならキャンセル扱いで、周囲のカードを元へ戻す。</returns>
     internal bool EndSpaceDrag(string srcMonitorId, int spaceId, int fromIndex, int screenX, int screenY)
     {
-        _ghost.End();
         foreach (var ov in _overlays.Values)
         {
-            if (!string.Equals(ov.MonitorId, srcMonitorId, StringComparison.Ordinal))
-            {
-                ov.SetIncomingSpaceSlot(-1);
-            }
+            if (!ov.TryGetScreenPoint(screenX, screenY, out _, out _)) ov.SetIncomingSpaceSlot(-1);
         }
 
         foreach (var ov in _overlays.Values)
@@ -3222,27 +3270,46 @@ public sealed class MultiMonitorOverview : IDisposable
             if (!ov.IsVisible || ov.Layout is null || ov.State is null) continue;
             if (!ov.TryGetScreenPoint(screenX, screenY, out var lx, out var ly)) continue;
 
-            if (string.Equals(ov.MonitorId, srcMonitorId, StringComparison.Ordinal))
+            var isSame = string.Equals(ov.MonitorId, srcMonitorId, StringComparison.Ordinal);
+            var target = isSame
+                ? OverviewLayoutCalculator.HitTestSpaceReorderTarget(ov.Layout, lx, ly)
+                : OverviewLayoutCalculator.HitTestSpaceInsertSlot(ov.Layout, lx, ly);
+            if (target < 0) break;
+
+            _ghost.PrepareLanding(target + 1);
+            if (isSame && target == fromIndex)
             {
-                var targetIdx = OverviewLayoutCalculator.HitTestSpaceReorderTarget(ov.Layout, lx, ly, fromIndex);
-                if (targetIdx >= 0 && targetIdx != fromIndex)
-                {
-                    Callbacks.OnReorderSpace?.Invoke(srcMonitorId, spaceId, targetIdx);
-                    return true;
-                }
-                return false;
+                ov.LandInPlace(spaceId);
             }
             else
             {
-                var slot = OverviewLayoutCalculator.HitTestSpaceInsertSlot(ov.Layout, lx, ly);
-                if (slot >= 0)
+                foreach (var any in _overlays.Values) any.ExpectLanding(spaceId);
+                try
                 {
-                    Callbacks.OnMoveSpaceToMonitor?.Invoke(srcMonitorId, fromIndex, ov.MonitorId, slot);
-                    return true;
+                    if (isSame) Callbacks.OnReorderSpace?.Invoke(srcMonitorId, spaceId, target);
+                    else Callbacks.OnMoveSpaceToMonitor?.Invoke(srcMonitorId, fromIndex, ov.MonitorId, target);
                 }
-                return false;
+                catch
+                {
+                    CancelAllDrags();
+                    throw;
+                }
+                finally
+                {
+                    foreach (var any in _overlays.Values) any.ExpectLanding(0);
+                }
             }
+
+            if (ov.State is null || ov.Layout is null || !ov.State.Spaces.Any(s => s.SpaceId == spaceId && s.Index == target)) break;
+            // 隠れたページへ入ったときは、そのページへ送るボタンに着地させる
+            var place = ov.Layout.SpaceCards.FirstOrDefault(c => c.SpaceId == spaceId)?.Rect
+                        ?? (target < ov.Layout.FirstVisibleSpaceIndex ? ov.Layout.PrevPageRect : ov.Layout.NextPageRect);
+            var wa = ov.State.Monitor.WorkArea;
+            if (place is { } p) _ghost.LandOn(new PixelRect(wa.Left + p.X, wa.Top + p.Y, wa.Left + p.Right, wa.Top + p.Bottom));
+            else _ghost.End();
+            return true;
         }
+        CancelAllDrags();
         return false;
     }
 

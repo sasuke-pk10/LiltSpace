@@ -215,4 +215,112 @@ public sealed class OverviewAnimationTests
         // CSS の ease（cubic-bezier(0.25, 0.1, 0.25, 1)）を t=0.5 で評価した既知の値
         Assert.Equal(0.80240, Easing.CubicBezier(0.5, 0.25, 0.1, 0.25, 1.0), 4);
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    [InlineData(15)]
+    public void A_Space_Can_Be_Dropped_Anywhere_Across_The_Bar_And_Lands_Next_To_The_Nearest_Card(int count)
+    {
+        var (_, layout) = Snapshot(count);
+        var y = layout.TopBarRect.CenterY;
+        var first = layout.SpaceCards[0].Index;
+        var last = layout.SpaceCards[^1].Index;
+
+        Assert.Equal(first, OverviewLayoutCalculator.HitTestSpaceInsertSlot(layout, 0, y));
+        Assert.Equal(last + 1, OverviewLayoutCalculator.HitTestSpaceInsertSlot(layout, layout.Width - 1, y));
+        Assert.Equal(last + 1, OverviewLayoutCalculator.HitTestSpaceInsertSlot(layout, layout.CloseOverlayRect.CenterX, y));
+        Assert.Equal(first, OverviewLayoutCalculator.HitTestSpaceReorderTarget(layout, 0, y));
+        Assert.Equal(last, OverviewLayoutCalculator.HitTestSpaceReorderTarget(layout, layout.Width - 1, y));
+
+        for (var x = 0; x < layout.Width; x += 7)
+        {
+            Assert.InRange(OverviewLayoutCalculator.HitTestSpaceInsertSlot(layout, x, y), first, last + 1);
+        }
+
+        // バーから離れたステージの上は、これまでどおり取り消し
+        Assert.Equal(-1, OverviewLayoutCalculator.HitTestSpaceInsertSlot(layout, layout.Width / 2, layout.StageRect.CenterY));
+        Assert.Equal(-1, OverviewLayoutCalculator.HitTestSpaceReorderTarget(layout, layout.Width / 2, layout.StageRect.CenterY));
+    }
+
+    [Fact]
+    public void A_Dropped_Space_Flies_From_The_Cursor_Onto_Its_Card_And_Hands_Over_Without_A_Gap()
+    {
+        var (fromState, from) = Snapshot(2);
+        var (toState, to) = Snapshot(3);
+        var card = to.SpaceCards.First(c => c.SpaceId == 12).Rect;
+        var anim = SpaceAppearAnimation.TryLand(fromState, from, toState, to, 12)!;
+        var flight = GhostFlight.Landing(1800, 90, card.Width * 1.06, card.Height * 1.06, new PixelRect(card.X, card.Y, card.Right, card.Bottom));
+
+        Assert.Equal((1800.0, 90.0, 1.0, 1.0), (flight.At(0).CenterX, flight.At(0).CenterY, flight.At(0).Scale, flight.At(0).Opacity));
+        Assert.Equal(0, anim.NewCardAlpha(0));
+
+        for (var ms = 0; ms <= flight.LengthMs; ms++)
+        {
+            var ghost = flight.At(ms);
+            var t = Math.Min(1.0, ms / (double)anim.LengthMs);
+            var alpha = anim.NewCardAlpha(t);
+            Assert.Equal(card, anim.NewCardRect(t));
+            // 飛んでいるカードが薄くなり始めるのは、置き場所のカードの動きが終わってから（小窓の表示は動きが終わるまで止めている）
+            Assert.True(ghost.Opacity >= 1.0 || (t >= 1.0 && alpha == 255), $"gap at {ms}ms");
+            // 置き場所のカードが見え始めるのは、飛んでいるカードがほぼ着いてから
+            Assert.True(alpha == 0 || Math.Abs(ghost.CenterX - (card.X + card.Width / 2.0)) < card.Width, $"double at {ms}ms");
+        }
+
+        var end = flight.At(flight.LengthMs);
+        Assert.Equal(card.X + card.Width / 2.0, end.CenterX, 3);
+        Assert.Equal(card.Width, card.Width * 1.06 * end.Scale, 3);
+        Assert.Equal(0.0, end.Opacity, 3);
+    }
+
+    [Fact]
+    public void A_Reordered_Space_Lands_While_The_Other_Cards_Finish_Sliding_From_Where_They_Are_Shown()
+    {
+        var (fromState, from) = Snapshot(3);
+        var toState = fromState with
+        {
+            Spaces = new[] { 11, 12, 10 }.Select((id, i) => fromState.Spaces.First(s => s.SpaceId == id) with { Index = i }).ToList(),
+        };
+        var to = OverviewLayoutCalculator.Compute(toState);
+        var shown = SpaceAppearAnimation.Displaced(from, new Dictionary<int, double> { [11] = -30 }, 0);
+
+        var anim = SpaceAppearAnimation.TryLand(fromState, shown, toState, to, 10)!;
+
+        var moved = to.SpaceCards.First(c => c.SpaceId == 11);
+        Assert.Equal(from.SpaceCards.First(c => c.SpaceId == 11).Rect.X - 30, anim.CardRect(moved, 0).X);
+        Assert.Equal(moved.Rect, anim.CardRect(moved, 1));
+        Assert.Equal(10, anim.NewSpaceId);
+        Assert.Null(SpaceAppearAnimation.TryLand(fromState, shown, toState, to, 99));
+    }
+
+    [Fact]
+    public void The_Bar_A_Space_Was_Dragged_Out_Of_Closes_Up_From_Where_The_Cards_Are_Shown()
+    {
+        var (fromState, from) = Snapshot(3);
+        var toState = fromState with { Spaces = fromState.Spaces.Skip(1).Select((s, i) => s with { Index = i }).ToList() };
+        var to = OverviewLayoutCalculator.Compute(toState);
+        var shown = SpaceAppearAnimation.Displaced(from, new Dictionary<int, double> { [11] = -190, [12] = -190 }, -190);
+
+        var anim = SpaceAppearAnimation.TryLand(fromState, shown, toState, to, 10)!;
+
+        var card = to.SpaceCards.First(c => c.SpaceId == 11);
+        Assert.Equal(from.SpaceCards.First(c => c.SpaceId == 11).Rect.X - 190, anim.CardRect(card, 0).X);
+        Assert.Equal(card.Rect, anim.CardRect(card, 1));
+        Assert.Equal(from.AddSpaceRect!.Value.X - 190, anim.AddSpaceRect(0)!.Value.X);
+        // 手で移したときだけの動き。カードを消しただけなら動かさない
+        Assert.Null(SpaceAppearAnimation.TryStart(fromState, shown, toState, to));
+    }
+
+    [Fact]
+    public void Landing_On_Another_Page_Keeps_The_Other_Cards_Still()
+    {
+        var (toState, _) = Snapshot(15);
+        var fromState = toState with { Spaces = toState.Spaces.Select(s => s with { IsActive = s.Index == 0 }).ToList() };
+        var from = OverviewLayoutCalculator.Compute(fromState);
+        var to = OverviewLayoutCalculator.Compute(toState);
+        Assert.NotEqual(from.FirstVisibleSpaceIndex, to.FirstVisibleSpaceIndex);
+
+        var anim = SpaceAppearAnimation.TryLand(fromState, from, toState, to, to.SpaceCards[^1].SpaceId)!;
+        Assert.All(to.SpaceCards, c => Assert.Equal(c.Rect, anim.CardRect(c, 0)));
+    }
 }

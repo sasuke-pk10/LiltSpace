@@ -706,7 +706,6 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipCreateBitmapFromScan0(int width, int height, int stride, int format, nint scan0, out nint bitmap);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawImageRectI(nint graphics, nint image, int x, int y, int width, int height);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawImageRect(nint graphics, nint image, float x, float y, float width, float height);
-    [DllImport("gdiplus.dll")] public static extern int GdipCloneBitmapAreaI(int x, int y, int width, int height, int format, nint srcBitmap, out nint dstBitmap);
     [DllImport("gdiplus.dll")] public static extern int GdipSetPixelOffsetMode(nint graphics, int pixelOffsetMode);
     [DllImport("gdiplus.dll")] public static extern int GdipSetCompositingMode(nint graphics, int compositingMode);
     [DllImport("gdiplus.dll")] public static extern int GdipSetInterpolationMode(nint graphics, int mode);

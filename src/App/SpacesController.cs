@@ -2664,18 +2664,36 @@ public sealed class SpacesController
         _platform.UpdateOverview(states, activeMonitorId);
     }
 
-    private PixelRect? ResolveOverviewWindowRect(long hwnd, string monitorId)
+    private PixelRect? ResolveOverviewWindowRect(long hwnd, MonitorInfo monitor, IReadOnlyList<MonitorInfo> monitors)
     {
         var rect = _platform.GetWindowRect(hwnd);
-        if (rect is { Width: > 0, Height: > 0 } && rect.Value.Left > -20000 && rect.Value.Top > -20000)
+        if (rect is { Width: > 0, Height: > 0 } r && r.Left > -20000 && r.Top > -20000)
         {
-            return rect;
+            return ToDestinationIfMoving(hwnd, r, monitor, monitors);
         }
-        if (_savedWindowRects.TryGetValue((hwnd, monitorId), out var saved) && saved.Width > 0 && saved.Height > 0)
+        if (_savedWindowRects.TryGetValue((hwnd, monitor.Id), out var saved) && saved.Width > 0 && saved.Height > 0)
         {
             return saved;
         }
         return _platform.GetWindowNormalRect(hwnd);
+    }
+
+    /// <summary>
+    /// 別モニターへの移動は非同期で、着地するまでは移動元の矩形が返る。その間は MoveWindowToMonitor と同じ計算で行き先を求める。
+    /// </summary>
+    private PixelRect ToDestinationIfMoving(long hwnd, PixelRect rect, MonitorInfo monitor, IReadOnlyList<MonitorInfo> monitors)
+    {
+        if (!monitors.Any(m => m.Id != monitor.Id && ContainsCenter(m.Bounds, rect))) return rect;
+        if (_platform.IsWindowZoomed(hwnd)) return monitor.WorkArea;
+        PixelRect? saved = _savedWindowRects.TryGetValue((hwnd, monitor.Id), out var s) ? s : null;
+        var (x, y, w, h) = Win32WindowControl.FitRectToWorkArea(rect, monitor.WorkArea, saved);
+        return new PixelRect(x, y, x + w, y + h);
+    }
+
+    private static bool ContainsCenter(PixelRect bounds, PixelRect rect)
+    {
+        var (x, y) = ((rect.Left + rect.Right) / 2, (rect.Top + rect.Bottom) / 2);
+        return x >= bounds.Left && x < bounds.Right && y >= bounds.Top && y < bounds.Bottom;
     }
 
     private List<OverviewState> BuildOverviewStates()
@@ -2698,7 +2716,7 @@ public sealed class SpacesController
                     var rawWinRects = new List<(long Hwnd, PixelRect Rect)>();
                     foreach (var w in sourceWins)
                     {
-                        var r = ResolveOverviewWindowRect(w.Handle, mon.Id);
+                        var r = ResolveOverviewWindowRect(w.Handle, mon, ordered);
                         if (r.HasValue) rawWinRects.Add((w.Handle, r.Value));
                     }
                     var winRects = OverviewPreviewPlanner.OrderSpaceWindowRects(rawWinRects, front, mon.WorkArea);
@@ -2721,7 +2739,9 @@ public sealed class SpacesController
             {
                 if (!_platform.IsSameWindowAlive(w)) continue;
                 var isMinimized = _platform.IsWindowMinimized(w.Handle);
-                var rect = isMinimized ? (_platform.GetWindowNormalRect(w.Handle) ?? ResolveOverviewWindowRect(w.Handle, mon.Id)) : ResolveOverviewWindowRect(w.Handle, mon.Id);
+                var rect = isMinimized && _platform.GetWindowNormalRect(w.Handle) is { } normal
+                    ? ToDestinationIfMoving(w.Handle, normal, mon, ordered)
+                    : ResolveOverviewWindowRect(w.Handle, mon, ordered);
                 var isZoomed = !isMinimized && _platform.IsWindowZoomed(w.Handle);
                 var isFullWorkArea = !isMinimized && rect is { } r &&
                                      r.Width >= mon.WorkArea.Width - 8 &&

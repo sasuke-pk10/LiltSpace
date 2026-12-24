@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| Latest `0.x` release | Yes |
+| Latest release | Yes |
 | Older releases | No |
 
 ## Reporting a Vulnerability / 脆弱性の報告方法

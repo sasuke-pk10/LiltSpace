@@ -172,8 +172,8 @@ public sealed class UiAndIconTests
         // スペース並び替え＆スライドターゲット計算（最近接中心対称性・隙間詰め・割り込み・点線ポケット）
         var s0 = layout.SpaceCards[0];
         var s1 = layout.SpaceCards[1];
-        Assert.Equal(0, OverviewLayoutCalculator.HitTestSpaceReorderTarget(layout, s0.Rect.CenterX + 4, s0.Rect.CenterY, fromIndex: 0));
-        Assert.Equal(1, OverviewLayoutCalculator.HitTestSpaceReorderTarget(layout, s1.Rect.CenterX - 4, s1.Rect.CenterY, fromIndex: 0));
+        Assert.Equal(0, OverviewLayoutCalculator.HitTestSpaceReorderTarget(layout, s0.Rect.CenterX + 4, s0.Rect.CenterY));
+        Assert.Equal(1, OverviewLayoutCalculator.HitTestSpaceReorderTarget(layout, s1.Rect.CenterX - 4, s1.Rect.CenterY));
         var (offsets, addOff, pocket) = OverviewLayoutCalculator.ComputeSpaceDragTargets(layout, draggedFromIndex: 0, reorderTargetIndex: 2);
         Assert.True(offsets[11] < 0); // 11 が左へ詰まる
         Assert.NotNull(pocket);
