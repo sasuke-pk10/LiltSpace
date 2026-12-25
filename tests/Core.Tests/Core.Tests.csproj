@@ -35,6 +35,9 @@
     <Compile Include="../../src/Win32/DesktopWallpaper.cs" Link="Win32/DesktopWallpaper.cs" />
     <Compile Include="../../src/Win32/SpaceSnapshotCache.cs" Link="Win32/SpaceSnapshotCache.cs" />
     <Compile Include="../../src/Win32/OverviewLayout.cs" Link="Win32/OverviewLayout.cs" />
+    <Compile Include="../../src/Win32/SoftShadow.cs" Link="Win32/SoftShadow.cs" />
+    <Compile Include="../../src/Win32/HudLayout.cs" Link="Win32/HudLayout.cs" />
+    <Compile Include="../../src/Win32/IconPixels.cs" Link="Win32/IconPixels.cs" />
     <Compile Include="../../src/Win32/OverviewScatter.cs" Link="Win32/OverviewScatter.cs" />
     <Compile Include="../../src/Win32/OverviewAnimations.cs" Link="Win32/OverviewAnimations.cs" />
     <Compile Include="../../src/Win32/OverviewWindowDrop.cs" Link="Win32/OverviewWindowDrop.cs" />

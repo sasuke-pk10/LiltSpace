@@ -158,7 +158,7 @@ public sealed class OverviewProportionalLayoutTests
         Assert.NotNull(layout.WarningRect);
 
         var maxBottom = layout.OverflowBannerRect!.Value.Y;
-        var minTop = layout.StageHeaderRect?.Bottom ?? layout.WarningRect!.Value.Bottom;
+        var minTop = layout.WarningRect!.Value.Bottom;
 
         for (var i = 0; i < layout.WindowCards.Count; i++)
         {
@@ -196,7 +196,7 @@ public sealed class OverviewProportionalLayoutTests
     [Theory]
     [InlineData(1.5)]
     [InlineData(2.0)]
-    public void HighDpi_Preserves_Maximized_Vs_Small_Ratio_And_NonTruncated_StageHeader(double dpi)
+    public void HighDpi_Preserves_Maximized_Vs_Small_Ratio(double dpi)
     {
         var mon = new MonitorInfo("M1", new PixelRect(0, 0, 1920, 1080), new PixelRect(0, 0, 1920, 1000), IsPrimary: true, DpiScale: dpi);
         var windows = new List<WindowCardInfo>
@@ -209,12 +209,6 @@ public sealed class OverviewProportionalLayoutTests
         var small = layout.WindowCards[1].CardRect;
         Assert.True(big.Width > small.Width * 1.4, $"dpi={dpi}: big {big} should clearly exceed small {small}");
         Assert.True((long)big.Width * big.Height >= (long)small.Width * small.Height * 1.8, $"dpi={dpi}: big area should clearly exceed small area");
-
-        // 単一小窓でも StageHeaderRect は右端まで幅を持ち、見出しが途切れない
-        var singleSmall = OverviewLayoutCalculator.Compute(new OverviewState(mon, TwoSpaces(1), [windows[1]]));
-        Assert.NotNull(singleSmall.StageHeaderRect);
-        Assert.Equal(singleSmall.StageRect.Right, singleSmall.StageHeaderRect!.Value.Right);
-        Assert.True(singleSmall.StageHeaderRect.Value.Width >= 500, $"StageHeaderRect too narrow: {singleSmall.StageHeaderRect}");
     }
 
     [Theory]

@@ -22,8 +22,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
     private int _faceTop;
     private double _shownCamera;
     private bool _redrawAfterSlide;
-    private nint _hintDc, _hintBmp, _hintOldBmp;
-    private LayoutRect _hintRect;
 
     private string SpaceSlideClockKey => $"overview_space_pan_{GetHashCode():x}";
     private string SpaceSlideFailsafeTimer => $"overview_space_pan_failsafe_{GetHashCode():x}";
@@ -151,8 +149,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
         StopAppearAnimation();
         var face = RenderSpaceFace();
         if (face is null) return false;
-        RenderHintLayer();
-        BlendHintLayer(_bufDc);
 
         var nowMs = NowMs();
         if (_spaceSlide is null)
@@ -209,7 +205,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
         _spaceSlide = null;
         foreach (var face in _spaceFaces.Values) FreeSpaceFace(face);
         _spaceFaces.Clear();
-        FreeHintLayer();
         ResetThumbnailSources();
 
         var redraw = _redrawAfterSlide;
@@ -227,11 +222,11 @@ internal sealed partial class Win32MonitorOverviewOverlay
         }
     }
 
-    /// <summary>今の状態をヒントなしで描き、バーより下を切り出す。</summary>
+    /// <summary>今の状態を描き、バーより下を切り出す。</summary>
     private SpaceFace? RenderSpaceFace()
     {
         if (_layout is null) return null;
-        RenderUiBuffer(drawHint: false);
+        RenderUiBuffer();
         if (_bufDc == 0) return null;
         var top = _layout.TopBarRect.Bottom;
         var w = _bufW;
@@ -298,7 +293,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
             NativeMethods.PatBlt(_blendDc, x - gap, top, gap, faceH, NativeMethods.BLACKNESS);
             NativeMethods.PatBlt(_blendDc, x + w, top, gap, faceH, NativeMethods.BLACKNESS);
         }
-        BlendHintLayer(_blendDc);
 
         var hdc = NativeMethods.GetDC(_hwnd);
         if (hdc != 0)
@@ -370,65 +364,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
         }
     }
 
-    /// <summary>下部ヒントを透過付きで 1 回だけ描いておく。動く背景の上へ毎フレーム重ねる。</summary>
-    private void RenderHintLayer()
-    {
-        FreeHintLayer();
-        if (_layout is null || _state is null) return;
-        var r = _layout.HintRect;
-        if (r.Width <= 0 || r.Height <= 0) return;
-
-        var sdc = NativeMethods.GetDC(0);
-        if (sdc == 0) return;
-        nint bits;
-        try
-        {
-            if (!AllocDibSurface(sdc, r.Width, r.Height, out _hintDc, out _hintBmp, out _hintOldBmp, out bits)) return;
-        }
-        finally
-        {
-            NativeMethods.ReleaseDC(0, sdc);
-        }
-        _hintRect = r;
-        NativeMethods.PatBlt(_hintDc, 0, 0, r.Width, r.Height, NativeMethods.BLACKNESS);
-        NativeMethods.GdiFlush();
-
-        nint img = 0, g = 0, family = 0;
-        try
-        {
-            if (NativeMethods.GdipCreateBitmapFromScan0(r.Width, r.Height, r.Width * 4, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, bits, out img) != 0 || img == 0) return;
-            if (NativeMethods.GdipGetImageGraphicsContext(img, out g) != 0 || g == 0) return;
-            NativeMethods.GdipSetSmoothingMode(g, 4);
-            NativeMethods.GdipSetTextRenderingHint(g, 4);
-            family = GdiPlusHelper.CreateUiFontFamily();
-            var activeNum = (_state.Spaces.FirstOrDefault(sp => sp.IsActive)?.Index ?? 0) + 1;
-            GdiPlusHelper.DrawText(g, family, BuildContextualHint(activeNum), new LayoutRect(0, 0, r.Width, r.Height),
-                11.5f * (float)_layout.DpiScale, ThemeCatalog.Get(_themeId).TextSecondaryArgb, bold: false, align: 1);
-        }
-        finally
-        {
-            if (family != 0) NativeMethods.GdipDeleteFontFamily(family);
-            if (g != 0) NativeMethods.GdipDeleteGraphics(g);
-            if (img != 0) NativeMethods.GdipDisposeImage(img);
-        }
-    }
-
-    private void BlendHintLayer(nint dstDc)
-    {
-        if (_hintDc == 0 || dstDc == 0) return;
-        var bf = new NativeMethods.BLENDFUNCTION(NativeMethods.AC_SRC_OVER, 0, 255, NativeMethods.AC_SRC_ALPHA);
-        NativeMethods.GdiAlphaBlend(dstDc, _hintRect.X, _hintRect.Y, _hintRect.Width, _hintRect.Height,
-            _hintDc, 0, 0, _hintRect.Width, _hintRect.Height, bf);
-    }
-
-    private void FreeHintLayer()
-    {
-        if (_hintDc != 0 && _hintOldBmp != 0) NativeMethods.SelectObject(_hintDc, _hintOldBmp);
-        if (_hintBmp != 0) NativeMethods.DeleteObject(_hintBmp);
-        if (_hintDc != 0) NativeMethods.DeleteDC(_hintDc);
-        _hintDc = _hintBmp = _hintOldBmp = 0;
-    }
-
     private void FreeOutgoingFace()
     {
         if (_outgoingFace is null) return;
@@ -465,7 +400,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
         public nint FillBrush;
 
         public readonly List<(nint Thumb, PixelRect Window, int SourceWidth, int SourceHeight)> Thumbs = [];
-        public nint ShadowDc, ShadowBmp, ShadowOldBmp;
     }
 
     /// <summary>カードの空デスクトップ面 #1A1E24（COLORREF 0x00BBGGRR）。</summary>
@@ -505,11 +439,10 @@ internal sealed partial class Win32MonitorOverviewOverlay
             From = card.PreviewRect,
             WorkArea = next.Monitor.WorkArea,
             DpiScale = (float)_layout.DpiScale,
-            StartRadius = 4.5f * (float)_layout.DpiScale,
+            StartRadius = SpacePreviewRadiusDip * (float)_layout.DpiScale,
         };
         BuildExpandFace(expand, next, info);
         RegisterExpandThumbnails(expand, next);
-        BuildExpandShadow(expand);
         _expandClose = expand;
 
         _animating = true;
@@ -617,23 +550,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
         }
     }
 
-    private static void BuildExpandShadow(ExpandClose expand)
-    {
-        var sdc = NativeMethods.GetDC(0);
-        if (sdc == 0) return;
-        try
-        {
-            if (AllocDibSurface(sdc, 1, 1, out expand.ShadowDc, out expand.ShadowBmp, out expand.ShadowOldBmp))
-            {
-                NativeMethods.PatBlt(expand.ShadowDc, 0, 0, 1, 1, NativeMethods.BLACKNESS);
-            }
-        }
-        finally
-        {
-            NativeMethods.ReleaseDC(0, sdc);
-        }
-    }
-
     private void ApplyExpandCloseFrame(double progress)
     {
         var expand = _expandClose;
@@ -701,27 +617,12 @@ internal sealed partial class Win32MonitorOverviewOverlay
         }
     }
 
+    /// <summary>小窓の影のまま広がり始め、全画面に近づくにつれて消える。</summary>
     private void DrawExpandShadow(ExpandClose expand, LayoutRect face, double e)
     {
-        if (expand.ShadowDc == 0 || e >= 1.0) return;
-        var s = expand.DpiScale;
-        var fade = 1 - e;
-        // 面の外にはみ出す帯だけを描く（内側は直後に面で覆われるので、広い面積を合成しない）
-        var spread = (int)Math.Round(3 * s);
-        var top = (int)Math.Round(face.Y + 5 * s);
-        var bottom = (int)Math.Round(face.Bottom + 10 * s);
-        Shadow(face.X - spread, top, spread, bottom - top, 0x20);
-        Shadow(face.Right, top, spread, bottom - top, 0x20);
-        Shadow(face.X, face.Bottom, face.Width, bottom - face.Bottom, 0x20);
-        Shadow(face.X, face.Bottom, face.Width, (int)Math.Round(2 * s), 0x36);
-
-        void Shadow(int x, int y, int sw, int sh, int alpha)
-        {
-            var a = (byte)Math.Round(alpha * fade);
-            if (a == 0 || sw <= 0 || sh <= 0) return;
-            var bf = new NativeMethods.BLENDFUNCTION(NativeMethods.AC_SRC_OVER, 0, a, 0);
-            NativeMethods.GdiAlphaBlend(_blendDc, x, y, sw, sh, expand.ShadowDc, 0, 0, 1, 1, bf);
-        }
+        if (e >= 1.0) return;
+        NativeMethods.GdiFlush();
+        SoftShadow.Paint(_blendBits, _blendW, _blendH, face, ExpandCloseGeometry.CornerRadius(expand.StartRadius, e), SoftShadow.Preview, expand.DpiScale, 1 - e);
     }
 
     private void DrawExpandFace(ExpandClose expand, LayoutRect face, float radius)
@@ -779,9 +680,6 @@ internal sealed partial class Win32MonitorOverviewOverlay
         }
         expand.Levels.Clear();
         if (expand.FillBrush != 0) NativeMethods.DeleteObject(expand.FillBrush);
-        if (expand.ShadowDc != 0 && expand.ShadowOldBmp != 0) NativeMethods.SelectObject(expand.ShadowDc, expand.ShadowOldBmp);
-        if (expand.ShadowBmp != 0) NativeMethods.DeleteObject(expand.ShadowBmp);
-        if (expand.ShadowDc != 0) NativeMethods.DeleteDC(expand.ShadowDc);
     }
 
     /// <summary>

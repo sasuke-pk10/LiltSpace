@@ -218,6 +218,9 @@ public static class WallpaperLayoutCalculator
         return dst;
     }
 
+    /// <summary>画面を埋める表示で縦にはみ出すとき、Windows は中央でそろえず、はみ出した分の 1/3 を上で切る（実測）。横は中央でそろえる。</summary>
+    private static int CroppedAbove(int overflow) => (int)Math.Round(overflow / 3.0);
+
     /// <summary>
     /// モニター全体 Bounds（Span 時は VirtualBounds）基準で壁紙配置を計算し、
     /// WorkArea 左上を (0, 0) とする描画先矩形の列を返す。
@@ -267,7 +270,7 @@ public static class WallpaperLayoutCalculator
                 var dw = Math.Max(1, (int)Math.Round(imageWidth * scale));
                 var dh = Math.Max(1, (int)Math.Round(imageHeight * scale));
                 var dx = (canvas.Left - workArea.Left) + (canvas.Width - dw) / 2;
-                var dy = (canvas.Top - workArea.Top) + (canvas.Height - dh) / 2;
+                var dy = (canvas.Top - workArea.Top) - CroppedAbove(dh - canvas.Height);
                 return [new LayoutRect(dx, dy, dw, dh)];
             }
             case WallpaperPosition.Tile:
@@ -299,7 +302,7 @@ public static class WallpaperLayoutCalculator
                 var dw = Math.Max(1, (int)Math.Round(imageWidth * scale));
                 var dh = Math.Max(1, (int)Math.Round(imageHeight * scale));
                 var dx = offX + (bounds.Width - dw) / 2;
-                var dy = offY + (bounds.Height - dh) / 2;
+                var dy = offY - CroppedAbove(dh - bounds.Height);
                 return [new LayoutRect(dx, dy, dw, dh)];
             }
         }
@@ -882,9 +885,8 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
         int previewW = 0, previewH = 0;
         try
         {
-            if (!AllocDib(sdc, wa.Width, wa.Height, out blurDc, out blurBmp, out blurOld)) return null;
+            if (!AllocDib(sdc, wa.Width, wa.Height, out blurDc, out blurBmp, out blurOld, out var blurBits)) return null;
 
-            // 壁紙自体はモザイクや過度なぼかしをかけず高精細のまま保持し、Overview 側の落ち着いた暗幕ヴェールで明度を落として見せる
             var rendered = RenderWallpaperToDc(blurDc, wa.Width, wa.Height, key, bounds, wa, virtualBounds);
             if (imageRequired && !rendered)
             {
@@ -893,6 +895,7 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
 
             // 未ぼかし縮小プレビュー DIB を生成（DC 即解放）
             CreateMiniPreview(sdc, blurDc, wa.Width, wa.Height, out previewBmp, out previewBits, out previewW, out previewH);
+            ApplySmoothBlur(sdc, blurDc, blurDc, blurBits, wa.Width, wa.Height);
 
             var entry = new Entry
             {
@@ -1103,64 +1106,28 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
     }
 
     /// <summary>
-    /// 1/2 スケール（最大 1920x1080）へ縮小した 32bpp DIB 上で 3-pass 分離型ガウス近似ぼかしを施し、
-    /// HighQualityBicubic で元の解像度へ滑らかに描き戻す（従来の 1/14 縮小によるモザイク感を解消）。
+    /// 縮小した画像を強くぼかし、元の大きさへなめらかに引き伸ばして <paramref name="dstBits"/> へ書く。
+    /// <paramref name="srcDc"/> と <paramref name="dstDc"/> は同じでもよい。
     /// </summary>
-    internal static unsafe void ApplySmoothBlur(nint sdc, nint srcDc, nint dstDc, int w, int h)
+    internal static unsafe void ApplySmoothBlur(nint sdc, nint srcDc, nint dstDc, nint dstBits, int w, int h)
     {
-        if (sdc == 0 || srcDc == 0 || dstDc == 0 || w <= 0 || h <= 0) return;
-
-        var bw = Math.Clamp((w + 1) / 2, 1, 1920);
-        var bh = Math.Clamp((h + 1) / 2, 1, 1080);
-        var radius = WallpaperBlur.RecommendedRadius(bw, bh);
-
-        nint workDc = 0, workBmp = 0, workOld = 0, workBits = 0;
-        nint g = 0, img = 0;
+        if (sdc == 0 || srcDc == 0 || dstDc == 0 || dstBits == 0 || w <= 0 || h <= 0) return;
+        var (sw, sh) = WallpaperBlur.WorkingSize(w, h);
+        nint workDc = 0, workBmp = 0, workOld = 0;
         try
         {
-            if (!AllocDib(sdc, bw, bh, out workDc, out workBmp, out workOld, out workBits))
+            if (!AllocDib(sdc, sw, sh, out workDc, out workBmp, out workOld, out var workBits) || !HalftoneStretch(workDc, sw, sh, srcDc, w, h))
             {
-                NativeMethods.BitBlt(dstDc, 0, 0, w, h, srcDc, 0, 0, NativeMethods.SRCCOPY);
-                return;
-            }
-
-            // 1. 2:1 縮小（GDI HALFTONE でソースのアルファバイト値に依存せず綺麗にエリア平均縮小）
-            if (!HalftoneStretch(workDc, bw, bh, srcDc, w, h))
-            {
-                NativeMethods.BitBlt(dstDc, 0, 0, w, h, srcDc, 0, 0, NativeMethods.SRCCOPY);
+                if (srcDc != dstDc) NativeMethods.BitBlt(dstDc, 0, 0, w, h, srcDc, 0, 0, NativeMethods.SRCCOPY);
                 return;
             }
             NativeMethods.GdiFlush();
-
-            // 2. 3-pass 分離型ボックスブラー（≒ 滑らかなガウスぼかし）＋出力アルファを 255 に確定
-            var pixels = new Span<byte>((void*)workBits, checked(bw * bh * 4));
-            WallpaperBlur.GaussianBlurBgra32(pixels, bw, bh, radius);
-
-            // 3. HighQualityBicubic で元解像度へ拡大描画（32BPP_RGB により radius=0 等でもアルファ値に依存しない）
-            var upscaled = false;
-            if (NativeMethods.GdipCreateBitmapFromScan0(bw, bh, bw * 4, NativeMethods.PIXEL_FORMAT_32BPP_RGB, workBits, out img) == 0 && img != 0 &&
-                NativeMethods.GdipCreateFromHDC(dstDc, out g) == 0 && g != 0)
-            {
-                NativeMethods.GdipSetCompositingMode(g, 1); // SourceCopy
-                NativeMethods.GdipSetInterpolationMode(g, NativeMethods.INTERPOLATION_HIGH_QUALITY_BICUBIC);
-                NativeMethods.GdipSetPixelOffsetMode(g, 4); // Half
-                if (NativeMethods.GdipDrawImageRectI(g, img, 0, 0, w, h) == 0)
-                {
-                    NativeMethods.GdipFlush(g, NativeMethods.FlushIntentionSync);
-                    upscaled = true;
-                }
-            }
-            if (g != 0) { NativeMethods.GdipDeleteGraphics(g); g = 0; }
-            if (img != 0) { NativeMethods.GdipDisposeImage(img); img = 0; }
-            if (!upscaled)
-            {
-                HalftoneStretch(dstDc, w, h, workDc, bw, bh);
-            }
+            var small = new Span<byte>((void*)workBits, checked(sw * sh * 4)).ToArray();
+            WallpaperBlur.GaussianBlurBgra32(small, sw, sh, WallpaperBlur.WorkingRadius);
+            WallpaperBlur.Enlarge(small, sw, sh, dstBits, w, h);
         }
         finally
         {
-            if (g != 0) NativeMethods.GdipDeleteGraphics(g);
-            if (img != 0) NativeMethods.GdipDisposeImage(img);
             if (workDc != 0 && workOld != 0) NativeMethods.SelectObject(workDc, workOld);
             if (workBmp != 0) NativeMethods.DeleteObject(workBmp);
             if (workDc != 0) NativeMethods.DeleteDC(workDc);
@@ -1202,11 +1169,90 @@ public sealed unsafe class DesktopWallpaperCache : IDisposable
 /// </summary>
 public static class WallpaperBlur
 {
-    public static int RecommendedRadius(int width, int height)
+    /// <summary>ぼかす作業をする画像の高さ。画面の解像度によらず、見た目のぼけ具合をそろえる。</summary>
+    private const int WorkingHeight = 135;
+
+    /// <summary>作業用の画像でのぼかし半径（3 回掛けて、画面の高さの約 1/24 の広がりになる）。</summary>
+    public const int WorkingRadius = 5;
+
+    public static (int Width, int Height) WorkingSize(int width, int height)
     {
-        var minDim = Math.Min(width, height);
-        if (minDim <= 1) return 0;
-        return Math.Clamp((int)Math.Round(minDim * 0.015), 4, 14);
+        var h = Math.Clamp(height, 1, WorkingHeight);
+        return (Math.Max(1, (int)Math.Round(width * (double)h / height)), h);
+    }
+
+    /// <summary>
+    /// 双線形で引き伸ばす。暗くなだらかな面は 8 ビットでは縞に見えるので、四捨五入の代わりに細かいむらで端数を散らす。
+    /// </summary>
+    public static unsafe void Enlarge(byte[] small, int sw, int sh, nint dst, int width, int height)
+    {
+        if (dst == 0 || width <= 0 || height <= 0 || small.Length < sw * sh * 4) return;
+        var columns = new (int Left, int Right, int Weight)[width];
+        for (var x = 0; x < width; x++) columns[x] = Sample(x, width, sw);
+
+        Parallel.For(0, height, y =>
+        {
+            var (top, bottom, wy) = Sample(y, height, sh);
+            var row = (byte*)dst + (long)y * width * 4;
+            fixed (byte* src = small)
+            {
+                byte* a = src + top * sw * 4, b = src + bottom * sw * 4;
+                for (var x = 0; x < width; x++)
+                {
+                    var (l, r, wx) = columns[x];
+                    var noise = Noise(x, y);
+                    for (var c = 0; c < 3; c++)
+                    {
+                        var upper = a[l * 4 + c] * (256 - wx) + a[r * 4 + c] * wx;
+                        var lower = b[l * 4 + c] * (256 - wx) + b[r * 4 + c] * wx;
+                        row[x * 4 + c] = (byte)((upper * (256 - wy) + lower * wy + noise) >> 16);
+                    }
+                    row[x * 4 + 3] = 255;
+                }
+            }
+        });
+    }
+
+    /// <summary>暗幕を掛けたあとの、壁紙の明るいほうの面の明るさ（0〜255）。白い文字との明るさの比がおよそ 4.5 になる。</summary>
+    private const double ReadableLevel = 104;
+
+    /// <summary>
+    /// ぼかした壁紙の上に白い文字を置ける、暗幕の濃さ。暗い壁紙では <paramref name="veilArgb"/> のまま、明るい壁紙でだけ濃くする。
+    /// </summary>
+    public static unsafe uint ReadableVeil(nint bits, int width, int height, uint veilArgb)
+    {
+        if (bits == 0 || width <= 0 || height <= 0) return veilArgb;
+        const int columns = 48, rows = 27;
+        Span<double> levels = stackalloc double[columns * rows];
+        for (var i = 0; i < levels.Length; i++)
+        {
+            var x = (int)((i % columns + 0.5) * width / columns);
+            var y = (int)((i / columns + 0.5) * height / rows);
+            levels[i] = Level(*(uint*)(bits + ((long)y * width + x) * 4));
+        }
+        levels.Sort();
+        var bright = levels[levels.Length * 3 / 4];
+        var veil = Level(veilArgb);
+        if (bright <= ReadableLevel) return veilArgb;
+        var alpha = (uint)Math.Ceiling((bright - ReadableLevel) / (bright - veil) * 255);
+        return Math.Max(veilArgb >> 24, alpha) << 24 | (veilArgb & 0x00FFFFFFu);
+
+        static double Level(uint rgb) => 0.2126 * ((rgb >> 16) & 0xFF) + 0.7152 * ((rgb >> 8) & 0xFF) + 0.0722 * (rgb & 0xFF);
+    }
+
+    private static (int From, int To, int Weight) Sample(int at, int length, int smallLength)
+    {
+        var p = Math.Clamp((at + 0.5) * smallLength / length - 0.5, 0, smallLength - 1);
+        var from = (int)p;
+        return (from, Math.Min(from + 1, smallLength - 1), (int)((p - from) * 256));
+    }
+
+    /// <summary>0〜65535 の、隣どうしが似ないむら（interleaved gradient noise）。</summary>
+    private static int Noise(int x, int y)
+    {
+        var f = 0.06711056 * x + 0.00583715 * y;
+        f = 52.9829189 * (f - Math.Floor(f));
+        return (int)((f - Math.Floor(f)) * 65535);
     }
 
     /// <summary>

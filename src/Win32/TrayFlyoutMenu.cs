@@ -400,7 +400,7 @@ public sealed class Win32TrayFlyoutMenu : IDisposable
         {
             if (NativeMethods.GdipGetImageGraphicsContext(gBmp, out g) != 0 || g == 0) return false;
             NativeMethods.GdipSetSmoothingMode(g, 4);
-            NativeMethods.GdipSetTextRenderingHint(g, 4); // AntiAlias（ULW_ALPHA 向け alpha=0 破損防止）
+            NativeMethods.GdipSetTextRenderingHint(g, GdiPlusHelper.TextOnTransparent);
             NativeMethods.GdipGraphicsClear(g, 0x00000000);
 
             // 柔らかいドロップシャドウ + ニュートラル本体（角丸 8px・1px 枠）

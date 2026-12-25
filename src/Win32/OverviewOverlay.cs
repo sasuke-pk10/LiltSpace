@@ -63,6 +63,7 @@ internal sealed class FloatingDragGhost : IDisposable
     private string _dragSpaceMonitorId = "";
     private int _dragSpaceNumber;
     private int _dragSpaceWindowCount;
+    private (double X, double Y, double W, double H) _previewFrac = (0, 0, 1, 0.8);
     private long _dragSpaceFrontHwnd;
     private string _title = "";
     private int _fullW, _fullH;
@@ -188,8 +189,8 @@ internal sealed class FloatingDragGhost : IDisposable
         int spaceNumber,
         int windowCount,
         long frontHwnd,
-        int cardW,
-        int cardH,
+        LayoutRect card,
+        LayoutRect preview,
         int grabOffsetX,
         int grabOffsetY,
         int cursorX,
@@ -199,6 +200,8 @@ internal sealed class FloatingDragGhost : IDisposable
     {
         if (!_gdipStarted || _hwnd == 0) return;
         StopAnimations();
+        var (cardW, cardH) = (Math.Max(1, card.Width), Math.Max(1, card.Height));
+        _previewFrac = ((preview.X - card.X) / (double)cardW, (preview.Y - card.Y) / (double)cardH, preview.Width / (double)cardW, preview.Height / (double)cardH);
         _isSpaceMode = true;
         _dragHwnd = 0;
         _dragSpaceMonitorId = sourceMonitorId;
@@ -461,7 +464,7 @@ internal sealed class FloatingDragGhost : IDisposable
     {
         if (_hwnd == 0) return;
         var (rawX, rawY, w, h) = ComputeBody();
-        var pad = Math.Max(10, (int)Math.Round(14 * _dpiScale));
+        var pad = SoftShadow.Extent(GhostShadow, _dpiScale);
         var surfW = w + pad * 2;
         var surfH = h + pad * 2;
 
@@ -481,8 +484,10 @@ internal sealed class FloatingDragGhost : IDisposable
         {
             if (NativeMethods.GdipGetImageGraphicsContext(gBmp, out g) != 0 || g == 0) return;
             NativeMethods.GdipSetSmoothingMode(g, 4);
-            NativeMethods.GdipSetTextRenderingHint(g, 4);
+            NativeMethods.GdipSetPixelOffsetMode(g, PixelOffsetHalf);
+            NativeMethods.GdipSetTextRenderingHint(g, GdiPlusHelper.TextOnTransparent);
             NativeMethods.GdipGraphicsClear(g, 0x00000000);
+            NativeMethods.GdipFlush(g, FlushSync);
 
             if (_isSpaceMode)
             {
@@ -493,7 +498,7 @@ internal sealed class FloatingDragGhost : IDisposable
             {
                 var shrinkT = Math.Clamp((1.0 - _curScale) / (1.0 - WindowShrinkScale), 0.0, 1.0);
                 windowAlpha = (byte)Math.Round(WindowAlphaFull + (WindowAlphaMini - WindowAlphaFull) * shrinkT);
-                DrawWindowGhost(g, pad, w, h, s, theme, shrinkT);
+                DrawWindowGhost(g, pad, w, h, s, theme);
             }
         }
         finally
@@ -527,112 +532,78 @@ internal sealed class FloatingDragGhost : IDisposable
         }
     }
 
-    private void DrawWindowGhost(nint g, int pad, int w, int h, float s, ThemeSpec theme, double shrinkT)
+    /// <summary>持ち上げた面の影。一覧に置いてある窓より近くにあるので、少し濃く締まった影にする。</summary>
+    private static readonly ShadowLayer[] GhostShadow = [new(0, 0.5, 0x38), new(6, 9, 0x70)];
+
+    private void DrawWindowGhost(nint g, int pad, int w, int h, float s, ThemeSpec theme)
     {
-        var rad = Math.Max(6f, 10f * s * (float)_curScale);
-        // 2 層拡散シャドウ
-        GdiPlusHelper.DrawRoundedBox(g, pad - 4f * s, pad + 6f * s, w + 8f * s, h + 6f * s, rad + 3f * s, 0x26000000);
-        GdiPlusHelper.DrawRoundedBox(g, pad - 1f * s, pad + 2f * s, w + 2f * s, h + 2f * s, rad + 1f * s, 0x42000000);
-        GdiPlusHelper.DrawRoundedBox(g, pad, pad, w, h, rad, 0xEE222222);
-
-        var headerH = shrinkT < 0.7 ? Math.Max(18, (int)Math.Round(24 * s * _curScale)) : 0;
-        if (headerH > 0 && !string.IsNullOrEmpty(_title))
+        var rad = Math.Max(4f, 6f * s * (float)_curScale);
+        var body = new LayoutRect(pad, pad, w, h);
+        SoftShadow.Paint(_bits, _surfW, _surfH, body, rad, GhostShadow, s);
+        if (_dragHwnd != 0 && _cache.GetWindowThumbnail(_dragHwnd) is { } tb &&
+            GdiPlusHelper.DrawRoundedDibCover(g, body, tb.Bits, tb.Width, tb.Height, rad))
         {
-            var fam = GdiPlusHelper.CreateUiFontFamily();
-            try
-            {
-                GdiPlusHelper.DrawText(g, fam, _title,
-                    new LayoutRect(pad + (int)Math.Round(8 * s), pad, Math.Max(16, w - (int)Math.Round(16 * s)), headerH),
-                    Math.Max(9f, 11f * s * (float)_curScale), theme.TextPrimaryArgb, bold: false, align: 0);
-            }
-            finally
-            {
-                if (fam != 0) NativeMethods.GdipDeleteFontFamily(fam);
-            }
+            return;
         }
-
-        var thumbBox = new LayoutRect(pad + 4, pad + headerH + 2, Math.Max(8, w - 8), Math.Max(8, h - headerH - 6));
-        var thumb = _dragHwnd != 0 ? _cache.GetWindowThumbnail(_dragHwnd) : null;
-        if (thumb is { } tb)
-        {
-            GdiPlusHelper.DrawRoundedDibThumbnail(g, thumbBox, tb.Bits, tb.Width, tb.Height, Math.Max(4f, rad - 2f));
-        }
-
-        var borderArgb = shrinkT > 0.35 ? theme.AccentArgb : 0x80FFFFFFu;
-        var borderW = (float)(1.2 + 0.6 * shrinkT) * s;
-        GdiPlusHelper.DrawRoundedBox(g, pad, pad, w, h, rad, 0, borderArgb, Math.Max(1.2f, borderW));
+        GdiPlusHelper.DrawRoundedBox(g, body, rad, 0xF21B1F26);
+        WithFont(fam => GdiPlusHelper.DrawText(g, fam, _title, new LayoutRect(pad + 8, pad, Math.Max(16, w - 16), h),
+            Math.Max(9f, 13f * s * (float)_curScale), theme.TextPrimaryArgb, align: 1));
     }
 
     private void DrawSpaceGhost(nint g, int pad, int w, int h, float s, ThemeSpec theme)
     {
-        var rad = Math.Max(7f, 9f * s);
-        // 2 層影
-        GdiPlusHelper.DrawRoundedBox(g, pad - 5f * s, pad + 8f * s, w + 10f * s, h + 6f * s, rad + 3f * s, 0x30000000);
-        GdiPlusHelper.DrawRoundedBox(g, pad - 2f * s, pad + 3f * s, w + 4f * s, h + 3f * s, rad + 1f * s, 0x48000000);
-        GdiPlusHelper.DrawRoundedBox(g, pad, pad, w, h, rad, 0xF2282828);
+        var rad = 5.6f * s;
+        // 一覧のカードと同じ並び（小窓の下に名前）。着地のときにぴったり重なるよう、小窓の位置もカードから写す
+        var prevBox = new LayoutRect(
+            pad + (int)Math.Round(_previewFrac.X * w), pad + (int)Math.Round(_previewFrac.Y * h),
+            Math.Max(10, (int)Math.Round(_previewFrac.W * w)), Math.Max(10, (int)Math.Round(_previewFrac.H * h)));
+        SoftShadow.Paint(_bits, _surfW, _surfH, prevBox, rad, GhostShadow, s);
 
-        var labelH = Math.Max(20, (int)Math.Round(24 * s));
-        var prevBox = new LayoutRect(pad + 5, pad + 5, Math.Max(10, w - 10), Math.Max(10, h - labelH - 8));
-
-        // 実小窓サムネイル描画（デスクトップキャッシュ → 前面窓サムネ → 空デスクトップ面）
         var drawn = false;
         if (_dragSpaceWindowCount > 0)
         {
-            var desk = _dragSpaceId > 0 ? _cache.GetThumbnail(_dragSpaceId) : null;
-            if (desk is { } d)
+            if (_dragSpaceId > 0 && _cache.GetThumbnail(_dragSpaceId) is { } desk)
             {
-                drawn = GdiPlusHelper.DrawRoundedDibThumbnail(g, prevBox, d.Bits, d.Width, d.Height, Math.Max(4f, rad - 3f));
+                drawn = GdiPlusHelper.DrawRoundedDibCover(g, prevBox, desk.Bits, desk.Width, desk.Height, rad);
             }
-            if (!drawn && _dragSpaceFrontHwnd > 0)
+            if (!drawn && _dragSpaceFrontHwnd > 0 && _cache.GetWindowThumbnail(_dragSpaceFrontHwnd) is { } front)
             {
-                var wt = _cache.GetWindowThumbnail(_dragSpaceFrontHwnd);
-                if (wt is { } wtb)
-                {
-                    drawn = GdiPlusHelper.DrawRoundedDibThumbnail(g, prevBox, wtb.Bits, wtb.Width, wtb.Height, Math.Max(4f, rad - 3f));
-                }
+                drawn = GdiPlusHelper.DrawRoundedDibCover(g, prevBox, front.Bits, front.Width, front.Height, rad);
             }
         }
         if (!drawn)
         {
             var wp = !string.IsNullOrEmpty(_dragSpaceMonitorId) ? _wallpapers.GetMiniPreview(_dragSpaceMonitorId) : null;
-            if (wp is not { } wpDib || !GdiPlusHelper.DrawRoundedDibCover(g, prevBox, wpDib.Bits, wpDib.Width, wpDib.Height, Math.Max(4f, rad - 3f), 0x26FFFFFF, 1f))
+            if (wp is not { } wpDib || !GdiPlusHelper.DrawRoundedDibCover(g, prevBox, wpDib.Bits, wpDib.Width, wpDib.Height, rad))
             {
-                GdiPlusHelper.DrawRoundedBox(g, prevBox, Math.Max(4f, rad - 3f), 0xFF1D2129, 0x26FFFFFF, 1f);
+                GdiPlusHelper.DrawRoundedBox(g, prevBox, rad, 0xFF1D2129);
             }
-            // 空デスクトップ面の下部タスクバー帯
-            var tbH = Math.Max(3, prevBox.Height / 10);
-            GdiPlusHelper.DrawRoundedBox(g, prevBox.X + 2, prevBox.Bottom - tbH - 1, prevBox.Width - 4, tbH, 2f, 0x552E3440);
         }
+        GdiPlusHelper.DrawRing(g, prevBox, rad, 0, 2f * s, _badgeCancel ? 0x70FFFFFFu : theme.AccentArgb);
 
+        var badge = OverviewLayoutCalculator.FitSpaceGhostBadge(w, _badgeMonitorNumber, _badgeCancel, _dpiScale);
+        var labelY = prevBox.Bottom + (int)Math.Round(5 * s);
+        var label = new LayoutRect(pad, labelY, w, Math.Max(14, pad + h - labelY));
+        WithFont(fam =>
+        {
+            var font = 12.8f * s;
+            if (string.IsNullOrEmpty(badge))
+            {
+                GdiPlusHelper.DrawFloatingText(g, fam, _title, label, font, theme.TextPrimaryArgb);
+                return;
+            }
+            var badgeW = Math.Min(w, GdiPlusHelper.MeasureText(g, fam, badge, font) + (int)Math.Round(16 * s));
+            var pill = new LayoutRect(pad + (w - badgeW) / 2, label.Y, badgeW, label.Height);
+            GdiPlusHelper.DrawRoundedBox(g, pill, pill.Height / 2f, _badgeCancel ? 0xE61B1F26u : theme.AccentArgb);
+            GdiPlusHelper.DrawText(g, fam, badge, pill, font, _badgeCancel ? theme.TextPrimaryArgb : theme.AccentFgArgb, align: 1);
+        });
+    }
+
+    private static void WithFont(Action<nint> draw)
+    {
         var fam = GdiPlusHelper.CreateUiFontFamily();
-        try
-        {
-            var badge = OverviewLayoutCalculator.FitSpaceGhostBadge(w, _badgeMonitorNumber, _badgeCancel, _dpiScale);
-            var bottomY = pad + h - labelH;
-            if (!string.IsNullOrEmpty(badge))
-            {
-                var badgeW = Math.Min(w - 16, Math.Max((int)Math.Round(52 * s), badge.Length * (int)Math.Round(10 * s) + (int)Math.Round(16 * s)));
-                var badgeH = Math.Max(16, labelH - 4);
-                var badgeRect = new LayoutRect(pad + (w - badgeW) / 2, bottomY + (labelH - badgeH) / 2, badgeW, badgeH);
-                var pillFill = _badgeCancel ? 0xCC3C3C3Cu : theme.AccentArgb;
-                var pillFg = _badgeCancel ? theme.TextPrimaryArgb : theme.AccentFgArgb;
-                GdiPlusHelper.DrawRoundedBox(g, badgeRect, badgeH * 0.5f, pillFill);
-                GdiPlusHelper.DrawText(g, fam, badge, badgeRect, Math.Max(9.5f, 10.5f * s), pillFg, bold: true, align: 1);
-            }
-            else
-            {
-                GdiPlusHelper.DrawText(g, fam, _title,
-                    new LayoutRect(pad + 6, bottomY, Math.Max(12, w - 12), labelH),
-                    Math.Max(10f, 11.2f * s), theme.TextPrimaryArgb, bold: true, align: 1);
-            }
-        }
-        finally
-        {
-            if (fam != 0) NativeMethods.GdipDeleteFontFamily(fam);
-        }
-
-        var borderArgb = _badgeCancel ? 0x70FFFFFFu : theme.AccentArgb;
-        GdiPlusHelper.DrawRoundedBox(g, pad, pad, w, h, rad, 0, borderArgb, Math.Max(1.6f, 2.0f * s));
+        try { draw(fam); }
+        finally { if (fam != 0) NativeMethods.GdipDeleteFontFamily(fam); }
     }
 
     private void EnsureSurface(int w, int h)
@@ -756,9 +727,10 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     private nint _sharpBgDc, _sharpBgBmp, _sharpBgOld;
     private nint _bgDc, _bgBmp, _bgOldBmp;
     private int _bgW, _bgH;
-    private nint _bufDc, _bufBmp, _bufOldBmp;
+    private uint _veilArgb = ThemeCatalog.OverviewVeilArgb;
+    private nint _bufDc, _bufBmp, _bufOldBmp, _bufBits;
     private int _bufW, _bufH;
-    private nint _blendDc, _blendBmp, _blendOldBmp;
+    private nint _blendDc, _blendBmp, _blendOldBmp, _blendBits;
     private int _blendW, _blendH;
 
     // DWM ライブサムネイル（中央ウィンドウ + 上部小窓ミニサムネイル）
@@ -1539,13 +1511,9 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 
     private LayoutRect FitForThumbnail(long hwnd, LayoutRect dest)
     {
-        var inset = _layout is not null ? Math.Max(2, (int)Math.Round(4 * _layout.DpiScale)) : 2;
-        var inner = new LayoutRect(dest.X + inset, dest.Y + inset, Math.Max(4, dest.Width - inset * 2), Math.Max(4, dest.Height - inset * 2));
-        if (_thumbSourceSizes.TryGetValue(hwnd, out var src) && src.W > 0 && src.H > 0)
-        {
-            return OverviewLayoutCalculator.FitThumbnailRect(inner, src.W, src.H);
-        }
-        return inner;
+        return _thumbSourceSizes.TryGetValue(hwnd, out var src) && src.W > 0 && src.H > 0
+            ? OverviewLayoutCalculator.FitThumbnailRect(dest, src.W, src.H)
+            : dest;
     }
 
     private void PositionThumbnailsAtLayout(byte opacity, long dimmedHwnd = 0)
@@ -1586,7 +1554,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         try
         {
             if (!AllocDibSurface(sdc, wa.Width, wa.Height, out _sharpBgDc, out _sharpBgBmp, out _sharpBgOld)) return;
-            if (!AllocDibSurface(sdc, wa.Width, wa.Height, out _bgDc, out _bgBmp, out _bgOldBmp)) { FreeBackdrop(); return; }
+            if (!AllocDibSurface(sdc, wa.Width, wa.Height, out _bgDc, out _bgBmp, out _bgOldBmp, out var bgBits)) { FreeBackdrop(); return; }
             _bgW = wa.Width;
             _bgH = wa.Height;
 
@@ -1604,16 +1572,19 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 }
             }
 
-            // 2. スペース一覧の背景 (_bgDc) はモニターのデスクトップ壁紙（高精細キャッシュ）を使用
+            // 2. スペース一覧の背景 (_bgDc) はモニターのデスクトップ壁紙をぼかしたもの
             var wp = _owner.Wallpapers.GetOrUpdate(state.Monitor, allMonitors);
             if (wp is { } backdrop && backdrop.BlurredDc != 0 && backdrop.Width == wa.Width && backdrop.Height == wa.Height)
             {
                 NativeMethods.BitBlt(_bgDc, 0, 0, wa.Width, wa.Height, backdrop.BlurredDc, 0, 0, NativeMethods.SRCCOPY);
-                return;
+                NativeMethods.GdiFlush();
             }
-
-            // フォールバック: 壁紙取得が完全に失敗した環境のみ実画面を滑らかにぼかす
-            DesktopWallpaperCache.ApplySmoothBlur(sdc, _sharpBgDc, _bgDc, wa.Width, wa.Height);
+            else
+            {
+                // フォールバック: 壁紙取得が完全に失敗した環境のみ実画面を滑らかにぼかす
+                DesktopWallpaperCache.ApplySmoothBlur(sdc, _sharpBgDc, _bgDc, bgBits, wa.Width, wa.Height);
+            }
+            _veilArgb = WallpaperBlur.ReadableVeil(bgBits, wa.Width, wa.Height, ThemeCatalog.OverviewVeilArgb);
         }
         finally
         {
@@ -1672,12 +1643,12 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         if (sdc == 0) return;
         try
         {
-            if (AllocDibSurface(sdc, w, h, out _bufDc, out _bufBmp, out _bufOldBmp))
+            if (AllocDibSurface(sdc, w, h, out _bufDc, out _bufBmp, out _bufOldBmp, out _bufBits))
             {
                 _bufW = w;
                 _bufH = h;
             }
-            if (AllocDibSurface(sdc, w, h, out _blendDc, out _blendBmp, out _blendOldBmp))
+            if (AllocDibSurface(sdc, w, h, out _blendDc, out _blendBmp, out _blendOldBmp, out _blendBits))
             {
                 _blendW = w;
                 _blendH = h;
@@ -1694,13 +1665,13 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         if (_bufDc != 0 && _bufOldBmp != 0) NativeMethods.SelectObject(_bufDc, _bufOldBmp);
         if (_bufBmp != 0) NativeMethods.DeleteObject(_bufBmp);
         if (_bufDc != 0) NativeMethods.DeleteDC(_bufDc);
-        _bufDc = _bufBmp = _bufOldBmp = 0;
+        _bufDc = _bufBmp = _bufOldBmp = _bufBits = 0;
         _bufW = _bufH = 0;
 
         if (_blendDc != 0 && _blendOldBmp != 0) NativeMethods.SelectObject(_blendDc, _blendOldBmp);
         if (_blendBmp != 0) NativeMethods.DeleteObject(_blendBmp);
         if (_blendDc != 0) NativeMethods.DeleteDC(_blendDc);
-        _blendDc = _blendBmp = _blendOldBmp = 0;
+        _blendDc = _blendBmp = _blendOldBmp = _blendBits = 0;
         _blendW = _blendH = 0;
     }
 
@@ -1719,65 +1690,54 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         PresentBufferWithCrossfade();
     }
 
+    /// <summary>GDI+ の描画先と、影を直接重ねるための画素。</summary>
+    private readonly record struct Canvas(nint Graphics, nint Bits, int Width, int Height)
+    {
+        public void Shadow(LayoutRect box, float radius, ReadOnlySpan<ShadowLayer> layers, float scale)
+        {
+            NativeMethods.GdipFlush(Graphics, NativeMethods.FlushIntentionSync);
+            SoftShadow.Paint(Bits, Width, Height, box, radius, layers, scale);
+        }
+    }
+
+    private const float SpacePreviewRadiusDip = 5.6f;
+
     private void DrawSpaceCard(
-        nint g, nint family, SpaceCardLayout sp, LayoutRect r, LayoutRect spPrevR, LayoutRect? closeR,
+        Canvas canvas, nint family, SpaceCardLayout sp, LayoutRect r, LayoutRect spPrevR, LayoutRect? closeR,
         ThemeSpec theme, float s, bool winDragActive, bool isSameMonWinDrag)
     {
+        var g = canvas.Graphics;
         var isDropTarget = _externalDrop.Kind == "space" && _externalDrop.SpaceId == sp.SpaceId;
         var canAcceptWinDrop = winDragActive && (!isSameMonWinDrag || !sp.IsActive);
         var isCardHover = !_draggingWindow && !_draggingSpace &&
                           ((_hover.Kind == "space" && _hover.Value == sp.SpaceId) ||
                            (_hover.Kind == "close_space" && _hover.Value == sp.SpaceId));
+        var rad = SpacePreviewRadiusDip * s;
 
-        // 2 層拡散ドロップシャドウ
-        var rad = 8f * s;
-        GdiPlusHelper.DrawRoundedBox(g, r.X - 2f * s, r.Y + 3f * s, r.Width + 4f * s, r.Height + 3f * s, rad + 2f * s, 0x20000000);
-        GdiPlusHelper.DrawRoundedBox(g, r.X, r.Y + 1f * s, r.Width, r.Height, rad, 0x36000000);
+        canvas.Shadow(spPrevR, rad, SoftShadow.Preview, s);
+        DrawSpaceCardPreview(g, sp, spPrevR, s, theme);
+        // 行き先は小窓ごとテーマ色に染めて、輪郭だけの「今いるスペース」と見分ける
+        if (isDropTarget) GdiPlusHelper.DrawRoundedBox(g, spPrevR, rad, theme.AccentSoftArgb);
 
-        uint fill = isDropTarget ? theme.AccentFillArgb
-                  : isCardHover ? 0xFF333333u
-                  : sp.IsActive ? 0xFF2D2D2Du : 0xFF262626u;
-        uint border = isDropTarget ? theme.AccentArgb
-                    : sp.IsActive ? theme.AccentSoftArgb
-                    : canAcceptWinDrop ? theme.AccentSoftArgb
-                    : isCardHover ? 0x55FFFFFFu : ThemeCatalog.HairlineArgb;
-        var bw = isDropTarget ? 2.2f * s : sp.IsActive ? 1.4f * s : canAcceptWinDrop ? 1.2f * s : 1.0f;
-
-        GdiPlusHelper.DrawRoundedBox(g, r, rad, fill, border, bw);
-
-        // 小窓プレビュー
-        if (isDropTarget)
+        if (isDropTarget || sp.IsActive)
         {
-            GdiPlusHelper.DrawRoundedBox(g, spPrevR, 5f * s, 0x28000000u);
-            GdiPlusHelper.DrawText(g, family, "ここへ移動", spPrevR, 11.5f * s, theme.AccentBrightArgb, bold: true, align: 1);
+            GdiPlusHelper.DrawRing(g, spPrevR, rad, 2f * s, 2.4f * s, theme.AccentArgb);
         }
-        else
+        else if (isCardHover || canAcceptWinDrop)
         {
-            DrawSpaceCardPreview(g, sp, spPrevR, s, theme);
+            GdiPlusHelper.DrawRing(g, spPrevR, rad, 2f * s, 1.6f * s, isCardHover ? 0x80FFFFFFu : 0x40FFFFFFu);
         }
 
-        // 下部ラベル
-        var lblY = spPrevR.Bottom + 2;
-        var lblH = Math.Max(14, r.Bottom - lblY - (sp.IsActive ? (int)Math.Round(5 * s) : 2));
-        var labelText = sp.WindowCount > 0 ? $"スペース {sp.Index + 1}  ({sp.WindowCount})" : $"スペース {sp.Index + 1}";
-        GdiPlusHelper.DrawText(g, family, labelText,
-            new LayoutRect(r.X + 6, lblY, Math.Max(10, r.Width - 12), lblH),
-            10.8f * s, sp.IsActive ? theme.TextPrimaryArgb : theme.TextSecondaryArgb, bold: sp.IsActive, align: 1);
+        GdiPlusHelper.DrawFloatingText(g, family, $"スペース {sp.Index + 1}",
+            new LayoutRect(r.X, spPrevR.Bottom + (int)Math.Round(5 * s), r.Width, Math.Max(14, r.Bottom - spPrevR.Bottom - (int)Math.Round(5 * s))),
+            12.8f * s, sp.IsActive || isDropTarget ? theme.TextPrimaryArgb : ThemeCatalog.OverviewLabelArgb);
 
-        // アクティブカード下部中央のアクセント色インジケータピル (幅36% × 高3s)
-        if (sp.IsActive)
-        {
-            var pillW = Math.Max(18f, r.Width * 0.36f);
-            var pillH = Math.Max(2.5f, 3f * s);
-            GdiPlusHelper.DrawRoundedBox(g, r.CenterX - pillW * 0.5f, r.Bottom - pillH - 2f * s, pillW, pillH, pillH * 0.5f, theme.AccentArgb);
-        }
-
-        // 削除 × ボタン（ホバー中カードのみ表示）
-        if (closeR is { } crShifted && _visibleCloseSpaceId == sp.SpaceId && !winDragActive && !_draggingSpace)
+        // 削除ボタン（ホバー中のカードだけに出す）
+        if (closeR is { } closeBox && _visibleCloseSpaceId == sp.SpaceId && !winDragActive && !_draggingSpace)
         {
             var closeHov = _hover.Kind == "close_space" && _hover.Value == sp.SpaceId;
-            GdiPlusHelper.DrawRoundedBox(g, crShifted, crShifted.Width * 0.5f, closeHov ? theme.DangerFillArgb : 0xCC1E1E1Eu, 0x48FFFFFFu, 1f);
-            GdiPlusHelper.DrawText(g, family, "×", crShifted, 11.5f * s, theme.TextPrimaryArgb, bold: true, align: 1);
+            GdiPlusHelper.DrawRoundedBox(g, closeBox, closeBox.Width * 0.5f, closeHov ? theme.DangerFillArgb : 0xD91B1F26u);
+            GdiPlusHelper.DrawCross(g, closeBox.X + closeBox.Width / 2f, closeBox.Y + closeBox.Height / 2f, closeBox.Width * 0.2f, theme.TextPrimaryArgb, 1.4f * s);
         }
     }
 
@@ -1788,7 +1748,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         var alpha = _appear!.NewCardAlpha(t);
         if (alpha == 0 || sp.Rect.Width <= 0 || sp.Rect.Height <= 0) return;
         var dest = _appear.NewCardRect(t);
-        var pad = Math.Max(4, (int)Math.Ceiling(6 * s));
+        var pad = SoftShadow.Extent(SoftShadow.Preview, s);
         var srcW = sp.Rect.Width + pad * 2;
         var srcH = sp.Rect.Height + pad * 2;
 
@@ -1814,13 +1774,14 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             {
                 if (NativeMethods.GdipGetImageGraphicsContext(cardBmp, out cg) != 0 || cg == 0) return;
                 NativeMethods.GdipSetSmoothingMode(cg, 4);
-                NativeMethods.GdipSetTextRenderingHint(cg, 4);
+                NativeMethods.GdipSetPixelOffsetMode(cg, 4);
+                NativeMethods.GdipSetTextRenderingHint(cg, GdiPlusHelper.TextOnTransparent);
                 NativeMethods.GdipGraphicsClear(cg, 0x00000000);
                 var dx = pad - sp.Rect.X;
                 var dy = pad - sp.Rect.Y;
                 var r = new LayoutRect(pad, pad, sp.Rect.Width, sp.Rect.Height);
                 var prev = new LayoutRect(sp.PreviewRect.X + dx, sp.PreviewRect.Y + dy, sp.PreviewRect.Width, sp.PreviewRect.Height);
-                DrawSpaceCard(cg, family, sp, r, prev, null, theme, s, winDragActive, isSameMonWinDrag);
+                DrawSpaceCard(new Canvas(cg, bits, srcW, srcH), family, sp, r, prev, null, theme, s, winDragActive, isSameMonWinDrag);
             }
             finally
             {
@@ -1844,7 +1805,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
     }
 
-    private void RenderUiBuffer(bool drawHint = true)
+    private void RenderUiBuffer()
     {
         if (_layout is null || _state is null) return;
         var w = _state.Monitor.WorkArea.Width;
@@ -1864,58 +1825,53 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         try
         {
             NativeMethods.GdipSetSmoothingMode(g, 4);
-            NativeMethods.GdipSetTextRenderingHint(g, 4); // AntiAliasGridFit (Python 一致)
+            // 整数の座標を画素の境目に合わせる（既定では半画素ずれ、面の縁がにじんで画面の端に塗り残しが出る）
+            NativeMethods.GdipSetPixelOffsetMode(g, 4);
+            NativeMethods.GdipSetTextRenderingHint(g, GdiPlusHelper.TextOnOpaque);
 
             var theme = ThemeCatalog.Get(_themeId);
             var s = (float)_layout.DpiScale;
+            var canvas = new Canvas(g, _bufBits, _bufW, _bufH);
             family = GdiPlusHelper.CreateUiFontFamily();
 
-            // 1. ニュートラル暗幕ヴェール (#121212 α=128 / 50% ディミング)
-            GdiPlusHelper.DrawRoundedBox(g, 0, 0, w, h, 0, theme.OverviewVeilArgb);
-
-            // 2. 上部スペースバー (#242424 α=236 + 下端 #383838)
+            // 1. ぼかした壁紙の上に薄い暗幕と、もう一段だけ暗いスペースの帯
+            GdiPlusHelper.DrawRoundedBox(g, 0, 0, w, h, 0, _veilArgb);
             var bar = _layout.TopBarRect;
             GdiPlusHelper.DrawRoundedBox(g, bar.X, bar.Y, bar.Width, bar.Height, 0, theme.OverviewBarBgArgb);
-            GdiPlusHelper.DrawLine(g, 0, bar.Bottom - 1, w, bar.Bottom - 1, theme.OverviewBarBorderArgb, 1f);
+            GdiPlusHelper.DrawRoundedBox(g, 0, bar.Bottom - 1, w, 1, 0, theme.OverviewBarBorderArgb);
 
-            // 狭小画面でステージ見出し省略時は上部バー左端にモニター識別ラベル
-            if (_layout.StageHeaderRect is null && _state.TotalMonitors > 1)
-            {
-                GdiPlusHelper.DrawText(g, family, $"モニター {_state.MonitorNumber}",
-                    new LayoutRect(Math.Max(10, (int)Math.Round(14 * s)), bar.Y, (int)Math.Round(96 * s), bar.Height),
-                    11.5f * s, theme.TextSecondaryArgb, bold: true, align: 0);
-            }
-
-            // 右上 × 閉じるボタン
+            // 2. 閉じるボタンとページ送り
+            var close = _layout.CloseOverlayRect;
             var closeHovered = _hover.Kind == "close_overlay" && !IsInteracting;
-            GdiPlusHelper.DrawRoundedBox(g, _layout.CloseOverlayRect, 6f * s,
-                closeHovered ? 0x38FFFFFFu : 0x1AFFFFFFu,
-                closeHovered ? 0x58FFFFFFu : 0x26FFFFFFu, 1f);
-            GdiPlusHelper.DrawText(g, family, "×", _layout.CloseOverlayRect, 17f * s, theme.TextPrimaryArgb, bold: false, align: 1);
+            if (closeHovered) GdiPlusHelper.DrawRoundedBox(g, close, close.Width / 2f, 0x26FFFFFFu);
+            GdiPlusHelper.DrawCross(g, close.X + close.Width / 2f, close.Y + close.Height / 2f, 5.6f * s,
+                closeHovered ? theme.TextPrimaryArgb : 0xD0F3F3F3u, 1.5f * s);
 
-            // ページ送りボタン (◀N / N▶)
-            if (_layout.PrevPageRect is { } prevR)
+            void DrawPageButton(LayoutRect r, int hidden, int direction)
             {
-                var pHov = _hover.Kind == "prev_page" && !IsInteracting;
-                GdiPlusHelper.DrawRoundedBox(g, prevR, 7f * s, pHov ? 0x34FFFFFFu : 0x1CFFFFFFu, 0x32FFFFFFu, 1f);
-                GdiPlusHelper.DrawText(g, family, $"◀{_layout.HiddenLeftCount}", prevR, 11.5f * s, theme.TextPrimaryArgb, bold: true, align: 1);
+                var hovered = _hover.Kind == (direction < 0 ? "prev_page" : "next_page") && !IsInteracting;
+                GdiPlusHelper.DrawRoundedBox(g, r, r.Height / 2f, hovered ? 0x30FFFFFFu : 0x14FFFFFFu);
+                var arrowW = r.Width / 3;
+                var arrowX = direction < 0 ? r.X + arrowW * 0.75f : r.Right - arrowW * 0.75f;
+                GdiPlusHelper.DrawChevron(g, arrowX, r.Y + r.Height / 2f, 4f * s, direction, theme.TextPrimaryArgb, s);
+                GdiPlusHelper.DrawText(g, family, hidden.ToString(), new LayoutRect(direction < 0 ? r.X + arrowW : r.X, r.Y, r.Width - arrowW, r.Height),
+                    12.8f * s, theme.TextPrimaryArgb, align: 1);
             }
-            if (_layout.NextPageRect is { } nextR)
-            {
-                var nHov = _hover.Kind == "next_page" && !IsInteracting;
-                GdiPlusHelper.DrawRoundedBox(g, nextR, 7f * s, nHov ? 0x34FFFFFFu : 0x1CFFFFFFu, 0x32FFFFFFu, 1f);
-                GdiPlusHelper.DrawText(g, family, $"{_layout.HiddenRightCount}▶", nextR, 11.5f * s, theme.TextPrimaryArgb, bold: true, align: 1);
-            }
+            if (_layout.PrevPageRect is { } prevR) DrawPageButton(prevR, _layout.HiddenLeftCount, -1);
+            if (_layout.NextPageRect is { } nextR) DrawPageButton(nextR, _layout.HiddenRightCount, +1);
 
             var winDragActive = _owner.IsAnyWindowDragging;
 
-            // 破線ポケット（スペースドラッグ中 / 受け入れ中）。ウィンドウの行き先が既存スペースや「+」の間は、隙間だけ残して隠す
+            // 離したときに入る場所。ウィンドウの行き先が既存スペースや「+」の間は、隙間だけ残して隠す
             var pocketRect = winDragActive && _externalDrop.Kind != "insert_space" ? null : _spacePocketRect;
             var pocketIsNarrow = pocketRect is { } pr && _layout.SpaceCards.Count > 0 && pr.Width < _layout.SpaceCards[0].Rect.Width / 2;
             if (pocketRect is { } pocket && !pocketIsNarrow)
             {
-                GdiPlusHelper.DrawRoundedBoxDashed(g, pocket.X, pocket.Y, pocket.Width, pocket.Height, 9f * s,
-                    0x14FFFFFFu, theme.AccentArgb, Math.Max(1.4f, 1.8f * s));
+                var like = _layout.SpaceCards.Count > 0 ? _layout.SpaceCards[0].PreviewRect : pocket;
+                var slotW = Math.Min(like.Width, pocket.Width);
+                var slot = new LayoutRect(pocket.CenterX - slotW / 2, like.Y, slotW, like.Height);
+                GdiPlusHelper.DrawRoundedBox(g, slot, SpacePreviewRadiusDip * s, 0x24FFFFFFu);
+                GdiPlusHelper.DrawRing(g, slot, SpacePreviewRadiusDip * s, 0, 1.6f * s, theme.AccentArgb);
             }
 
             // 3. スペースカード列
@@ -1943,7 +1899,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 var spPrevR = new LayoutRect(prevBase.X + slideDx, prevBase.Y, prevBase.Width, prevBase.Height);
                 var closeDx = slideDx + (cardBase.Right - sp.Rect.Right);
                 var closeR = sp.CloseRect is { } cr ? new LayoutRect(cr.X + closeDx, cr.Y, cr.Width, cr.Height) : (LayoutRect?)null;
-                DrawSpaceCard(g, family, sp, r, spPrevR, closeR, theme, s, winDragActive, isSameMonWinDrag);
+                DrawSpaceCard(canvas, family, sp, r, spPrevR, closeR, theme, s, winDragActive, isSameMonWinDrag);
             }
             if (appearing is not null)
             {
@@ -1955,35 +1911,35 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             {
                 var markW = Math.Max(4, (int)Math.Round(5 * s));
                 GdiPlusHelper.DrawRoundedBox(g, new LayoutRect(mark.CenterX - markW / 2, mark.Y, markW, mark.Height), markW / 2f,
-                    theme.AccentArgb, theme.AccentBrightArgb, 1f);
+                    theme.AccentArgb);
             }
 
-            // 「+」追加ボタン（カードと同高・ドラッグ中は「新規」ラベル表示）
+            // 「+」追加ボタン（小窓と中心をそろえた円。押せる範囲はカードと同じ高さ）
             if ((_appear is not null ? _appear.AddSpaceRect(appearT) : _layout.AddSpaceRect) is { } addBase)
             {
                 var addDx = (int)Math.Round(_addSlideCurrent);
                 var addR = new LayoutRect(addBase.X + addDx, addBase.Y, addBase.Width, addBase.Height);
                 var addDrop = _externalDrop.Kind == "add_space";
                 var addHover = !IsInteracting && _hover.Kind == "add_space";
-                var fill = addDrop ? theme.AccentFillArgb : addHover ? 0xFF343434u : 0xFF282828u;
-                var border = addDrop ? theme.AccentArgb : winDragActive ? theme.AccentSoftArgb : ThemeCatalog.HairlineArgb;
-                GdiPlusHelper.DrawRoundedBox(g, addR, 8f * s, fill, border, addDrop ? 2.0f * s : 1.0f);
+                var preview = _layout.SpaceCards.Count > 0 ? _layout.SpaceCards[0].PreviewRect : addR;
+                var size = Math.Min(addR.Width, (int)Math.Round(45 * s));
+                var circle = new LayoutRect(addR.CenterX - size / 2, preview.CenterY - size / 2, size, size);
+                GdiPlusHelper.DrawRoundedBox(g, circle, size / 2f, addDrop ? theme.AccentArgb : addHover ? 0x38FFFFFFu : 0x1CFFFFFFu);
+                if (winDragActive && !addDrop) GdiPlusHelper.DrawRing(g, circle, size / 2f, 0, 1.6f * s, 0x40FFFFFFu);
+                GdiPlusHelper.DrawPlus(g, circle.X + size / 2f, circle.Y + size / 2f, 8.5f * s, addDrop ? theme.AccentFgArgb : theme.TextPrimaryArgb, 1.5f * s);
                 if (winDragActive)
                 {
-                    GdiPlusHelper.DrawText(g, family, "+", new LayoutRect(addR.X, addR.Y + (int)Math.Round(8 * s), addR.Width, addR.Height / 2), 20f * s, addDrop ? theme.AccentBrightArgb : theme.TextPrimaryArgb, bold: false, align: 1);
-                    GdiPlusHelper.DrawText(g, family, "新規", new LayoutRect(addR.X, addR.CenterY + 2, addR.Width, addR.Height / 2 - 6), 10.5f * s, addDrop ? theme.AccentBrightArgb : theme.TextSecondaryArgb, bold: true, align: 1);
-                }
-                else
-                {
-                    GdiPlusHelper.DrawText(g, family, "+", addR, 24f * s, theme.TextPrimaryArgb, bold: false, align: 1);
+                    GdiPlusHelper.DrawFloatingText(g, family, "新規",
+                        new LayoutRect(addR.X, preview.Bottom + (int)Math.Round(5 * s), addR.Width, Math.Max(14, addR.Bottom - preview.Bottom - (int)Math.Round(5 * s))),
+                        12.8f * s, theme.TextPrimaryArgb);
                 }
             }
 
             // 4. 警告バナー
             if (_layout.WarningRect is { } warnR && !string.IsNullOrWhiteSpace(_state.WarningMessage))
             {
-                GdiPlusHelper.DrawRoundedBox(g, warnR, 6f * s, 0xEA3B2A14u, 0xFFF59E0Bu, 1.2f);
-                GdiPlusHelper.DrawText(g, family, _state.WarningMessage!, warnR, 12f * s, 0xFFFDE68Au, bold: true, align: 1);
+                GdiPlusHelper.DrawRoundedBox(g, warnR, 8f * s, 0xE63B2A14u);
+                GdiPlusHelper.DrawText(g, family, _state.WarningMessage!, warnR, 13f * s, 0xFFFDE68Au, align: 1);
             }
 
             // 5. ステージ受け入れ枠強調（別モニターへのステージドロップ中）
@@ -1994,72 +1950,35 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 GdiPlusHelper.DrawRoundedBox(g, st, 12f * s, veil, theme.AccentSoftArgb, Math.Max(1.8f, 2.0f * s));
             }
 
-            // 6. ステージ見出し（白系壁紙上でも高コントラストを保つ半透明ダークピル付き）
-            const uint floatingPillBg = 0xB8161616u;
-            const uint floatingPillBorder = 0x2AFFFFFFu;
-            const uint floatingSecondaryText = 0xFFDCDCE0u;
-            var activeSpInfo = _state.Spaces.FirstOrDefault(sp => sp.IsActive);
-            var activeNum = (activeSpInfo?.Index ?? 0) + 1;
-            var monPrefix = _state.TotalMonitors > 1 ? $"モニター {_state.MonitorNumber} · " : "";
-            if (_layout.StageHeaderRect is { } shR && _layout.WindowCards.Count > 0)
-            {
-                var heading = $"{monPrefix}スペース {activeNum} · {_state.Windows.Count} ウィンドウ";
-                var padX = (int)Math.Round(14 * s);
-                var pillW = Math.Min(shR.Width, EstimatePillWidth(heading, 13f * s, padX));
-                var pillR = new LayoutRect(shR.X, shR.Y + 1, Math.Max(48, pillW), Math.Max(20, shR.Height - 2));
-                GdiPlusHelper.DrawRoundedBox(g, pillR, pillR.Height * 0.5f, floatingPillBg, floatingPillBorder, 1f);
-                GdiPlusHelper.DrawText(g, family, heading, new LayoutRect(pillR.X + padX, pillR.Y, Math.Max(10, pillR.Width - padX * 2), pillR.Height),
-                    13f * s, theme.TextPrimaryArgb, bold: true, align: 0);
-            }
-
-            // 7. 中央ステージ（ウィンドウカード群 or 空スペース 2 行ガイド）
+            // 6. ウィンドウ。影は後から描く窓の題名に掛からないよう、先にまとめて敷く
             if (_layout.WindowCards.Count == 0)
             {
-                var st = _layout.StageRect;
-                var cardW = Math.Min(st.Width - (int)Math.Round(32 * s), (int)Math.Round(520 * s));
-                var cardH = (int)Math.Round(86 * s);
-                var cardR = new LayoutRect(st.CenterX - cardW / 2, st.CenterY - cardH / 2, Math.Max(120, cardW), cardH);
-                GdiPlusHelper.DrawRoundedBox(g, cardR, 12f * s, floatingPillBg, floatingPillBorder, 1f);
-                var titleY = cardR.Y + (int)Math.Round(14 * s);
-                GdiPlusHelper.DrawText(g, family, $"{monPrefix}スペース {activeNum} にウィンドウはありません",
-                    new LayoutRect(cardR.X + (int)Math.Round(12 * s), titleY, Math.Max(40, cardR.Width - (int)Math.Round(24 * s)), (int)Math.Round(28 * s)),
-                    16.5f * s, theme.TextPrimaryArgb, bold: true, align: 1);
-                GdiPlusHelper.DrawText(g, family, "上のスペースをクリックして切り替えるか、アプリを開いてください",
-                    new LayoutRect(cardR.X + (int)Math.Round(12 * s), titleY + (int)Math.Round(30 * s), Math.Max(40, cardR.Width - (int)Math.Round(24 * s)), (int)Math.Round(24 * s)),
-                    12.5f * s, floatingSecondaryText, bold: false, align: 1);
+                GdiPlusHelper.DrawFloatingText(g, family, "ウィンドウはありません", _layout.StageRect, 16f * s, ThemeCatalog.OverviewLabelArgb);
             }
-            else
+            foreach (var card in _layout.WindowCards)
             {
-                foreach (var card in _layout.WindowCards)
-                {
-                    DrawWindowCard(g, family, card, s, theme);
-                }
+                if (_draggingWindow && card.Hwnd == _downHwnd) continue;
+                canvas.Shadow(ShownWindowRect(card), WindowCornerRadiusDip * s, SoftShadow.Window, s);
+            }
+            foreach (var card in _layout.WindowCards)
+            {
+                DrawWindowCard(g, family, card, s, theme);
             }
 
-            // オーバーフローバナー
             if (_layout.OverflowBannerRect is { } ovR && _layout.OverflowCount > 0)
             {
-                var ovText = $"ほか {_layout.OverflowCount} 件のウィンドウ";
-                var padX = (int)Math.Round(14 * s);
-                var ovW = Math.Min(ovR.Width, EstimatePillWidth(ovText, 12f * s, padX));
-                var ovPill = new LayoutRect(ovR.CenterX - ovW / 2, ovR.Y, Math.Max(60, ovW), ovR.Height);
-                GdiPlusHelper.DrawRoundedBox(g, ovPill, ovPill.Height * 0.5f, floatingPillBg, floatingPillBorder, 1f);
-                GdiPlusHelper.DrawText(g, family, ovText, new LayoutRect(ovPill.X + padX, ovPill.Y, Math.Max(10, ovPill.Width - padX * 2), ovPill.Height),
-                    12f * s, floatingSecondaryText, bold: false, align: 1);
+                GdiPlusHelper.DrawFloatingText(g, family, $"ほか {_layout.OverflowCount} 件のウィンドウ", ovR, 13f * s, ThemeCatalog.OverviewLabelArgb);
             }
 
-            // 8. 下部動的コンテキストヒント帯
-            if (drawHint)
+            // 7. ドラッグ中だけ、離すとどうなるかを下に出す
+            if (DropHint() is { } hint)
             {
-                var hintText = BuildContextualHint(activeNum);
                 var hr = _layout.HintRect;
-                var padX = (int)Math.Round(16 * s);
-                var pillH = Math.Clamp((int)Math.Round(26 * s), 20, Math.Max(20, hr.Height - 2));
-                var hintW = Math.Min(hr.Width - (int)Math.Round(24 * s), EstimatePillWidth(hintText, 11.5f * s, padX));
-                var hintPill = new LayoutRect(hr.CenterX - hintW / 2, hr.CenterY - pillH / 2, Math.Max(120, hintW), pillH);
-                GdiPlusHelper.DrawRoundedBox(g, hintPill, hintPill.Height * 0.5f, floatingPillBg, floatingPillBorder, 1f);
-                GdiPlusHelper.DrawText(g, family, hintText, new LayoutRect(hintPill.X + padX, hintPill.Y, Math.Max(20, hintPill.Width - padX * 2), hintPill.Height),
-                    11.5f * s, floatingSecondaryText, bold: false, align: 1);
+                var hintH = Math.Min(hr.Height, (int)Math.Round(30 * s));
+                var hintW = Math.Min(hr.Width, GdiPlusHelper.MeasureText(g, family, hint, 13f * s) + (int)Math.Round(24 * s));
+                var pill = new LayoutRect(hr.CenterX - hintW / 2, hr.Y, hintW, hintH);
+                GdiPlusHelper.DrawRoundedBox(g, pill, pill.Height / 2f, ThemeCatalog.OverviewPanelArgb);
+                GdiPlusHelper.DrawText(g, family, hint, pill, 13f * s, theme.TextPrimaryArgb, align: 1);
             }
         }
         finally
@@ -2069,29 +1988,25 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
     }
 
-    private static int EstimatePillWidth(string text, float fontSizePx, int padX)
-    {
-        double width = 0;
-        foreach (var ch in text)
-        {
-            width += ch <= 0x7F ? fontSizePx * 0.62 : fontSizePx * 1.06;
-        }
-        return (int)Math.Ceiling(width) + padX * 2 + 12;
-    }
+    private const float WindowCornerRadiusDip = 6f;
+
+    /// <summary>ウィンドウの絵が実際に見える範囲。</summary>
+    private LayoutRect ShownWindowRect(WindowCardLayout card) =>
+        !card.IsMinimized && _thumbs.ContainsKey(card.Hwnd) ? FitForThumbnail(card.Hwnd, card.ThumbRect) : card.ThumbRect;
 
     private void DrawSpaceCardWallpaperBase(nint g, LayoutRect prevR, float rad)
     {
         var wp = _state is not null ? _owner.Wallpapers.GetMiniPreview(_state.Monitor.Id) : null;
-        if (wp is { } dib && GdiPlusHelper.DrawRoundedDibCover(g, prevR, dib.Bits, dib.Width, dib.Height, rad, 0x20FFFFFFu, 1f))
+        if (wp is { } dib && GdiPlusHelper.DrawRoundedDibCover(g, prevR, dib.Bits, dib.Width, dib.Height, rad))
         {
             return;
         }
-        GdiPlusHelper.DrawRoundedBox(g, prevR, rad, 0xFF1A1E24u, 0x20FFFFFFu, 1f);
+        GdiPlusHelper.DrawRoundedBox(g, prevR, rad, 0xFF1A1E24u);
     }
 
     private void DrawSpaceCardPreview(nint g, SpaceCardLayout sp, LayoutRect prevR, float s, ThemeSpec theme)
     {
-        var rad = 4.5f * s;
+        var rad = SpacePreviewRadiusDip * s;
         if (sp.WindowCount == 0)
         {
             // 空スペースは残像防止のため常にモニター壁紙（取得不能時は空デスクトップ面）
@@ -2164,150 +2079,111 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
     {
         var isDraggedSelf = _draggingWindow && card.Hwnd == _downHwnd;
         var isHovered = !_draggingWindow && !_draggingSpace &&
-                        ((_hover.Kind == "window" && _hover.Value == card.Hwnd) ||
-                         (_hover.Kind == "move_left" && _hover.Value == card.Hwnd) ||
-                         (_hover.Kind == "move_right" && _hover.Value == card.Hwnd));
-        var rad = 9f * s;
+                        _hover.Kind is "window" or "move_left" or "move_right" && _hover.Value == card.Hwnd;
+        var shown = ShownWindowRect(card);
+        var rad = WindowCornerRadiusDip * s;
+        var icon = _owner.Icons.Get(card.Hwnd);
 
-        // 2 層拡散シャドウ
-        if (!isDraggedSelf)
-        {
-            GdiPlusHelper.DrawRoundedBox(g, card.CardRect.X - 3f * s, card.CardRect.Y + 5f * s, card.CardRect.Width + 6f * s, card.CardRect.Height + 5f * s, rad + 3f * s, 0x20000000);
-            GdiPlusHelper.DrawRoundedBox(g, card.CardRect.X, card.CardRect.Y + 2f * s, card.CardRect.Width, card.CardRect.Height, rad, 0x36000000);
-        }
-
-        uint cardFill = isDraggedSelf ? 0x44222222u : (isHovered ? 0xD82E2E2Eu : 0xCC242424u);
-        uint cardBorder = isDraggedSelf ? 0x33FFFFFFu : (isHovered ? theme.AccentArgb : (card.IsFocused ? theme.AccentSoftArgb : 0x30FFFFFFu));
-        GdiPlusHelper.DrawRoundedBox(g, card.CardRect, rad, cardFill, cardBorder, isHovered ? 1.8f * s : 1.0f);
-
-        // 上部ヘッダー帯: フォーカス時 6.5s アクセントドット + タイトル/アプリ名
-        var titleX = card.TitleRect.X;
-        if (card.IsFocused && !isDraggedSelf && card.TitleRect.Width >= (int)Math.Round(18 * s))
-        {
-            var dotSz = Math.Min(6.5f * s, Math.Max(4f, card.TitleRect.Height * 0.28f));
-            GdiPlusHelper.DrawRoundedBox(g, titleX, card.TitleRect.CenterY - dotSz * 0.5f, dotSz, dotSz, dotSz * 0.5f, theme.AccentArgb);
-            titleX += (int)Math.Round(dotSz + 6 * s);
-        }
-        var displayTitle = !string.IsNullOrWhiteSpace(card.Title)
-            ? card.Title
-            : (!string.IsNullOrWhiteSpace(card.ProcessName) ? card.ProcessName : "(無題)");
-        var titleAvailW = card.TitleRect.Right - titleX;
-        if (titleAvailW >= 8)
-        {
-            var titleFontPx = Math.Min(11.5f * s, Math.Max(8f, card.TitleRect.Height * 0.46f));
-            GdiPlusHelper.DrawText(g, family, displayTitle,
-                new LayoutRect(titleX, card.TitleRect.Y, titleAvailW, card.TitleRect.Height),
-                titleFontPx, isDraggedSelf ? 0x77A6A6AAu : theme.TextPrimaryArgb, bold: card.IsFocused, align: 0);
-        }
-
-        // ホバー時のみ表示する隣スペースクイック移動ピル (← N / M →)
-        if (isHovered)
-        {
-            if (card.MoveLeftRect is { } ml)
-            {
-                var hov = _hover.Kind == "move_left" && _hover.Value == card.Hwnd;
-                GdiPlusHelper.DrawRoundedBox(g, ml, ml.Height * 0.5f, hov ? theme.AccentArgb : 0xCC363636u, hov ? theme.AccentBrightArgb : 0x48FFFFFFu, 1f);
-                var txt = ml.Width >= (int)Math.Round(36 * s) ? $"← {card.MoveLeftSpaceNumber}" : "←";
-                var pillFontPx = Math.Min(10.5f * s, Math.Max(7.5f, ml.Height * 0.52f));
-                GdiPlusHelper.DrawText(g, family, txt, ml, pillFontPx, hov ? theme.AccentFgArgb : theme.TextPrimaryArgb, bold: true, align: 1);
-            }
-            if (card.MoveRightRect is { } mr)
-            {
-                var hov = _hover.Kind == "move_right" && _hover.Value == card.Hwnd;
-                GdiPlusHelper.DrawRoundedBox(g, mr, mr.Height * 0.5f, hov ? theme.AccentArgb : 0xCC363636u, hov ? theme.AccentBrightArgb : 0x48FFFFFFu, 1f);
-                var txt = mr.Width >= (int)Math.Round(36 * s) ? $"{card.MoveRightSpaceNumber} →" : "→";
-                var pillFontPx = Math.Min(10.5f * s, Math.Max(7.5f, mr.Height * 0.52f));
-                GdiPlusHelper.DrawText(g, family, txt, mr, pillFontPx, hov ? theme.AccentFgArgb : theme.TextPrimaryArgb, bold: true, align: 1);
-            }
-        }
-
-        // 下部サムネイル枠
-        var tr = card.ThumbRect;
         if (card.IsMinimized || !_thumbs.ContainsKey(card.Hwnd))
         {
-            // 最小化中 / 非 DWM: すりガラスカード + 「最小化中」ピルバッジ + 収まる場合のみ 1〜2 行タイトル
-            GdiPlusHelper.DrawRoundedBox(g, tr, 6f * s, 0xCC1E222Au, 0x2CFFFFFFu, 1f);
-            if (!card.IsMinimized)
-            {
-                var cached = _cache.GetWindowThumbnail(card.Hwnd);
-                if (cached is { } cb)
-                {
-                    GdiPlusHelper.DrawRoundedDibThumbnail(g, tr, cb.Bits, cb.Width, cb.Height, 6f * s);
-                    return;
-                }
-            }
-            var badgeText = card.IsMinimized ? "最小化中" : "プレビューなし";
-            var badgeH = Math.Min(Math.Max(14, (int)Math.Round(22 * s)), Math.Max(0, tr.Height - 4));
-            var badgeFontPx = Math.Min(10.2f * s, Math.Max(7.5f, badgeH * 0.50f));
-            var badgePadX = Math.Max(6, (int)Math.Round(badgeH * 0.5f));
-            var badgeW = Math.Clamp(EstimatePillWidth(badgeText, badgeFontPx, badgePadX), 0, Math.Max(0, tr.Width - 8));
-            if (badgeW >= 24 && badgeH >= 14)
-            {
-                var badgeTextPad = Math.Min(badgePadX, Math.Max(2, badgeW / 6));
-                var subGap = Math.Max(2, (int)Math.Round(6 * s));
-                var minSubH = Math.Max(12, (int)Math.Round(16 * s));
-                if (tr.Width >= 32 && tr.Height >= badgeH + subGap + minSubH + 6)
-                {
-                    var subH = Math.Min((int)Math.Round(34 * s), tr.Height - badgeH - subGap - 6);
-                    var totalH = badgeH + subGap + subH;
-                    var topY = tr.Y + (tr.Height - totalH) / 2;
-                    var badgeR = new LayoutRect(tr.CenterX - badgeW / 2, topY, badgeW, badgeH);
-                    var badgeTextR = new LayoutRect(badgeR.X + badgeTextPad, badgeR.Y, Math.Max(8, badgeR.Width - badgeTextPad * 2), badgeR.Height);
-                    GdiPlusHelper.DrawRoundedBox(g, badgeR, badgeH * 0.5f, 0x38FFFFFFu, 0x44FFFFFFu, 1f);
-                    GdiPlusHelper.DrawText(g, family, badgeText, badgeTextR, badgeFontPx, theme.TextPrimaryArgb, bold: true, align: 1);
-                    GdiPlusHelper.DrawText(g, family, displayTitle,
-                        new LayoutRect(tr.X + 8, badgeR.Bottom + subGap, Math.Max(12, tr.Width - 16), subH),
-                        Math.Min(11.2f * s, Math.Max(8f, subH * 0.48f)), theme.TextSecondaryArgb, bold: false, align: 1, lineAlign: 0, singleLine: subH < (int)Math.Round(26 * s));
-                }
-                else
-                {
-                    var badgeR = new LayoutRect(tr.CenterX - badgeW / 2, tr.Y + (tr.Height - badgeH) / 2, badgeW, badgeH);
-                    var badgeTextR = new LayoutRect(badgeR.X + badgeTextPad, badgeR.Y, Math.Max(8, badgeR.Width - badgeTextPad * 2), badgeR.Height);
-                    GdiPlusHelper.DrawRoundedBox(g, badgeR, badgeH * 0.5f, 0x38FFFFFFu, 0x44FFFFFFu, 1f);
-                    GdiPlusHelper.DrawText(g, family, badgeText, badgeTextR, badgeFontPx, theme.TextPrimaryArgb, bold: true, align: 1);
-                }
-            }
+            DrawWindowPlaceholder(g, family, card, shown, rad, icon, s);
         }
-        else
+        if (isHovered)
         {
-            // DWM ライブサムネイルの 1px 光沢リム
-            var fitted = FitForThumbnail(card.Hwnd, tr);
-            GdiPlusHelper.DrawRoundedBox(g, fitted.X - 1, fitted.Y - 1, fitted.Width + 2, fitted.Height + 2, 4f * s, 0,
-                isHovered ? theme.AccentSoftArgb : 0x26FFFFFFu, Math.Max(1f, 1.5f * s));
+            GdiPlusHelper.DrawRing(g, shown, rad, 1.6f * s, 2.4f * s, theme.AccentArgb);
+        }
+        DrawWindowTitle(g, family, card, icon, isDraggedSelf ? 0x70E3E6EAu : theme.TextPrimaryArgb, isHovered, s);
+
+        // 隣のスペースへ移すボタン（ホバー中だけ）
+        if (!isHovered) return;
+        void DrawMoveButton(LayoutRect r, string kind, int direction, int number)
+        {
+            var hot = _hover.Kind == kind;
+            var ink = hot ? theme.AccentFgArgb : theme.TextPrimaryArgb;
+            GdiPlusHelper.DrawRoundedBox(g, r, r.Height / 2f, hot ? theme.AccentArgb : 0x38FFFFFFu);
+            var withNumber = r.Width >= (int)Math.Round(36 * s);
+            var arrowX = withNumber ? r.X + r.Width / 2f + direction * 9f * s : r.X + r.Width / 2f;
+            GdiPlusHelper.DrawArrow(g, arrowX, r.Y + r.Height / 2f, 4.4f * s, direction, ink, 0.8f * s);
+            if (!withNumber) return;
+            var numberW = (int)Math.Round(20 * s);
+            GdiPlusHelper.DrawText(g, family, number.ToString(),
+                new LayoutRect((int)Math.Round(r.X + r.Width / 2f - direction * 8f * s) - numberW / 2, r.Y, numberW, r.Height), 12f * s, ink, align: 1);
+        }
+        if (card.MoveLeftRect is { } ml) DrawMoveButton(ml, "move_left", -1, card.MoveLeftSpaceNumber);
+        if (card.MoveRightRect is { } mr) DrawMoveButton(mr, "move_right", +1, card.MoveRightSpaceNumber);
+    }
+
+    /// <summary>窓の下に、アプリのアイコンと題名を中央ぞろえで置く。ホバーでボタンが出て重なるときだけ、空いている側へ寄せる。</summary>
+    private static void DrawWindowTitle(
+        nint g, nint family, WindowCardLayout card, (nint Bits, int Size)? icon, uint argb, bool avoidButtons, float s)
+    {
+        var title = !string.IsNullOrWhiteSpace(card.Title) ? card.Title
+            : !string.IsNullOrWhiteSpace(card.ProcessName) ? card.ProcessName : "(無題)";
+        var font = Math.Min(13.6f * s, Math.Max(9f, card.TitleRect.Height * 0.6f));
+        var iconSize = icon is null ? 0 : (int)Math.Round(font * 1.1f);
+        var gap = icon is null ? 0 : (int)Math.Round(font * 0.3f);
+        var needed = iconSize + gap + GdiPlusHelper.MeasureText(g, family, title, font);
+
+        var row = card.TitleRect with { Width = card.CaptionRect.Width };
+        var width = Math.Min(needed, row.Width);
+        var x = row.X + (row.Width - width) / 2;
+        if (avoidButtons && x + width > card.TitleRect.Right)
+        {
+            row = card.TitleRect;
+            width = Math.Min(needed, row.Width);
+            x = row.X + (row.Width - width) / 2;
+        }
+        if (width < iconSize + gap + 8) return;
+        if (icon is { } ic) DrawIcon(g, ic, new LayoutRect(x, row.CenterY - iconSize / 2, iconSize, iconSize));
+        GdiPlusHelper.DrawFloatingText(g, family, title, new LayoutRect(x + iconSize + gap, row.Y, width - iconSize - gap, row.Height), font, argb, align: 0);
+    }
+
+    /// <summary>最小化中やライブ表示できない窓の代わりの面。</summary>
+    private void DrawWindowPlaceholder(
+        nint g, nint family, WindowCardLayout card, LayoutRect r, float rad, (nint Bits, int Size)? icon, float s)
+    {
+        if (!card.IsMinimized && _cache.GetWindowThumbnail(card.Hwnd) is { } cached &&
+            GdiPlusHelper.DrawRoundedDibThumbnail(g, r, cached.Bits, cached.Width, cached.Height, rad))
+        {
+            return;
+        }
+        GdiPlusHelper.DrawRoundedBox(g, r, rad, ThemeCatalog.OverviewPanelArgb);
+        var note = card.IsMinimized ? "最小化中" : "プレビューなし";
+        var noteH = (int)Math.Round(20 * s);
+        var iconSize = icon is null ? 0 : (int)Math.Round(32 * s);
+        var gap = icon is null ? 0 : (int)Math.Round(6 * s);
+        if (r.Height < iconSize + gap + noteH + 8) (iconSize, gap) = (0, 0);
+        var y = r.Y + (r.Height - iconSize - gap - noteH) / 2;
+        if (icon is { } ic && iconSize > 0) DrawIcon(g, ic, new LayoutRect(r.CenterX - iconSize / 2, y, iconSize, iconSize));
+        GdiPlusHelper.DrawText(g, family, note, new LayoutRect(r.X + 4, y + iconSize + gap, r.Width - 8, noteH), 12f * s, ThemeCatalog.OverviewLabelArgb, align: 1);
+    }
+
+    private static void DrawIcon(nint g, (nint Bits, int Size) icon, LayoutRect at)
+    {
+        if (NativeMethods.GdipCreateBitmapFromScan0(icon.Size, icon.Size, icon.Size * 4, NativeMethods.PIXEL_FORMAT_32BPP_PARGB, icon.Bits, out var img) != 0 || img == 0) return;
+        try
+        {
+            NativeMethods.GdipSetInterpolationMode(g, NativeMethods.INTERPOLATION_HIGH_QUALITY_BICUBIC);
+            NativeMethods.GdipDrawImageRectI(g, img, at.X, at.Y, at.Width, at.Height);
+        }
+        finally
+        {
+            NativeMethods.GdipDisposeImage(img);
         }
     }
 
-    private string BuildContextualHint(int activeSpaceNum)
+    /// <summary>ドラッグ中のウィンドウを今ここで離すとどうなるか。行き先が決まっていなければ何も出さない。</summary>
+    private string? DropHint()
     {
         if (_externalDrop.IsStageDrop)
         {
-            return $"ここで離すと、このモニターのスペース {activeSpaceNum} へ移動";
+            return $"ここで離すと、このモニターのスペース {(_state?.Spaces.FirstOrDefault(sp => sp.IsActive)?.Index ?? 0) + 1} へ移動";
         }
-        if (_externalDrop.Kind == "insert_space")
+        return _externalDrop.Kind switch
         {
-            return $"ここで離すと、新しいスペース {_externalDrop.SpaceIndex + 1} を作って移動";
-        }
-        if (_externalDrop.Kind == "space")
-        {
-            return $"ここで離すと、スペース {_externalDrop.SpaceIndex + 1} へ移動";
-        }
-        if (_draggingWindow)
-        {
-            return "上のスペースや別モニターへドラッグして移動 · カードの間で少し止めると新しいスペース · ここで離すとキャンセル";
-        }
-        if (_draggingSpace)
-        {
-            return "左右へドラッグして並び替え · 別モニターの上部バーへ移動 · バーの外でキャンセル";
-        }
-        return _hover.Kind switch
-        {
-            "space" => "クリックでスペースを開いて閉じる · ドラッグで並び替え・別モニターへ移動",
-            "close_space" => "クリックでこのスペースを削除（ウィンドウは隣のスペースへ合流）",
-            "add_space" => "クリックで新しいスペースを追加",
-            "prev_page" or "next_page" => "クリックで隠れているスペースへ移動",
-            "move_left" or "move_right" => "クリックで隣のスペースへウィンドウを移動",
-            "window" => "クリックでウィンドウを前面表示 · ドラッグで別スペース・別モニターへ移動",
-            _ => $"← → スペース切替 · ドラッグで移動 · Esc / Enter / {_state?.OverviewShortcut ?? "Ctrl+Alt+↑"} で閉じる",
+            "insert_space" => $"ここで離すと、新しいスペース {_externalDrop.SpaceIndex + 1} を作って移動",
+            "space" => $"ここで離すと、スペース {_externalDrop.SpaceIndex + 1} へ移動",
+            _ => null,
         };
     }
 
@@ -2478,14 +2354,15 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                             _cache.CaptureWindowThumbnail(_downHwnd, winInfo?.ScreenRect);
                         }
                         PositionThumbnailsAtLayout(opacity: 255, dimmedHwnd: _downHwnd);
+                        var grabbed = ShownWindowRect(card);
                         _owner.BeginWindowDrag(
                             _state.Monitor.Id,
                             card.Hwnd,
                             card.Title,
-                            card.CardRect.Width,
-                            card.CardRect.Height,
-                            _downX - card.CardRect.X,
-                            _downY - card.CardRect.Y,
+                            grabbed.Width,
+                            grabbed.Height,
+                            _downX - grabbed.X,
+                            _downY - grabbed.Y,
                             sx,
                             sy,
                             _layout.DpiScale);
@@ -2838,6 +2715,7 @@ public sealed class MultiMonitorOverview : IDisposable
 
     internal VsyncFrameClock Clock => _clock;
     internal DesktopWallpaperCache Wallpapers => _wallpapers;
+    internal AppIconCache Icons { get; } = new();
 
     public bool TryGetFreshBackdropForWindow(long hwnd, out nint sharpBgDc, out PixelRect workArea)
     {
@@ -2868,6 +2746,7 @@ public sealed class MultiMonitorOverview : IDisposable
         if (states.Count == 0) return;
         StopSyncAnimation(invokeBeforeHide: false);
         _activeMonitorId = activeMonitorId ?? states[0].Monitor.Id;
+        Icons.Reset();
 
         var validIds = states.Select(s => s.Monitor.Id).ToHashSet(StringComparer.Ordinal);
         _wallpapers.Prune(validIds);
@@ -3309,8 +3188,8 @@ public sealed class MultiMonitorOverview : IDisposable
             sp.Index + 1,
             sp.WindowCount,
             sp.FrontWindowHwnd,
-            sp.Rect.Width,
-            sp.Rect.Height,
+            sp.Rect,
+            sp.PreviewRect,
             grabOffsetX,
             grabOffsetY,
             cursorX,
@@ -3442,6 +3321,7 @@ public sealed class MultiMonitorOverview : IDisposable
         foreach (var ov in _overlays.Values) ov.Dispose();
         _overlays.Clear();
         _wallpapers.Dispose();
+        Icons.Dispose();
         _clock.Dispose();
         OnAllHidden?.Invoke();
     }

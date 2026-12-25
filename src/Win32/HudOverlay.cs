@@ -1,23 +1,22 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using LiltSpace.Core.Spaces;
 
 namespace LiltSpace.Win32;
 
 /// <summary>
-/// Windows 11 調和型コンパクト HUD インジケータ（Python v1.4.1 完全準拠）。
-/// 高さ 54px・可変幅 168–480px・角丸 8px・2 層影・#2A2A2A(96%) + #484848 枠・y=80% 配置・
-/// 上段セグメントバー（最大 16 個: 34×5 / 18×5 / gap 4）＋下段 12px 単一ラベル・Hold 820ms・Fade alpha-=24/18ms。
+/// スペースを切り替えたときに出る小さな表示。ロゴと同じ縦の棒をスペースの数だけ並べ、今いるスペースだけを高く、色つきにする。
 /// </summary>
 public sealed class GdiplusHudOverlay : IDisposable
 {
-    public const int HudHeight = 54;
-    public const int HudCornerRadius = 8;
-    public const int MaxVisibleDots = 16;
-    private const int HoldMs = 820;
-    private const int FadeStepMs = 18;
-    private const int FadeAlphaStep = 24;
+    private const int EnterMs = 167;
+    private const int HoldMs = 900;
+    private const int ExitMs = 200;
+    private const double RiseDip = 8;
     private const string TimerHold = "hud_hold";
-    private const string TimerFade = "hud_fade";
+    private const string ClockKey = "hud_fade";
+
+    private enum Phase { Hidden, Entering, Shown, Leaving }
 
     private readonly ITimerScheduler _scheduler;
     private readonly NativeMethods.WndProc _wndProcDelegate;
@@ -31,7 +30,12 @@ public sealed class GdiplusHudOverlay : IDisposable
     private nint _memDc, _bitmap, _oldBitmap;
     private int _surfW, _surfH;
     private int _posX, _posY;
-    private int _fadeAlpha;
+    private readonly VsyncFrameClock _clock;
+    private Phase _phase;
+    private string _monitorId = "";
+    private long _phaseStartTicks;
+    private double _opacity, _enterFrom;
+    private int _rise;
 
     public GdiplusHudOverlay(ITimerScheduler scheduler, string themeId = ThemeCatalog.DefaultThemeId)
     {
@@ -39,6 +43,7 @@ public sealed class GdiplusHudOverlay : IDisposable
         _themeId = ThemeCatalog.Normalize(themeId);
         _wndProcDelegate = WndProc;
         _className = $"LiltSpace.Hud.{GetHashCode():x}";
+        _clock = new VsyncFrameClock(scheduler);
 
         var input = new NativeMethods.GdiplusStartupInput { GdiplusVersion = 1 };
         _gdipStarted = NativeMethods.GdiplusStartup(out _gdipToken, ref input, 0) == 0;
@@ -46,18 +51,6 @@ public sealed class GdiplusHudOverlay : IDisposable
     }
 
     public void SetTheme(string themeId) => _themeId = ThemeCatalog.Normalize(themeId);
-
-    public static (int StartIndex, int Count, int ActiveOffset) VisibleDotWindow(int current, int total)
-    {
-        var t = Math.Max(1, total);
-        var activeIdx = Math.Clamp(current - 1, 0, t - 1);
-        if (t <= MaxVisibleDots)
-        {
-            return (0, t, activeIdx);
-        }
-        var start = Math.Clamp(activeIdx - MaxVisibleDots / 2, 0, t - MaxVisibleDots);
-        return (start, MaxVisibleDots, activeIdx - start);
-    }
 
     private void CreateWindow()
     {
@@ -84,54 +77,110 @@ public sealed class GdiplusHudOverlay : IDisposable
     {
         if (!_gdipStarted || _hwnd == 0) return;
         _scheduler.Cancel(TimerHold);
-        _scheduler.Cancel(TimerFade);
 
-        var s = (float)Math.Clamp(monitor.DpiScale, 0.75, 4.0);
-        var label = !string.IsNullOrWhiteSpace(message) ? message!.Trim() : $"スペース {status.Current} / {status.Total}";
-        var (_, shownDots, _) = VisibleDotWindow(status.Current, status.Total);
-
-        var pad = (int)Math.Round(8 * s);
-        var dotsW = ((shownDots - 1) * 18.0 + 34.0 + Math.Max(0, shownDots - 1) * 4.0) * s;
-        var textW = Math.Max(110.0, label.Length * 12.5) * s;
+        var s = Math.Clamp(monitor.DpiScale, 0.75, 4.0);
         var wa = monitor.WorkArea;
-        var maxCardW = Math.Max((int)Math.Round(168 * s), Math.Min((int)Math.Round(480 * s), wa.Width - pad * 2 - 24));
-        var cardW = Math.Clamp((int)Math.Round(Math.Max(dotsW, textW) + 40 * s), (int)Math.Round(168 * s), maxCardW);
-        var cardH = (int)Math.Round(HudHeight * s);
-        var w = cardW + pad * 2;
-        var h = cardH + pad * 2;
+        var text = string.IsNullOrWhiteSpace(message) ? null : message.Trim();
+        var maxWidth = Math.Max((int)Math.Round(168 * s), Math.Min((int)Math.Round(480 * s), wa.Width - (int)Math.Round(40 * s)));
+        var layout = HudLayout.Compute(status.Current, status.Total, s, text is null ? 0 : MeasureMessage(text, s), maxWidth);
+        var pad = SoftShadow.Extent(SoftShadow.Panel, s);
+        if (!Render(layout, pad, s, text)) return;
 
-        if (!Render(w, h, pad, cardW, cardH, s, status, label)) return;
+        _posX = wa.Left + (wa.Width - layout.Width) / 2 - pad;
+        _posY = wa.Top + (int)Math.Round((wa.Height - layout.Height) * 0.80) - pad;
+        _rise = (int)Math.Round(RiseDip * s);
 
-        _posX = wa.Left + (wa.Width - w) / 2;
-        _posY = wa.Top + (int)Math.Round((wa.Height - h) * 0.80);
-        PresentAlpha(255, show: true);
-
-        _scheduler.SetOnce(TimerHold, HoldMs, () =>
+        // 切り替えの途中と完了の 2 回呼ばれる。出ている間は、動きを最初からやり直さず中身だけを差し替える
+        var stillUp = _phase is Phase.Entering or Phase.Shown && _monitorId == monitor.Id;
+        _monitorId = monitor.Id;
+        if (stillUp)
         {
-            _fadeAlpha = 255;
-            _scheduler.SetInterval(TimerFade, FadeStepMs, FadeTick);
+            Present(show: true);
+            if (_phase == Phase.Shown) StartHold();
+            return;
+        }
+        if (!AnimationsEnabled())
+        {
+            _clock.Unsubscribe(ClockKey);
+            _phase = Phase.Shown;
+            _opacity = 1;
+            Present(show: true);
+            StartHold();
+            return;
+        }
+        _enterFrom = _phase == Phase.Leaving ? _opacity : 0;
+        _opacity = _enterFrom;
+        StartPhase(Phase.Entering);
+        Present(show: true);
+    }
+
+    private static unsafe bool AnimationsEnabled()
+    {
+        var on = 1;
+        return !NativeMethods.SystemParametersInfoW(NativeMethods.SPI_GETCLIENTAREAANIMATION, 0, (char*)&on, 0) || on != 0;
+    }
+
+    private void StartHold() => _scheduler.SetOnce(TimerHold, HoldMs, () =>
+    {
+        if (AnimationsEnabled()) StartPhase(Phase.Leaving);
+        else Hide();
+    });
+
+    private void StartPhase(Phase phase)
+    {
+        _phase = phase;
+        _phaseStartTicks = 0;
+        _clock.Subscribe(ClockKey, OnFrame, defersWork: false);
+        // 画面の更新が届かなくても、出ないまま・消えないままにしない
+        _scheduler.SetOnce(TimerHold, EnterMs + 400, () =>
+        {
+            _clock.Unsubscribe(ClockKey);
+            if (phase == Phase.Leaving)
+            {
+                Hide();
+                return;
+            }
+            _phase = Phase.Shown;
+            _opacity = 1;
+            Present(show: true);
+            StartHold();
         });
     }
 
-    private void FadeTick()
+    private bool OnFrame(long nowTicks)
     {
-        _fadeAlpha -= FadeAlphaStep;
-        if (_fadeAlpha <= 0)
+        if (_phase is not (Phase.Entering or Phase.Leaving)) return false;
+        if (_phaseStartTicks == 0) _phaseStartTicks = nowTicks;
+        var elapsed = (nowTicks - _phaseStartTicks) * 1000.0 / Stopwatch.Frequency;
+        if (_phase == Phase.Entering)
+        {
+            _opacity = _enterFrom + (1 - _enterFrom) * Motion.Enter(elapsed / EnterMs);
+            Present(show: false);
+            if (elapsed < EnterMs) return true;
+            _phase = Phase.Shown;
+            StartHold();
+            return false;
+        }
+        if (elapsed >= ExitMs)
         {
             Hide();
-            return;
+            return false;
         }
-        PresentAlpha((byte)_fadeAlpha, show: false);
+        _opacity = 1 - elapsed / ExitMs;
+        Present(show: false);
+        return true;
     }
 
-    private void PresentAlpha(byte alpha, bool show)
+    private void Present(bool show)
     {
+        var alpha = (byte)Math.Round(255 * Math.Clamp(_opacity, 0, 1));
+        var y = _posY + (_phase == Phase.Entering ? (int)Math.Round(_rise * (1 - _opacity)) : 0);
         if (_hwnd == 0 || _memDc == 0) return;
         var sdc = NativeMethods.GetDC(0);
         if (sdc == 0) return;
         try
         {
-            var dst = new NativeMethods.POINT(_posX, _posY);
+            var dst = new NativeMethods.POINT(_posX, y);
             var sz = new NativeMethods.SIZE(_surfW, _surfH);
             var src = new NativeMethods.POINT(0, 0);
             var blend = new NativeMethods.BLENDFUNCTION(NativeMethods.AC_SRC_OVER, 0, alpha, NativeMethods.AC_SRC_ALPHA);
@@ -148,8 +197,10 @@ public sealed class GdiplusHudOverlay : IDisposable
         }
     }
 
-    private bool Render(int w, int h, int pad, int cw, int ch, float s, SpaceStatus status, string label)
+    private bool Render(HudLayout layout, int pad, double s, string? message)
     {
+        var w = layout.Width + pad * 2;
+        var h = layout.Height + pad * 2;
         ReleaseSurface();
         var sdc = NativeMethods.GetDC(0);
         if (sdc == 0) return false;
@@ -198,7 +249,7 @@ public sealed class GdiplusHudOverlay : IDisposable
                 }
                 try
                 {
-                    DrawHud(gfx, pad, cw, ch, s, status, label);
+                    DrawHud(gfx, bits, layout, pad, s, message);
                 }
                 finally
                 {
@@ -217,64 +268,34 @@ public sealed class GdiplusHudOverlay : IDisposable
         }
     }
 
-    private void DrawHud(nint gfx, int pad, int cw, int ch, float s, SpaceStatus status, string label)
+    private void DrawHud(nint gfx, nint bits, HudLayout layout, int pad, double scale, string? message)
     {
         var theme = ThemeCatalog.Get(_themeId);
         NativeMethods.GdipSetSmoothingMode(gfx, 4);
-        NativeMethods.GdipSetTextRenderingHint(gfx, 4);
+        NativeMethods.GdipSetPixelOffsetMode(gfx, 4);
+        NativeMethods.GdipSetTextRenderingHint(gfx, GdiPlusHelper.TextOnTransparent);
         NativeMethods.GdipGraphicsClear(gfx, 0x00000000);
+        NativeMethods.GdipFlush(gfx, NativeMethods.FlushIntentionSync);
 
-        var rad = HudCornerRadius * s;
-        // 2 層影 + Win11 ニュートラル暗色本体（#2A2A2A / 96%）+ #484848 1px 枠
-        GdiPlusHelper.DrawRoundedBox(gfx, pad - 2f * s, pad + 2f * s, cw + 4f * s, ch + 4f * s, rad + 2f * s, 0x22000000);
-        GdiPlusHelper.DrawRoundedBox(gfx, pad, pad + 1f * s, cw, ch, rad, 0x34000000);
-        GdiPlusHelper.DrawRoundedBox(gfx, pad, pad, cw, ch, rad, theme.HudBgArgb, theme.HudBorderArgb, 1.0f);
+        var panel = new LayoutRect(pad, pad, layout.Width, layout.Height);
+        SoftShadow.Paint(bits, _surfW, _surfH, panel, layout.CornerRadius, SoftShadow.Panel, scale);
+        var radius = (float)layout.CornerRadius;
+        GdiPlusHelper.DrawRoundedBox(gfx, panel, radius, theme.HudBgArgb);
+        GdiPlusHelper.DrawRoundedBox(gfx, panel.X + 0.5f, panel.Y + 0.5f, panel.Width - 1f, panel.Height - 1f, radius - 0.5f, 0, theme.HudBorderArgb, 1f);
 
-        // 上段: セグメントバー（最大 16 個、Active 34×5 / Inactive 18×5 / gap 4）
-        var (_, shown, activeOffset) = VisibleDotWindow(status.Current, status.Total);
-        var segH = 5f * s;
-        var activeW = 34f * s;
-        var inactiveW = 18f * s;
-        var gap = 4f * s;
-        var totalSegW = (shown - 1) * inactiveW + activeW + Math.Max(0, shown - 1) * gap;
-        // 幅を超える場合は全体比率で収める
-        var maxSegW = Math.Max(40f * s, cw - 24f * s);
-        if (totalSegW > maxSegW)
+        foreach (var bar in layout.Bars)
         {
-            var k = maxSegW / totalSegW;
-            activeW *= k;
-            inactiveW *= k;
-            gap *= k;
-            totalSegW = maxSegW;
-        }
-        var dx = pad + (cw - totalSegW) * 0.5f;
-        var dy = pad + 13f * s;
-        for (var i = 0; i < shown; i++)
-        {
-            var isAct = i == activeOffset;
-            var sw = isAct ? activeW : inactiveW;
-            GdiPlusHelper.DrawRoundedBox(gfx, dx, dy, sw, segH, segH * 0.5f,
-                isAct ? theme.AccentArgb : theme.HudInactiveDotArgb);
-            dx += sw + gap;
+            var r = bar.Rect;
+            GdiPlusHelper.DrawRoundedBox(gfx, pad + r.X, pad + r.Y, r.Width, r.Height, r.Width / 2f,
+                bar.IsActive ? ThemeCatalog.LogoBarArgb(theme, bar.SpaceIndex) : theme.HudInactiveBarArgb);
         }
 
-        // 下段: 単一ラベル（12px Bold, #F3F3F3）
+        if (message is null || layout.MessageRect is not { } m) return;
         var family = GdiPlusHelper.CreateUiFontFamily();
         try
         {
-            GdiPlusHelper.DrawText(
-                gfx,
-                family,
-                label,
-                new LayoutRect(
-                    pad + (int)Math.Round(12 * s),
-                    pad + (int)Math.Round(24 * s),
-                    cw - (int)Math.Round(24 * s),
-                    ch - (int)Math.Round(28 * s)),
-                12.0f * s,
-                theme.TextPrimaryArgb,
-                bold: true,
-                align: 1);
+            GdiPlusHelper.DrawText(gfx, family, message, new LayoutRect(pad + m.X, pad + m.Y, m.Width, m.Height),
+                (float)(HudLayout.MessageFontSize * scale), theme.TextPrimaryArgb, align: 1);
         }
         finally
         {
@@ -282,10 +303,32 @@ public sealed class GdiplusHudOverlay : IDisposable
         }
     }
 
+    private static int MeasureMessage(string text, double scale)
+    {
+        var dc = NativeMethods.GetDC(0);
+        if (dc == 0) return 1;
+        nint g = 0;
+        var family = GdiPlusHelper.CreateUiFontFamily();
+        try
+        {
+            if (NativeMethods.GdipCreateFromHDC(dc, out g) != 0 || g == 0) return 1;
+            NativeMethods.GdipSetTextRenderingHint(g, GdiPlusHelper.TextOnTransparent);
+            return Math.Max(1, GdiPlusHelper.MeasureText(g, family, text, (float)(HudLayout.MessageFontSize * scale)));
+        }
+        finally
+        {
+            if (g != 0) NativeMethods.GdipDeleteGraphics(g);
+            if (family != 0) NativeMethods.GdipDeleteFontFamily(family);
+            NativeMethods.ReleaseDC(0, dc);
+        }
+    }
+
     public void Hide()
     {
         _scheduler.Cancel(TimerHold);
-        _scheduler.Cancel(TimerFade);
+        _clock.Unsubscribe(ClockKey);
+        _phase = Phase.Hidden;
+        _opacity = 0;
         if (_hwnd != 0) NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_HIDE);
     }
 
@@ -313,6 +356,7 @@ public sealed class GdiplusHudOverlay : IDisposable
     public void Dispose()
     {
         Hide();
+        _clock.Dispose();
         ReleaseSurface();
         if (_hwnd != 0) { NativeMethods.DestroyWindow(_hwnd); _hwnd = 0; }
         if (_classRegistered) { _classRegistered = false; NativeMethods.UnregisterClassW(_className, NativeMethods.GetModuleHandleW(null)); }

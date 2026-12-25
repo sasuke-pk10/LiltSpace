@@ -128,6 +128,7 @@ public static unsafe class NativeMethods
     public const uint PBT_APMRESUMEAUTOMATIC = 0x0012;
     public const uint DEVICE_NOTIFY_WINDOW_HANDLE = 0x00000000;
     public const uint SPI_GETDESKWALLPAPER = 0x0073;
+    public const uint SPI_GETCLIENTAREAANIMATION = 0x1042;
     public const int COLOR_DESKTOP = 1;
     public const uint WM_HOTKEY = 0x0312;
     public const uint WM_USER = 0x0400;
@@ -190,6 +191,7 @@ public static unsafe class NativeMethods
     public const uint DIB_RGB_COLORS = 0;
     public const uint SRCCOPY = 0x00CC0020;
     public const uint BLACKNESS = 0x00000042;
+    public const uint WHITENESS = 0x00FF0062;
     public const int HALFTONE = 4;
     public const int COLORONCOLOR = 3;
     public const int INTERPOLATION_HIGH_QUALITY_BICUBIC = 7;
@@ -479,6 +481,9 @@ public static unsafe class NativeMethods
     [DllImport("user32.dll")] public static extern nint SetCursor(nint hCursor);
     [DllImport("user32.dll")] public static extern nint CreateIconIndirect(ref ICONINFO piconinfo);
     [DllImport("user32.dll")] public static extern bool DestroyIcon(nint hIcon);
+    [DllImport("user32.dll")] public static extern bool DrawIconEx(nint hdc, int xLeft, int yTop, nint hIcon, int cxWidth, int cyWidth, uint istepIfAniCur, nint hbrFlickerFreeDraw, uint diFlags);
+    [DllImport("user32.dll")] public static extern nint GetClassLongPtrW(nint hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern nint SendMessageTimeoutW(nint hwnd, uint msg, nuint wParam, nint lParam, uint flags, uint timeoutMs, out nint result);
     [DllImport("user32.dll")] public static extern nint SetClassLongPtrW(nint hWnd, int nIndex, nint dwNewLong);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(nint hwnd);
     [DllImport("user32.dll")] public static extern int GetSystemMetricsForDpi(int nIndex, uint dpi);
@@ -726,7 +731,6 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipDeleteBrush(nint brush);
     [DllImport("gdiplus.dll")] public static extern int GdipCreatePen1(uint color, float width, int unit, out nint pen);
     [DllImport("gdiplus.dll")] public static extern int GdipDeletePen(nint pen);
-    [DllImport("gdiplus.dll")] public static extern int GdipSetPenDashArray(nint pen, float* dashArray, int count);
     [DllImport("gdiplus.dll")] public static extern int GdipFillPath(nint graphics, nint brush, nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipDrawPath(nint graphics, nint pen, nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipFlush(nint graphics, int intention);
@@ -742,6 +746,7 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipSetStringFormatLineAlign(nint format, int align);
     [DllImport("gdiplus.dll")] public static extern int GdipSetStringFormatFlags(nint format, int flags);
     [DllImport("gdiplus.dll")] public static extern int GdipSetStringFormatTrimming(nint format, int trimming);
+    [DllImport("gdiplus.dll", CharSet = CharSet.Unicode)] public static extern int GdipMeasureString(nint graphics, string text, int length, nint font, ref RectF layoutRect, nint stringFormat, out RectF boundingBox, out int codepointsFitted, out int linesFilled);
     [DllImport("gdiplus.dll", CharSet = CharSet.Unicode)] public static extern int GdipDrawString(nint graphics, string text, int length, nint font, ref RectF layoutRect, nint stringFormat, nint brush);
 
     public static void EnablePerMonitorDpiAwareness()

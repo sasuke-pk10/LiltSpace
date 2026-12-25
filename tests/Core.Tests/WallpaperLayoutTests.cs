@@ -175,9 +175,9 @@ public sealed class WallpaperLayoutTests
         var fit = Assert.Single(WallpaperLayoutCalculator.ComputeDrawRects(WallpaperPosition.Fit, 1000, 1000, bounds, wa, bounds));
         Assert.Equal(new LayoutRect(360, -40, 1080, 1080), fit);
 
-        // Fill: 1000x1000 を 1920x1080 に外接 → 1920x1920、Bounds 上 (0, -420) → WorkArea 上 (-60, -460)
+        // Fill: 1000x1000 を 1920x1080 に外接 → 1920x1920。縦にはみ出す 840px は上を 1/3 だけ切るので Bounds 上 (0, -280) → WorkArea 上 (-60, -320)
         var fill = Assert.Single(WallpaperLayoutCalculator.ComputeDrawRects(WallpaperPosition.Fill, 1000, 1000, bounds, wa, bounds));
-        Assert.Equal(new LayoutRect(-60, -460, 1920, 1920), fill);
+        Assert.Equal(new LayoutRect(-60, -320, 1920, 1920), fill);
 
         // Span: 負座標の左モニター (-1920..0) と右モニター (0..1920) を 3840x1080 画像で跨ぐ
         var virtualBounds = new PixelRect(-1920, 0, 1920, 1080);
@@ -198,6 +198,25 @@ public sealed class WallpaperLayoutTests
         // 極小 1x1 タイルでも爆発せずフォールバックする
         var tinyTile = Assert.Single(WallpaperLayoutCalculator.ComputeDrawRects(WallpaperPosition.Tile, 1, 1, bounds, wa, bounds));
         Assert.Equal(new LayoutRect(0, 0, wa.Width, wa.Height), tinyTile);
+    }
+
+    /// <summary>Windows Server 2025 の 1024x768 で壁紙を実際に設定し、画面上の位置を測った値。</summary>
+    [Theory]
+    [InlineData(WallpaperPosition.Fill, 1000, 1000, 0, -85)]
+    [InlineData(WallpaperPosition.Fill, 1080, 1920, 0, -351)]
+    [InlineData(WallpaperPosition.Span, 1000, 1000, 0, -85)]
+    [InlineData(WallpaperPosition.Fill, 1920, 1200, -102, 0)]
+    [InlineData(WallpaperPosition.Fill, 2560, 1080, -398, 0)]
+    [InlineData(WallpaperPosition.Fit, 1920, 1200, 0, 64)]
+    [InlineData(WallpaperPosition.Center, 1920, 1200, -448, -216)]
+    public void Wallpaper_Is_Placed_Where_Windows_Places_It(WallpaperPosition position, int imageW, int imageH, int x, int y)
+    {
+        var screen = new PixelRect(0, 0, 1024, 768);
+
+        var placed = Assert.Single(WallpaperLayoutCalculator.ComputeDrawRects(position, imageW, imageH, screen, screen, screen));
+
+        Assert.InRange(placed.X, x - 1, x + 1);
+        Assert.InRange(placed.Y, y - 1, y + 1);
     }
 
     [Fact]
@@ -447,8 +466,55 @@ public sealed class WallpaperLayoutTests
         for (var i = 0; i < strip.Length; i += 4) { strip[i] = 100; strip[i + 1] = 100; strip[i + 2] = 100; }
         WallpaperBlur.GaussianBlurBgra32(strip, 8, 1, radius: 12);
         Assert.All(Enumerable.Range(0, 8), i => Assert.Equal(255, strip[i * 4 + 3]));
+    }
 
-        Assert.Equal(8, WallpaperBlur.RecommendedRadius(960, 540));
-        Assert.Equal(0, WallpaperBlur.RecommendedRadius(1, 1));
+    [Theory]
+    [InlineData(1920, 1040, 249, 135)]
+    [InlineData(3840, 2120, 245, 135)]
+    [InlineData(1080, 1880, 78, 135)]
+    [InlineData(300, 2, 300, 2)]
+    public void Blur_Works_On_A_Picture_Of_Fixed_Height(int w, int h, int smallW, int smallH) =>
+        Assert.Equal((smallW, smallH), WallpaperBlur.WorkingSize(w, h));
+
+    [Fact]
+    public unsafe void Enlarging_Keeps_Flat_Colours_Exact_And_Spreads_Gradients_Without_Bands()
+    {
+        const int sw = 5, sh = 4, w = 400, h = 160;
+        var flat = new byte[sw * sh * 4];
+        for (var i = 0; i < flat.Length; i += 4) (flat[i], flat[i + 1], flat[i + 2]) = (37, 0, 255);
+        var big = new byte[w * h * 4];
+        fixed (byte* dst = big) WallpaperBlur.Enlarge(flat, sw, sh, (nint)dst, w, h);
+        for (var i = 0; i < big.Length; i += 4) Assert.Equal((37, 0, 255, 255), ((int)big[i], (int)big[i + 1], (int)big[i + 2], (int)big[i + 3]));
+
+        // 左 20 → 右 22 の、2 段しかない淡い傾き。同じ値が帯になって続かず、平均は傾きに沿う
+        var ramp = new byte[sw * sh * 4];
+        for (var y = 0; y < sh; y++)
+            for (var x = 0; x < sw; x++) ramp[(y * sw + x) * 4] = (byte)(x < 2 ? 20 : x == 2 ? 21 : 22);
+        fixed (byte* dst = big) WallpaperBlur.Enlarge(ramp, sw, sh, (nint)dst, w, h);
+        double Mean(int x) => Enumerable.Range(0, h).Average(y => big[(y * w + x) * 4]);
+        Assert.InRange(Mean(160), 20.3, 20.7);
+        Assert.InRange(Mean(200), 20.8, 21.2);
+        Assert.InRange(Mean(240), 21.3, 21.7);
+    }
+
+    [Theory]
+    [InlineData(20, false)]
+    [InlineData(100, false)]
+    [InlineData(186, true)]
+    [InlineData(250, true)]
+    public unsafe void Veil_Darkens_Only_Wallpapers_Too_Bright_For_White_Text(byte level, bool darker)
+    {
+        const uint veil = 0x6B0C1018;
+        const int w = 96, h = 54;
+        var pixels = new uint[w * h];
+        Array.Fill(pixels, 0xFF000000u | (uint)(level << 16 | level << 8 | level));
+
+        uint result;
+        fixed (uint* bits = pixels) result = WallpaperBlur.ReadableVeil((nint)bits, w, h, veil);
+
+        Assert.Equal(veil & 0xFFFFFF, result & 0xFFFFFF);
+        Assert.Equal(darker, result >> 24 > veil >> 24);
+        var alpha = (result >> 24) / 255.0;
+        Assert.InRange(level * (1 - alpha) + 0x10 * alpha, 0, 105);
     }
 }
