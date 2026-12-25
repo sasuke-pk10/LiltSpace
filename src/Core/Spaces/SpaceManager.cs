@@ -1370,7 +1370,7 @@ public sealed class SpaceManager(TimeProvider? time = null)
         return new WindowMove(plan, targetSpaceIndex, m.Spaces.Count);
     }
 
-    public WindowMove? AddSpaceWithWindow(WindowRef window, string monitorId)
+    public WindowMove? AddSpaceWithWindow(WindowRef window, string monitorId, int? atIndex = null)
     {
         if (!_monitors.TryGetValue(monitorId, out var m))
         {
@@ -1398,11 +1398,19 @@ public sealed class SpaceManager(TimeProvider? time = null)
         {
             m.Spaces[srcIdx].LastFocused = null;
         }
-        m.Spaces.Add(NewSpace([found], found.Handle));
-        var targetIndex = m.Spaces.Count - 1;
         var hide = srcIdx == m.Active ? new List<WindowRef> { found } : [];
+        var targetIndex = InsertSpace(m, NewSpace([found], found.Handle), atIndex);
         var plan = RecordPlan(new WindowPlan(hide, []));
         return new WindowMove(plan, targetIndex, m.Spaces.Count);
+    }
+
+    /// <summary>表示中のスペースを変えずに差し込む（位置の省略時は末尾）。</summary>
+    private static int InsertSpace(MonitorState m, Space space, int? atIndex)
+    {
+        var at = Math.Clamp(atIndex ?? m.Spaces.Count, 0, m.Spaces.Count);
+        m.Spaces.Insert(at, space);
+        if (at <= m.Active) m.Active++;
+        return at;
     }
 
     public WindowMove? MoveWindowToMonitorSpace(WindowRef window, string targetMonitorId, int targetSpaceIndex)
@@ -1468,7 +1476,7 @@ public sealed class SpaceManager(TimeProvider? time = null)
         return new WindowMove(plan, targetSpaceIndex, dstMon.Spaces.Count);
     }
 
-    public WindowMove? AddSpaceWithWindowOnMonitor(WindowRef window, string targetMonitorId)
+    public WindowMove? AddSpaceWithWindowOnMonitor(WindowRef window, string targetMonitorId, int? atIndex = null)
     {
         if (!_monitors.TryGetValue(targetMonitorId, out var dstMon))
         {
@@ -1505,7 +1513,7 @@ public sealed class SpaceManager(TimeProvider? time = null)
         }
         if (string.Equals(srcMonId, targetMonitorId, StringComparison.Ordinal))
         {
-            return AddSpaceWithWindow(found, targetMonitorId);
+            return AddSpaceWithWindow(found, targetMonitorId, atIndex);
         }
 
         var srcSpace = srcMon.Spaces[srcIdx];
@@ -1514,8 +1522,7 @@ public sealed class SpaceManager(TimeProvider? time = null)
         {
             srcSpace.LastFocused = null;
         }
-        dstMon.Spaces.Add(NewSpace([found], found.Handle));
-        var targetIndex = dstMon.Spaces.Count - 1;
+        var targetIndex = InsertSpace(dstMon, NewSpace([found], found.Handle), atIndex);
         var hide = srcIdx == srcMon.Active ? new List<WindowRef> { found } : [];
         var relocate = new List<WindowRelocation> { new(found, targetMonitorId) };
         var plan = RecordPlan(new WindowPlan(hide, [], null, relocate));

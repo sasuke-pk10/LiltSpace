@@ -96,7 +96,7 @@ public sealed record OverviewLayout(
 public readonly record struct HitTarget(string Kind, long Value = 0);
 
 public readonly record struct WindowDropTarget(
-    string Kind, // "none", "space", "add_space"
+    string Kind, // "none", "space", "add_space", "insert_space"（SpaceIndex の位置へ新規）
     int SpaceId = 0,
     int SpaceIndex = -1,
     bool IsStageDrop = false);
@@ -108,6 +108,9 @@ public readonly record struct WindowDropTarget(
 public static class OverviewLayoutCalculator
 {
     public const int MaxRenderedWindows = 12;
+
+    /// <summary>候補地を空けるときに、隣り合うカードを重ねてよい幅（カード幅に対する割合）。</summary>
+    public const double MaxCardOverlapRatio = 0.15;
 
     private static int S(double px, double scale) => (int)Math.Round(px * scale);
 
@@ -570,52 +573,6 @@ public static class OverviewLayoutCalculator
         return new HitTarget("background", 0);
     }
 
-    /// <summary>上部バー内のウィンドウドロップ先判定。同モニターではアクティブスペース不可 (allowActive=false)。</summary>
-    public static WindowDropTarget HitTestDropTarget(OverviewLayout layout, int px, int py, bool allowActive)
-    {
-        if (layout.CloseOverlayRect.Contains(px, py))
-        {
-            return new WindowDropTarget("none");
-        }
-        foreach (var sp in layout.SpaceCards)
-        {
-            if (sp.Rect.Contains(px, py))
-            {
-                if (!allowActive && sp.IsActive) return new WindowDropTarget("none");
-                return new WindowDropTarget("space", sp.SpaceId, sp.Index, IsStageDrop: false);
-            }
-        }
-        if (layout.AddSpaceRect is { } addR && addR.Contains(px, py))
-        {
-            return new WindowDropTarget("add_space");
-        }
-        return new WindowDropTarget("none");
-    }
-
-    /// <summary>
-    /// 別モニター領域へのウィンドウドロップ判定（Mac 準拠・v1.3.4）。
-    /// ① 閉じるボタン上はキャンセル ② バー上の特定スペース/`+` ③ それ以外の任意領域は表示中スペース（IsStageDrop=true）。
-    /// </summary>
-    public static WindowDropTarget HitTestCrossMonitorWindowDrop(OverviewLayout layout, int px, int py)
-    {
-        if (px < 0 || py < 0 || px >= layout.Width || py >= layout.Height)
-        {
-            return new WindowDropTarget("none");
-        }
-        if (layout.CloseOverlayRect.Contains(px, py))
-        {
-            return new WindowDropTarget("none");
-        }
-        var barHit = HitTestDropTarget(layout, px, py, allowActive: true);
-        if (barHit.Kind != "none")
-        {
-            return barHit;
-        }
-        var active = layout.SpaceCards.FirstOrDefault(s => s.IsActive);
-        if (active is null) return new WindowDropTarget("none");
-        return new WindowDropTarget("space", active.SpaceId, active.Index, IsStageDrop: true);
-    }
-
     /// <summary>スペースカードを離せる高さか。バーの横幅はカードのない両端まで、すべて受け付ける。</summary>
     public static bool IsInSpaceDragBar(OverviewLayout layout, int py)
     {
@@ -746,28 +703,40 @@ public static class OverviewLayoutCalculator
         // 2. 別モニターからの受け入れスロット
         if (incomingInsertSlot >= 0)
         {
-            var half = pitch * 0.5;
+            var before = cards.Where(c => c.Index < incomingInsertSlot).ToList();
+            var after = cards.Where(c => c.Index >= incomingInsertSlot).ToList();
             var leftSpace = Math.Max(0, cards[0].Rect.X - minBoundX);
             var rightEdge = layout.AddSpaceRect?.Right ?? cards[^1].Rect.Right;
             var rightSpace = Math.Max(0, maxBoundX - rightEdge);
 
-            var shiftLeft = Math.Min(half, leftSpace);
-            var shiftRight = Math.Min(half, rightSpace);
+            // 余白が足りなければ、カード同士を詰め、それでも足りない分だけ少し重ねて場所を空ける
+            var squeeze = layout.SpaceCardGap + cards[0].Rect.Width * MaxCardOverlapRatio;
+            var leftRoom = leftSpace + Math.Max(0, before.Count - 1) * squeeze;
+            var rightRoom = rightSpace + Math.Max(0, after.Count - 1) * squeeze;
+            var shiftLeft = Math.Min(leftRoom, Math.Max(pitch * 0.5, pitch - rightRoom));
+            var shiftRight = Math.Min(rightRoom, pitch - shiftLeft);
 
-            foreach (var c in cards)
+            // 候補地の隣がいちばん大きく動き、端のカードはバーの余白の分だけ動く
+            var slackLeft = Math.Min(shiftLeft, leftSpace);
+            var slackRight = Math.Min(shiftRight, rightSpace);
+            for (var i = 0; i < before.Count; i++)
             {
-                offsets[c.SpaceId] = c.Index < incomingInsertSlot ? -shiftLeft : shiftRight;
+                offsets[before[i].SpaceId] = -(slackLeft + (shiftLeft - slackLeft) * i / Math.Max(1, before.Count - 1));
+            }
+            for (var i = 0; i < after.Count; i++)
+            {
+                offsets[after[i].SpaceId] = slackRight + (shiftRight - slackRight) * (after.Count - 1 - i) / Math.Max(1, after.Count - 1);
             }
             if (layout.HiddenRightCount == 0)
             {
-                addOffset = shiftRight;
+                addOffset = slackRight;
             }
 
             // ポケット矩形は左右の開いた隙間に合わせる
             var cardH = cards[0].Rect.Height;
             var cardY = cards[0].Rect.Y;
-            var firstAfter = cards.FirstOrDefault(c => c.Index >= incomingInsertSlot);
-            var lastBefore = cards.LastOrDefault(c => c.Index < incomingInsertSlot);
+            var firstAfter = after.FirstOrDefault();
+            var lastBefore = before.LastOrDefault();
             int px0, px1;
             if (lastBefore is not null && firstAfter is not null)
             {
@@ -784,8 +753,14 @@ public static class OverviewLayoutCalculator
                 px0 = (int)Math.Round(cards[^1].Rect.Right - shiftLeft) + layout.SpaceCardGap / 2;
                 px1 = Math.Min(maxBoundX, px0 + Math.Max(32, (int)Math.Round(shiftLeft + shiftRight)));
             }
-            var pw = Math.Max(20, px1 - px0);
-            pocket = new LayoutRect(px0, cardY, pw, cardH);
+            // カードがよけきれないときは、隙間の真ん中に細い印として出す
+            const int minPocketW = 20;
+            if (px1 - px0 < minPocketW)
+            {
+                px0 = (px0 + px1 - minPocketW) / 2;
+                px1 = px0 + minPocketW;
+            }
+            pocket = new LayoutRect(px0, cardY, px1 - px0, cardH);
         }
 
         return (offsets, addOffset, pocket);

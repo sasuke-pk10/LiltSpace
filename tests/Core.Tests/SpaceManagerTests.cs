@@ -193,6 +193,37 @@ public sealed class SpaceManagerTests
         Assert.Equal(new SpaceStatus(2, 2), sm.GetStatus("M2"));
     }
 
+    [Theory]
+    [InlineData("M1", 0)]
+    [InlineData("M1", 1)]
+    [InlineData("M1", 2)]
+    [InlineData("M2", 0)]
+    [InlineData("M2", 1)]
+    [InlineData("M1", null)]
+    [InlineData("M1", 99)]
+    public void A_Window_Can_Open_A_New_Space_At_Any_Position_Without_Changing_What_Is_Shown(string target, int? at)
+    {
+        var sm = new SpaceManager();
+        var (stay, dragged, other) = (W(10), W(20), W(30));
+        var alive = new HashSet<WindowRef> { stay, dragged, other };
+        sm.Reconcile(["M1", "M2"], [new(stay, "M1"), new(dragged, "M1"), new(other, "M2")], alive.Contains, "M1");
+        sm.AddSpace("M1");
+        sm.MoveSpaceToMonitor("M1", 0, "M1", 1);
+        var before = sm.GetMonitorSnapshot(target);
+        var shown = sm.GetMonitorSnapshot("M1").ActiveIndex;
+        var source = sm.GetMonitorSnapshot("M1").Spaces.Single(s => s.Windows.Contains(dragged)).Index;
+
+        var move = sm.AddSpaceWithWindowOnMonitor(dragged, target, at);
+
+        Assert.NotNull(move);
+        var after = sm.GetMonitorSnapshot(target);
+        var expected = Math.Min(at ?? before.Spaces.Count, before.Spaces.Count);
+        Assert.Equal([dragged], after.Spaces[expected].Windows);
+        Assert.Equal(before.Spaces.Select(s => s.SpaceId), after.Spaces.Where((_, i) => i != expected).Select(s => s.SpaceId));
+        Assert.Equal(before.Spaces[before.ActiveIndex].SpaceId, after.Spaces[after.ActiveIndex].SpaceId);
+        Assert.Equal(source == shown ? [dragged] : Array.Empty<WindowRef>(), move!.Plan.Hide);
+    }
+
     [Fact]
     public void Reconcile_Respects_MinimizeHiding_Parked_KeepInPlace_RelocateGrace_And_RecentShowEvents()
     {

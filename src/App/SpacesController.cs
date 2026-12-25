@@ -2583,7 +2583,7 @@ public sealed class SpacesController
         return true;
     }
 
-    public bool OnOverviewMoveWindowToNewSpace(long hwnd, string targetMonitorId)
+    public bool OnOverviewMoveWindowToNewSpace(long hwnd, string targetMonitorId, int? atIndex = null)
     {
         CancelPendingFollow();
         var wref = FindTrackedWindow(hwnd);
@@ -2593,7 +2593,7 @@ public sealed class SpacesController
 
         var monitors = _platform.GetAllMonitors();
         var before = _manager.SnapshotState();
-        var move = _manager.AddSpaceWithWindowOnMonitor(wref.Value, targetMonitorId);
+        var move = _manager.AddSpaceWithWindowOnMonitor(wref.Value, targetMonitorId, atIndex);
         if (move is null) return false;
 
         if (!ApplyPlan(move.Plan, before, monitors, deferPostJournal: false)) return false;

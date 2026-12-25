@@ -161,12 +161,12 @@ public sealed class UiAndIconTests
         Assert.Equal(new HitTarget("move_right", 100), OverviewLayoutCalculator.HitTest(layout, wc0.MoveRightRect!.Value.CenterX, wc0.MoveRightRect.Value.CenterY));
 
         // クロスモニターウィンドウドロップ（ステージ領域 → アクティブスペース、IsStageDrop=true）
-        var stageDrop = OverviewLayoutCalculator.HitTestCrossMonitorWindowDrop(layout, layout.StageRect.CenterX, layout.StageRect.CenterY);
+        var stageDrop = OverviewWindowDrop.HitTest(layout, layout.StageRect.CenterX, layout.StageRect.CenterY, layout.StageRect.CenterX, sameMonitor: false, openSlot: -1).Drop;
         Assert.Equal("space", stageDrop.Kind);
         Assert.Equal(10, stageDrop.SpaceId);
         Assert.True(stageDrop.IsStageDrop);
         // 閉じるボタン上はキャンセル
-        var closeDrop = OverviewLayoutCalculator.HitTestCrossMonitorWindowDrop(layout, layout.CloseOverlayRect.CenterX, layout.CloseOverlayRect.CenterY);
+        var closeDrop = OverviewWindowDrop.HitTest(layout, layout.CloseOverlayRect.CenterX, layout.CloseOverlayRect.CenterY, layout.CloseOverlayRect.CenterX, sameMonitor: false, openSlot: -1).Drop;
         Assert.Equal("none", closeDrop.Kind);
 
         // スペース並び替え＆スライドターゲット計算（最近接中心対称性・隙間詰め・割り込み・点線ポケット）
