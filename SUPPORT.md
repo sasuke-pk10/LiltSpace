@@ -6,7 +6,7 @@ If you encounter a problem, have a question, or want to suggest an improvement, 
 ## Contact & Issue Tracker / お問い合わせ・不具合報告
 
 - **Bug Reports & Feature Requests:** https://github.com/sasuke-pk10/LiltSpace/issues
-- **Latest Releases & Downloads:** https://github.com/sasuke-pk10/LiltSpace/releases
+- **Download / 入手先 (Microsoft Store):** https://apps.microsoft.com/detail/9PHB5M974535
 - **Privacy Policy:** [PRIVACY.md](PRIVACY.md)
 - **Security Policy:** [SECURITY.md](SECURITY.md)
 
@@ -27,9 +27,6 @@ LiltSpace includes an automatic watchdog that restores hidden or parked windows 
    ```powershell
    & "$env:LOCALAPPDATA\Programs\LiltSpace\LiltSpace.exe" --restore
    ```
-
-### Windows Defender SmartScreen warning on unsigned builds / 初回起動時に SmartScreen が表示される
-Unsigned MSI and portable builds may trigger a SmartScreen prompt until code signing / reputation is established. Verify the SHA-256 checksum against the `.sha256` file attached to the official GitHub Release before running.
 
 ### How to completely uninstall / 完全アンインストール手順
 1. Open **Windows Settings → Apps → Installed apps**, find **LiltSpace**, and choose **Uninstall** (this safely restores all windows, stops LiltSpace, and removes the executable, Start Menu shortcut, and auto-start registry entry).

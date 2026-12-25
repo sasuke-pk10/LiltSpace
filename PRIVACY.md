@@ -3,14 +3,14 @@
 **Application:** LiltSpace  
 **Publisher / Maintainer:** sasuke-pk10  
 **Repository:** https://github.com/sasuke-pk10/LiltSpace  
-**Last Updated:** 2026-12-17
+**Last Updated:** 2026-12-25
 
 ---
 
 ## English
 
 ### 1. Overview
-LiltSpace is a free, open-source virtual workspace utility for Windows 10 and Windows 11. We respect your privacy and designed LiltSpace to operate locally on your device without collecting personal information.
+LiltSpace is a free virtual workspace utility for Windows 10 and Windows 11. We respect your privacy and designed LiltSpace to operate locally on your device without collecting personal information.
 
 ### 2. Data Collection
 **LiltSpace does NOT collect, store on external servers, sell, or share any personal data, telemetry, analytics, crash reports, keyboard input, mouse activity, window titles, or screen contents.**
@@ -61,7 +61,7 @@ https://github.com/sasuke-pk10/LiltSpace/issues
 ## 日本語
 
 ### 1. 概要
-LiltSpace は、Windows 10 / 11 向けの無料・オープンソース仮想スペース管理アプリです。ユーザーのプライバシーを尊重し、個人情報を外部収集しないローカル完結型の設計としています。
+LiltSpace は、Windows 10 / 11 向けの無料の仮想スペース管理アプリです。ユーザーのプライバシーを尊重し、個人情報を外部収集しないローカル完結型の設計としています。
 
 ### 2. 個人情報の収集について
 **LiltSpace は、個人情報・テレメトリ・利用統計・クラッシュレポート・キー入力・マウス操作履歴・ウィンドウタイトル・画面内容を外部サーバーへ収集・保存・送信・第三者提供することは一切ありません。**
