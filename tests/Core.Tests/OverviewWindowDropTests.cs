@@ -186,4 +186,28 @@ public class OverviewWindowDropTests
             }
         }
     }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    public void Pausing_Far_From_The_Cards_Opens_The_Place_Right_Beside_The_End_Card(int count)
+    {
+        var layout = Layout(count);
+        var after = Layout(count + 1);
+        foreach (var (x, slot) in new[] { (0, 0), (layout.SpaceCards[0].Rect.X / 2, 0), (layout.CloseOverlayRect.X - 40, count), (layout.Width - 1, count) })
+        {
+            Assert.Equal(slot, Hit(layout, x, cursorX: 1).InsertSlot);
+
+            var (dx, addDx, pocket) = OverviewLayoutCalculator.ComputeSpaceDragTargets(layout, incomingInsertSlot: slot);
+            var shown = SpaceAppearAnimation.Displaced(layout, dx, addDx);
+            var distance = slot == 0
+                ? shown.SpaceCards[0].Rect.X - pocket!.Value.Right
+                : pocket!.Value.X - shown.SpaceCards[^1].Rect.Right;
+            Assert.InRange(distance, 0, layout.SpaceCardGap);
+
+            // 離したあとの新しいカードも、候補地と同じ場所に収まる
+            Assert.InRange(after.SpaceCards[slot].Rect.CenterX - pocket.Value.CenterX, -layout.SpaceCardGap, layout.SpaceCardGap);
+        }
+    }
 }
