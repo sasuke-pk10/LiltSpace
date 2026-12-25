@@ -2287,6 +2287,10 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         {
             return $"ここで離すと、新しいスペース {_externalDrop.SpaceIndex + 1} を作って移動";
         }
+        if (_externalDrop.Kind == "space")
+        {
+            return $"ここで離すと、スペース {_externalDrop.SpaceIndex + 1} へ移動";
+        }
         if (_draggingWindow)
         {
             return "上のスペースや別モニターへドラッグして移動 · カードの間で少し止めると新しいスペース · ここで離すとキャンセル";

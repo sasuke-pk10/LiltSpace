@@ -109,6 +109,9 @@ public static class OverviewLayoutCalculator
 {
     public const int MaxRenderedWindows = 12;
 
+    /// <summary>候補地を空けるときに、隣り合うカードを重ねてよい幅（カード幅に対する割合）。</summary>
+    public const double MaxCardOverlapRatio = 0.15;
+
     private static int S(double px, double scale) => (int)Math.Round(px * scale);
 
     public static OverviewLayout Compute(OverviewState state)
@@ -700,28 +703,40 @@ public static class OverviewLayoutCalculator
         // 2. 別モニターからの受け入れスロット
         if (incomingInsertSlot >= 0)
         {
-            var half = pitch * 0.5;
+            var before = cards.Where(c => c.Index < incomingInsertSlot).ToList();
+            var after = cards.Where(c => c.Index >= incomingInsertSlot).ToList();
             var leftSpace = Math.Max(0, cards[0].Rect.X - minBoundX);
             var rightEdge = layout.AddSpaceRect?.Right ?? cards[^1].Rect.Right;
             var rightSpace = Math.Max(0, maxBoundX - rightEdge);
 
-            var shiftLeft = Math.Min(half, leftSpace);
-            var shiftRight = Math.Min(half, rightSpace);
+            // 余白が足りなければ、カード同士を詰め、それでも足りない分だけ少し重ねて場所を空ける
+            var squeeze = layout.SpaceCardGap + cards[0].Rect.Width * MaxCardOverlapRatio;
+            var leftRoom = leftSpace + Math.Max(0, before.Count - 1) * squeeze;
+            var rightRoom = rightSpace + Math.Max(0, after.Count - 1) * squeeze;
+            var shiftLeft = Math.Min(leftRoom, Math.Max(pitch * 0.5, pitch - rightRoom));
+            var shiftRight = Math.Min(rightRoom, pitch - shiftLeft);
 
-            foreach (var c in cards)
+            // 候補地の隣がいちばん大きく動き、端のカードはバーの余白の分だけ動く
+            var slackLeft = Math.Min(shiftLeft, leftSpace);
+            var slackRight = Math.Min(shiftRight, rightSpace);
+            for (var i = 0; i < before.Count; i++)
             {
-                offsets[c.SpaceId] = c.Index < incomingInsertSlot ? -shiftLeft : shiftRight;
+                offsets[before[i].SpaceId] = -(slackLeft + (shiftLeft - slackLeft) * i / Math.Max(1, before.Count - 1));
+            }
+            for (var i = 0; i < after.Count; i++)
+            {
+                offsets[after[i].SpaceId] = slackRight + (shiftRight - slackRight) * (after.Count - 1 - i) / Math.Max(1, after.Count - 1);
             }
             if (layout.HiddenRightCount == 0)
             {
-                addOffset = shiftRight;
+                addOffset = slackRight;
             }
 
             // ポケット矩形は左右の開いた隙間に合わせる
             var cardH = cards[0].Rect.Height;
             var cardY = cards[0].Rect.Y;
-            var firstAfter = cards.FirstOrDefault(c => c.Index >= incomingInsertSlot);
-            var lastBefore = cards.LastOrDefault(c => c.Index < incomingInsertSlot);
+            var firstAfter = after.FirstOrDefault();
+            var lastBefore = before.LastOrDefault();
             int px0, px1;
             if (lastBefore is not null && firstAfter is not null)
             {

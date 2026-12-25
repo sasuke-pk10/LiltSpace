@@ -160,4 +160,30 @@ public class OverviewWindowDropTests
             Assert.InRange(pocket!.Value.CenterX, middle - 2, middle + 2);
         }
     }
+
+    [Theory]
+    [InlineData(3)]
+    [InlineData(7)]
+    [InlineData(9)]
+    [InlineData(10)]
+    [InlineData(15)]
+    public void Cards_Make_Visible_Room_Even_When_The_Bar_Is_Full(int count)
+    {
+        var layout = Layout(count, active: count / 2);
+        var w = layout.SpaceCards[0].Rect.Width;
+        for (var slot = layout.SpaceCards[0].Index; slot <= layout.SpaceCards[^1].Index + 1; slot++)
+        {
+            var (dx, addDx, pocket) = OverviewLayoutCalculator.ComputeSpaceDragTargets(layout, incomingInsertSlot: slot);
+            Assert.True(pocket!.Value.Width >= w * 0.9, $"slot {slot}: pocket {pocket.Value.Width}, card {w}");
+
+            var shown = SpaceAppearAnimation.Displaced(layout, dx, addDx);
+            Assert.True(shown.SpaceCards[0].Rect.X >= (layout.PrevPageRect?.Right ?? 0));
+            Assert.True(shown.SpaceCards[^1].Rect.Right <= (layout.NextPageRect?.X ?? shown.AddSpaceRect!.Value.X));
+            Assert.True(shown.AddSpaceRect!.Value.Right <= layout.CloseOverlayRect.X);
+            foreach (var (a, b) in shown.SpaceCards.Zip(shown.SpaceCards.Skip(1)))
+            {
+                Assert.True(a.Rect.Right - b.Rect.X <= w * OverviewLayoutCalculator.MaxCardOverlapRatio + 2);
+            }
+        }
+    }
 }
