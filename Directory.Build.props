@@ -4,13 +4,12 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
-    <Version>1.1.0</Version>
+    <Version>1.2.0</Version>
     <Authors>sasuke-pk10</Authors>
     <Company>sasuke-pk10</Company>
     <Product>LiltSpace</Product>
     <Copyright>Copyright (c) 2026 sasuke-pk10</Copyright>
     <Description>Per-monitor independent virtual spaces and Spaces Overview for Windows 10/11</Description>
-    <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/sasuke-pk10/LiltSpace</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
   </PropertyGroup>

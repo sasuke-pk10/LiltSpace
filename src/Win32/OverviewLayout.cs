@@ -41,8 +41,7 @@ public sealed record OverviewState(
     bool HasRightMonitor = false,
     int MonitorNumber = 1,
     int TotalMonitors = 1,
-    string? WarningMessage = null,
-    string OverviewShortcut = "Ctrl+Alt+↑");
+    string? WarningMessage = null);
 
 public sealed record SpaceCardLayout(
     int SpaceId,
@@ -56,13 +55,17 @@ public sealed record SpaceCardLayout(
     IReadOnlyList<long>? WindowHandles = null,
     IReadOnlyList<(long Hwnd, PixelRect Rect)>? WindowRects = null);
 
+/// <summary>
+/// 一覧のウィンドウ 1 枚分。CardRect は窓の絵と下の題名を合わせた範囲（クリックできる範囲）、CaptionRect は題名の帯。
+/// TitleRect は帯のうち、隣のスペースへ移すボタンを除いた部分。
+/// </summary>
 public sealed record WindowCardLayout(
     long Hwnd,
     string Title,
     string ProcessName,
     LayoutRect CardRect,
-    LayoutRect HeaderRect,
     LayoutRect ThumbRect,
+    LayoutRect CaptionRect,
     LayoutRect TitleRect,
     LayoutRect? MoveLeftRect,
     LayoutRect? MoveRightRect,
@@ -87,7 +90,6 @@ public sealed record OverviewLayout(
     LayoutRect? AddSpaceRect,
     LayoutRect StageRect,
     LayoutRect? WarningRect,
-    LayoutRect? StageHeaderRect,
     LayoutRect? OverflowBannerRect,
     int OverflowCount,
     IReadOnlyList<WindowCardLayout> WindowCards,
@@ -113,6 +115,15 @@ public static class OverviewLayoutCalculator
     public const double MaxCardOverlapRatio = 0.15;
 
     private static int S(double px, double scale) => (int)Math.Round(px * scale);
+
+    /// <summary>スペースの小窓。カードの上側に、モニターと同じ縦横比で置く。下に名前の 1 行を残す。</summary>
+    private static LayoutRect SpacePreviewRect(LayoutRect card, int monitorWidth, int monitorHeight, double scale)
+    {
+        var inset = Math.Max(4, S(6, scale));
+        var labelH = Math.Max(18, S(24, scale));
+        var room = new LayoutRect(card.X + inset, card.Y + inset, Math.Max(8, card.Width - inset * 2), Math.Max(8, card.Height - inset - labelH - S(4, scale)));
+        return FitThumbnailRect(room, monitorWidth, monitorHeight);
+    }
 
     public static OverviewLayout Compute(OverviewState state)
     {
@@ -215,14 +226,9 @@ public static class OverviewLayoutCalculator
         {
             var sp = spaces[firstVisible + i];
             var rect = new LayoutRect(cursorX, cardY, cardW, cardH);
-            var labelH = Math.Max(18, S(22, scale));
-            var previewRect = new LayoutRect(
-                rect.X + Math.Max(4, S(5, scale)),
-                rect.Y + Math.Max(4, S(5, scale)),
-                Math.Max(8, rect.Width - Math.Max(8, S(10, scale))),
-                Math.Max(8, rect.Height - labelH - Math.Max(6, S(8, scale))));
+            var previewRect = SpacePreviewRect(rect, wa.Width, wa.Height, scale);
             LayoutRect? closeRect = totalSpaces > 1
-                ? new LayoutRect(rect.Right - rmSize - rmInset, rect.Y + rmInset, rmSize, rmSize)
+                ? new LayoutRect(previewRect.Right - rmSize - rmInset, previewRect.Y + rmInset, rmSize, rmSize)
                 : null;
             spaceLayouts.Add(new SpaceCardLayout(
                 sp.SpaceId,
@@ -250,8 +256,8 @@ public static class OverviewLayoutCalculator
             ? new LayoutRect(cursorX, cardY, addW, cardH)
             : null;
 
-        // 3. 下部ヒント帯とステージ領域
-        var hintH = (int)Math.Round(Math.Min(h * 0.12, 44 * scale));
+        // 3. ドラッグ中の行き先を出す下の帯と、ウィンドウを並べる領域
+        var hintH = (int)Math.Round(Math.Min(h * 0.08, 34 * scale));
         var hintRect = new LayoutRect(0, h - hintH, w, hintH);
 
         var padX = Math.Max(S(28, scale), (int)Math.Round(w * 0.045));
@@ -276,15 +282,6 @@ public static class OverviewLayoutCalculator
         var overflowGap = overflowCount > 0 ? Math.Max(8, S(10, scale)) : 0;
         var gridBottom = stageRect.Bottom - overflowH - overflowGap;
 
-        var headerH = S(28, scale);
-        var headerGap = S(14, scale);
-        LayoutRect? stageHeaderRect = null;
-        if (gridBottom - curTop >= headerH + headerGap + S(120, scale))
-        {
-            stageHeaderRect = new LayoutRect(stageRect.X, curTop, stageRect.Width, headerH);
-            curTop += headerH + headerGap;
-        }
-
         var gridAvailH = Math.Max(24, gridBottom - curTop);
 
         // 4. ウィンドウカード配置（実サイズに比例した共通縮尺で、元の位置に近いほうへ散らす）
@@ -297,14 +294,9 @@ public static class OverviewLayoutCalculator
         if (renderedWindows.Count > 0)
         {
             var n = renderedWindows.Count;
-            var wGap = Math.Clamp(S(n <= 2 ? 22 : (n <= 6 ? 18 : 14), scale), 6, Math.Max(6, stageRect.Width / 24));
-            var hGap = Math.Clamp(S(n <= 4 ? 18 : 14, scale), 6, Math.Max(6, gridAvailH / 18));
-            var thumbPadX = Math.Max(4, S(8, scale));
-            var thumbPadTop = Math.Max(3, S(6, scale));
-            var thumbPadBot = Math.Max(4, S(8, scale));
-            var cardHeaderH = Math.Clamp(S(30, scale), 22, Math.Max(22, Math.Min(S(44, scale), Math.Max(22, gridAvailH / 5))));
-            var chromeW = thumbPadX * 2;
-            var chromeH = cardHeaderH + thumbPadTop + thumbPadBot;
+            var wGap = Math.Clamp(S(n <= 2 ? 40 : (n <= 6 ? 34 : 26), scale), 8, Math.Max(8, stageRect.Width / 20));
+            var hGap = Math.Clamp(S(n <= 4 ? 18 : 12, scale), 4, Math.Max(4, gridAvailH / 24));
+            var captionH = Math.Clamp(S(36, scale), 22, Math.Max(22, gridAvailH / 6));
 
             // 各ウィンドウの実サイズ・最大化／全画面状態から論理サイズを算出
             var baseW = new double[n];
@@ -316,51 +308,41 @@ public static class OverviewLayoutCalculator
             // 小窓は見やすさのため論理サイズを引き上げてあるので、縮尺とは別に実寸で頭打ちにする
             var maxW = renderedWindows.Select(win => win.Width > 0 && !win.IsMinimized ? win.Width : double.MaxValue).ToArray();
             var maxH = renderedWindows.Select(win => win.Height > 0 && !win.IsMinimized ? win.Height : double.MaxValue).ToArray();
-            var minWinCardW = Math.Min(S(150, scale), Math.Max(chromeW + 24, stageRect.Width / 7));
-            var minWinCardH = Math.Min(S(110, scale), Math.Max(chromeH + 24, gridAvailH / 5));
+            var minWinCardW = Math.Min(S(150, scale), Math.Max(24, stageRect.Width / 7));
+            var minWinCardH = Math.Min(S(110, scale), Math.Max(captionH + 24, gridAvailH / 5));
             var items = renderedWindows
                 .Select(win => OverviewScatter.Describe(win.ScreenRect ?? wa, wa))
                 .ToList();
             var cards = OverviewScatter.Arrange(
                     items,
                     (i, k) => (
-                        Math.Max(minWinCardW, (int)Math.Min(Math.Round(baseW[i] * k), maxW[i]) + chromeW),
-                        Math.Max(minWinCardH, (int)Math.Min(Math.Round(baseH[i] * k), maxH[i]) + chromeH)),
+                        Math.Max(minWinCardW, (int)Math.Min(Math.Round(baseW[i] * k), maxW[i])),
+                        Math.Max(minWinCardH, (int)Math.Min(Math.Round(baseH[i] * k), maxH[i]) + captionH)),
                     stageRect.Width, gridAvailH, wGap, hGap, maxScale: 1.0)
                 ?? EvenGrid(n, stageRect.Width, gridAvailH, wGap, hGap);
-
-            var minCardLeft = cards.Min(c => c.X) + stageRect.X;
-
-            // ステージ見出しを配置されたカード群の左端に揃えつつ、単一小窓でも見出し文字が途切れないよう右端まで幅を確保する
-            if (stageHeaderRect is { } sh)
-            {
-                stageHeaderRect = new LayoutRect(minCardLeft, sh.Y, Math.Max(0, stageRect.Right - minCardLeft), sh.Height);
-            }
 
             for (var i = 0; i < n; i++)
             {
                 var (cx, cy, wcW, wcH) = (stageRect.X + cards[i].X, curTop + cards[i].Y, cards[i].Width, cards[i].Height);
-                var cardPadX = Math.Min(thumbPadX, Math.Max(2, wcW / 12));
-                var effHeaderH = wcH >= 64
-                    ? Math.Min(cardHeaderH, Math.Max(16, wcH / 4))
-                    : Math.Min(cardHeaderH, Math.Max(14, wcH / 3));
-                var remH = Math.Max(0, wcH - effHeaderH);
-                var cardPadTop = Math.Min(thumbPadTop, Math.Max(1, remH / 10));
-                var cardPadBot = Math.Min(thumbPadBot, Math.Max(2, remH / 8));
-                var pillH = Math.Min(S(24, scale), Math.Max(14, effHeaderH - 6));
-                var pillGap = Math.Max(4, S(5, scale));
-
                 var cardRect = new LayoutRect(cx, cy, wcW, wcH);
-                var cardHeaderRect = new LayoutRect(cx, cy, wcW, effHeaderH);
+                var effCaptionH = Math.Min(captionH, Math.Max(14, wcH / 3));
+                var captionRect = new LayoutRect(cx, cy + wcH - effCaptionH, wcW, effCaptionH);
 
-                var innerW = Math.Max(0, wcW - cardPadX * 2);
+                // 小さすぎる窓は枠のほうが大きいので、窓の形のまま題名のすぐ上に置く
+                var room = new LayoutRect(cx, cy, wcW, Math.Max(1, wcH - effCaptionH));
+                var win = renderedWindows[i];
+                var thumbRect = FitThumbnailRect(room, win.Width, win.Height);
+                thumbRect = thumbRect with { Y = room.Bottom - thumbRect.Height };
+
+                var pillH = Math.Min(S(24, scale), Math.Max(14, effCaptionH - 6));
+                var pillGap = Math.Max(4, S(5, scale));
                 var pillCount = (hasPrevSpace ? 1 : 0) + (hasNextSpace ? 1 : 0);
-                var minTitleW = Math.Min(S(48, scale), innerW / 2);
-                var availForPills = Math.Max(0, innerW - minTitleW);
+                var minTitleW = Math.Min(S(48, scale), wcW / 2);
+                var availForPills = Math.Max(0, wcW - minTitleW);
                 var minPillW = Math.Max(16, S(18, scale));
 
-                var btnRightX = cx + wcW - cardPadX;
-                var btnY = cy + Math.Max(0, (effHeaderH - pillH) / 2);
+                var btnRightX = cardRect.Right;
+                var btnY = captionRect.Bottom - pillH - Math.Max(0, (effCaptionH - pillH) / 4);
                 LayoutRect? moveRightRect = null;
                 LayoutRect? moveLeftRect = null;
                 if (pillCount > 0 && availForPills >= pillCount * (minPillW + pillGap))
@@ -378,27 +360,17 @@ public static class OverviewLayoutCalculator
                         btnRightX = moveLeftRect.Value.X - pillGap;
                     }
                 }
+                // 題名は窓に近づけすぎず、帯の下寄りに置く
+                var titleH = Math.Min(effCaptionH, Math.Max(16, S(26, scale)));
+                var titleRect = new LayoutRect(cx, captionRect.Bottom - titleH, Math.Max(0, btnRightX - cx), titleH);
 
-                var titleRect = new LayoutRect(
-                    cx + cardPadX,
-                    cy,
-                    Math.Max(0, btnRightX - (cx + cardPadX)),
-                    effHeaderH);
-
-                var thumbRect = new LayoutRect(
-                    cx + cardPadX,
-                    cy + effHeaderH + cardPadTop,
-                    Math.Max(1, wcW - cardPadX * 2),
-                    Math.Max(1, wcH - effHeaderH - cardPadTop - cardPadBot));
-
-                var win = renderedWindows[i];
                 windowLayouts.Add(new WindowCardLayout(
                     win.Hwnd,
                     win.Title,
                     win.ProcessName,
                     cardRect,
-                    cardHeaderRect,
                     thumbRect,
+                    captionRect,
                     titleRect,
                     moveLeftRect,
                     moveRightRect,
@@ -429,7 +401,6 @@ public static class OverviewLayoutCalculator
             addSpaceRect,
             stageRect,
             warningRect,
-            stageHeaderRect,
             overflowBannerRect,
             overflowCount,
             windowLayouts,

@@ -7,6 +7,12 @@ internal static class GdiPlusHelper
     public const int SfFlagLineLimit = 0x00002000;
     public const int TrimEllipsisChar = 3;
 
+    /// <summary>ClearType（設定画面と同じ）。色のにじみを混ぜる下地が要るので、不透明な面だけで使う。</summary>
+    public const int TextOnOpaque = 5;
+
+    /// <summary>文字の形を画素にそろえる白黒の滑らかさ。背後が透ける面で使う。</summary>
+    public const int TextOnTransparent = 3;
+
     public static bool AddRoundedRect(nint path, float x, float y, float w, float h, float r)
     {
         if (w <= 0f || h <= 0f) return false;
@@ -57,42 +63,6 @@ internal static class GdiPlusHelper
     public static void DrawRoundedBox(
         nint graphics, LayoutRect r, float radius, uint fillArgb, uint borderArgb = 0, float borderWidth = 1f) =>
         DrawRoundedBox(graphics, r.X, r.Y, r.Width, r.Height, radius, fillArgb, borderArgb, borderWidth);
-
-    public static unsafe void DrawRoundedBoxDashed(
-        nint graphics, float x, float y, float w, float h, float radius,
-        uint fillArgb, uint borderArgb, float borderWidth = 1.5f)
-    {
-        if (w <= 0f || h <= 0f) return;
-        nint path = 0, brush = 0, pen = 0;
-        try
-        {
-            NativeMethods.GdipCreatePath(0, out path);
-            if (path == 0 || !AddRoundedRect(path, x, y, w, h, radius)) return;
-            if (fillArgb != 0)
-            {
-                NativeMethods.GdipCreateSolidFill(fillArgb, out brush);
-                if (brush != 0) NativeMethods.GdipFillPath(graphics, brush, path);
-            }
-            if (borderArgb != 0)
-            {
-                NativeMethods.GdipCreatePen1(borderArgb, borderWidth, 2, out pen);
-                if (pen != 0)
-                {
-                    float* pattern = stackalloc float[2];
-                    pattern[0] = 4.0f;
-                    pattern[1] = 3.0f;
-                    NativeMethods.GdipSetPenDashArray(pen, pattern, 2);
-                    NativeMethods.GdipDrawPath(graphics, pen, path);
-                }
-            }
-        }
-        finally
-        {
-            if (pen != 0) NativeMethods.GdipDeletePen(pen);
-            if (brush != 0) NativeMethods.GdipDeleteBrush(brush);
-            if (path != 0) NativeMethods.GdipDeletePath(path);
-        }
-    }
 
     /// <summary>Python v1.4.1 と完全同一の 32 単位比率によるマット 3 本ウェーブミニアイコン描画。</summary>
     public static void DrawMiniWaveIcon(nint graphics, float x, float y, float size, ThemeSpec theme)
@@ -172,6 +142,57 @@ internal static class GdiPlusHelper
             if (fmt != 0) NativeMethods.GdipDeleteStringFormat(fmt);
             if (font != 0) NativeMethods.GdipDeleteFont(font);
         }
+    }
+
+    /// <summary>1 行で描いたときの幅（<see cref="DrawText"/> が左右に取る余白を含む）。</summary>
+    public static int MeasureText(nint graphics, nint family, string text, float sizePx, bool bold = false)
+    {
+        if (string.IsNullOrEmpty(text) || family == 0) return 0;
+        nint font = 0, fmt = 0;
+        try
+        {
+            NativeMethods.GdipCreateFont(family, sizePx, bold ? 1 : 0, 2, out font);
+            NativeMethods.GdipCreateStringFormat(0, 0, out fmt);
+            if (font == 0 || fmt == 0) return 0;
+            NativeMethods.GdipSetStringFormatFlags(fmt, SfFlagNoWrap);
+            var room = new NativeMethods.RectF(0, 0, 100000, 1000);
+            return NativeMethods.GdipMeasureString(graphics, text, -1, font, ref room, fmt, out var box, out _, out _) == 0
+                ? (int)Math.Ceiling(box.Width)
+                : 0;
+        }
+        finally
+        {
+            if (fmt != 0) NativeMethods.GdipDeleteStringFormat(fmt);
+            if (font != 0) NativeMethods.GdipDeleteFont(font);
+        }
+    }
+
+    /// <summary>壁紙の上に直接置く文字。明るい壁紙でも読めるよう、すぐ下に暗い影を敷く。</summary>
+    public static void DrawFloatingText(
+        nint graphics, nint family, string text, LayoutRect rect, float sizePx, uint argb, bool bold = false, int align = 1)
+    {
+        var drop = Math.Max(1, (int)Math.Round(sizePx / 14));
+        DrawText(graphics, family, text, new LayoutRect(rect.X, rect.Y + drop, rect.Width, rect.Height), sizePx, 0x90000000, bold, align);
+        DrawText(graphics, family, text, rect, sizePx, argb, bold, align);
+    }
+
+    /// <summary>面の外側に、少し離して描く輪郭。</summary>
+    public static void DrawRing(nint graphics, LayoutRect around, float radius, float gap, float thickness, uint argb)
+    {
+        var o = gap + thickness / 2;
+        DrawRoundedBox(graphics, around.X - o, around.Y - o, around.Width + o * 2, around.Height + o * 2, radius + o, 0, argb, thickness);
+    }
+
+    public static void DrawCross(nint graphics, float cx, float cy, float half, uint argb, float width)
+    {
+        DrawLine(graphics, cx - half, cy - half, cx + half, cy + half, argb, width);
+        DrawLine(graphics, cx - half, cy + half, cx + half, cy - half, argb, width);
+    }
+
+    public static void DrawPlus(nint graphics, float cx, float cy, float half, uint argb, float width)
+    {
+        DrawLine(graphics, cx - half, cy, cx + half, cy, argb, width);
+        DrawLine(graphics, cx, cy - half, cx, cy + half, argb, width);
     }
 
     public static bool DrawRoundedDibThumbnail(

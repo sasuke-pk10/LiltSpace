@@ -22,8 +22,7 @@ public sealed record ThemeSpec(
     uint TextSecondaryArgb,
     uint HudBgArgb,
     uint HudBorderArgb,
-    uint HudInactiveDotArgb,
-    uint OverviewVeilArgb,
+    uint HudInactiveBarArgb,
     uint OverviewBarBgArgb,
     uint OverviewBarBorderArgb);
 
@@ -44,16 +43,19 @@ public static class ThemeCatalog
     public const uint MenuBorderArgb = 0xFF444444;
     public const uint HairlineArgb = 0xFF383838;
     public const uint HoverWashArgb = 0x14FFFFFF;
-    public const uint HudSurfaceArgb = 0xF52A2A2A;
-    public const uint HudBorderArgb = 0xFF484848;
-    public const uint HudInactiveDotArgb = 0x38FFFFFF;
+    public const uint HudSurfaceArgb = 0xE61B1F26;
+    public const uint HudBorderArgb = 0x2EFFFFFF;
+    public const uint HudInactiveBarArgb = 0x4DFFFFFF;
     public const uint DangerHoverArgb = 0x2AE85858;
     public const uint DangerArgb = 0xFFF28686;
     public const uint DangerFillArgb = 0xFFB84C4C;
     public const uint TextPrimaryArgb = 0xFFF3F3F3;
     public const uint TextSecondaryArgb = 0xFFA6A6AA;
-    public const uint OverviewVeilArgb = 0x80121212;
-    public const uint OverviewBarBgArgb = 0xEC242424;
+    public const uint OverviewVeilArgb = 0x6B0C1018;
+    public const uint OverviewBarBgArgb = 0x4D0C1018;
+    public const uint OverviewBarBorderArgb = 0x14FFFFFF;
+    public const uint OverviewLabelArgb = 0xFFE3E6EA;
+    public const uint OverviewPanelArgb = 0xB8161A20;
     public const uint CaptionColorRef = 0x00202020; // COLORREF (0x00BBGGRR)
     public const uint BorderColorRef = 0x003D3D3D;
 
@@ -103,10 +105,9 @@ public static class ThemeCatalog
             TextSecondaryArgb,
             HudSurfaceArgb,
             HudBorderArgb,
-            HudInactiveDotArgb,
-            OverviewVeilArgb,
+            HudInactiveBarArgb,
             OverviewBarBgArgb,
-            HairlineArgb);
+            OverviewBarBorderArgb);
     }
 
     private static readonly Dictionary<string, ThemeSpec> Themes = new(StringComparer.OrdinalIgnoreCase)
@@ -154,6 +155,17 @@ public static class ThemeCatalog
     public static ThemeSpec Get(string? id = null) => Themes[Normalize(id)];
 
     public static IReadOnlyList<ThemeSpec> All() => Order.Select(k => Themes[k]).ToList();
+
+    /// <summary>
+    /// ロゴの 3 本の棒の色を、左・中央・右の順に繰り返す。暗い面の上で沈む色は、見分けられる明るさまで白を混ぜる。
+    /// </summary>
+    public static uint LogoBarArgb(ThemeSpec theme, int index)
+    {
+        var c = (index % 3) switch { 0 => theme.IconLeft.Top, 1 => theme.IconCenter.Top, _ => theme.IconRight.Top };
+        const double darkest = 120;
+        var luma = 0.2126 * c.R + 0.7152 * c.G + 0.0722 * c.B;
+        return luma >= darkest ? RgbToArgb(c) : MixArgb(RgbToArgb(c), 0xFFFFFFFFu, (darkest - luma) / (255 - luma));
+    }
 
     public static uint RgbToArgb(Rgb c, byte alpha = 255) =>
         ((uint)alpha << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;

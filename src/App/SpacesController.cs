@@ -2773,8 +2773,7 @@ public sealed class SpacesController
                 HasRightMonitor: i < ordered.Count - 1,
                 MonitorNumber: i + 1,
                 TotalMonitors: ordered.Count,
-                WarningMessage: _overviewWarningMessage,
-                OverviewShortcut: _settings.Hotkeys.TryGetValue(HotkeyAction.ToggleMissionControl, out var ovHk) ? ovHk.DisplayText : "Ctrl+Alt+↑"));
+                WarningMessage: _overviewWarningMessage));
         }
         return result;
     }

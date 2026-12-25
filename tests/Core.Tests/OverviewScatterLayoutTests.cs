@@ -187,7 +187,7 @@ public sealed class OverviewScatterLayoutTests
     {
         static double UsedShare(OverviewLayout layout) =>
             layout.WindowCards.Sum(c => (double)c.CardRect.Width * c.CardRect.Height) /
-            (layout.StageRect.Width * (double)(layout.StageRect.Bottom - layout.StageHeaderRect!.Value.Bottom));
+            (layout.StageRect.Width * (double)layout.StageRect.Height);
 
         Assert.True(UsedShare(Compute([Full, Full, Full, Full])) >= 0.6);
         Assert.True(UsedShare(Compute([Full, At(508, 484, 1230, 520), At(508, 122, 962, 742)])) >= 0.65);
@@ -227,7 +227,7 @@ public sealed class OverviewScatterLayoutTests
     private static void AssertSeparateAndInsideStage(OverviewLayout layout, string name)
     {
         var cards = layout.WindowCards.Select(c => c.CardRect).ToList();
-        var top = layout.StageHeaderRect?.Bottom ?? layout.StageRect.Y;
+        var top = layout.StageRect.Y;
         for (var i = 0; i < cards.Count; i++)
         {
             var a = cards[i];
