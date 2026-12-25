@@ -1361,6 +1361,14 @@ public sealed partial class SpacesControllerTests
             var targetCard = afterMove.Spaces.First(s => s.SpaceId == newSpaceCard.SpaceId);
             Assert.Equal(w2.Handle, targetCard.FrontWindowHwnd);
             Assert.Contains(targetCard.WindowRects!, r => r.Hwnd == w2.Handle);
+
+            // 3. カードの間で離した新規スペース: 指定した位置に入り、表示中のスペースは変わらない
+            var shownId = afterMove.Spaces.Single(s => s.IsActive).SpaceId;
+            Assert.True(ctrl.OnOverviewMoveWindowToNewSpace(w1.Handle, "M1", 0));
+            var afterInsert = platform.LastOverviewStates!.First(s => s.Monitor.Id == "M1");
+            Assert.Equal(3, afterInsert.Spaces.Count);
+            Assert.Equal(w1.Handle, afterInsert.Spaces[0].FrontWindowHwnd);
+            Assert.Equal(shownId, afterInsert.Spaces.Single(s => s.IsActive).SpaceId);
         }
         finally
         {

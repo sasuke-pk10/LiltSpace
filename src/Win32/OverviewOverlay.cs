@@ -13,7 +13,7 @@ public sealed class OverviewCallbacks
     public Action<string, int, int>? OnReorderSpace { get; set; }
     public Action<long>? OnFocusWindow { get; set; }
     public Func<long, string, int, bool>? OnMoveWindowToSpace { get; set; }
-    public Func<long, string, bool>? OnMoveWindowToNewSpace { get; set; }
+    public Func<long, string, int?, bool>? OnMoveWindowToNewSpace { get; set; }
     public Action<long, int>? OnMoveWindowToAdjacentMonitor { get; set; }
     public Action<string, int>? OnNavigateSpace { get; set; }
     public Action? OnRequestClose { get; set; }
@@ -430,10 +430,23 @@ internal sealed class FloatingDragGhost : IDisposable
         }
     }
 
-    private (int X, int Y, int W, int H) ComputeBody()
+    /// <summary>ドラッグ中のウィンドウの絵の中心（スクリーン座標）。大きさが変わる途中でも、落ち着いた先の位置を返す。</summary>
+    public int? WindowCenterX
     {
-        var w = Math.Max(56, (int)Math.Round(_fullW * _curScale));
-        var h = Math.Max(40, (int)Math.Round(_fullH * _curScale));
+        get
+        {
+            if (!_visible || _isSpaceMode || _flight is not null) return null;
+            var (x, _, w, _) = ComputeBody(_targetScale);
+            return x + w / 2;
+        }
+    }
+
+    private (int X, int Y, int W, int H) ComputeBody() => ComputeBody(_curScale);
+
+    private (int X, int Y, int W, int H) ComputeBody(double scale)
+    {
+        var w = Math.Max(56, (int)Math.Round(_fullW * scale));
+        var h = Math.Max(40, (int)Math.Round(_fullH * scale));
         var rawX = _cursorX - (int)Math.Round(w * _anchorFracX);
         var rawY = _cursorY - (int)Math.Round(h * _anchorFracY);
         if (_virtualBounds.Width > w && _virtualBounds.Height > h)
@@ -894,6 +907,8 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         _hover = new HitTarget("background", 0);
         _visibleCloseSpaceId = 0;
         var shownLayout = prevLayout is null ? null : SpaceAppearAnimation.Displaced(prevLayout, _slideCurrent, _addSlideCurrent);
+        var shownDx = _draggingSpace || _returningSpaceId != 0 || slideDirection != 0 ? null : new Dictionary<int, double>(_slideCurrent);
+        var shownAddDx = _addSlideCurrent;
         ClearSpaceSlideState();
         if (_appear is not null && _appear.TargetsSameLayout(_layout))
         {
@@ -905,6 +920,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 SpaceAppearAnimation.TryLand(prevState, shownLayout, state, _layout, _landingSpaceId)
                 ?? SpaceAppearAnimation.TryStart(prevState, shownLayout, state, _layout));
         }
+        if (_appear is null && shownDx is not null && prevLayout is not null) SettleSpaceSlide(prevLayout, shownDx, shownAddDx);
 
         // 開いたときの画面は切替前のスペースなので、閉じる直前に切替先の画面へ撮り直すまでクロスフェードに使わない
         if (activeSpaceChanged)
@@ -1143,6 +1159,9 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
     }
 
+    /// <summary>候補地を空けている差し込み先（-1 はなし）。</summary>
+    public int IncomingSpaceSlot => _incomingSpaceSlot;
+
     public void SetIncomingSpaceSlot(int slot)
     {
         if (_incomingSpaceSlot == slot) return;
@@ -1257,6 +1276,24 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         _returningSpaceId = 0;
     }
 
+    /// <summary>カードの並びが変わらない更新では、よけていたカードを飛ばさず、いまの位置から元の位置へ戻す。</summary>
+    private void SettleSpaceSlide(OverviewLayout previous, Dictionary<int, double> cardDx, double addDx)
+    {
+        if (_layout is null || (addDx == 0 && cardDx.Values.All(dx => dx == 0))) return;
+        if (!previous.SpaceCards.Select(c => (c.SpaceId, c.Rect)).SequenceEqual(_layout.SpaceCards.Select(c => (c.SpaceId, c.Rect)))) return;
+        foreach (var (id, dx) in cardDx) _slideCurrent[id] = dx;
+        _addSlideCurrent = addDx;
+        StartSpaceSlideTimer();
+    }
+
+    private void StartSpaceSlideTimer()
+    {
+        if (_slideTimerRunning) return;
+        _lastSlideTick = Stopwatch.GetTimestamp();
+        _slideTimerRunning = true;
+        _scheduler.SetInterval(_slideTimerName, SlideTickMs, OnSpaceSlideTick);
+    }
+
     private void UpdateSpaceSlideTargets()
     {
         if (_layout is null) return;
@@ -1303,12 +1340,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         }
         _addSlideTarget = addTarget;
         UnregisterMiniThumbnails();
-        if (!_slideTimerRunning)
-        {
-            _lastSlideTick = Stopwatch.GetTimestamp();
-            _slideTimerRunning = true;
-            _scheduler.SetInterval(_slideTimerName, SlideTickMs, OnSpaceSlideTick);
-        }
+        StartSpaceSlideTimer();
         Redraw();
     }
 
@@ -1394,7 +1426,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         UnregisterMiniThumbnails();
         if (!_visible || _hwnd == 0 || _layout is null || _state is null || _animating) return;
 
-        var suppressAll = _draggingSpace || _incomingSpaceSlot >= 0 || _returningSpaceId != 0 || _appear is not null;
+        var suppressAll = _draggingSpace || _incomingSpaceSlot >= 0 || _slideTimerRunning || _returningSpaceId != 0 || _appear is not null;
         if (suppressAll) return;
 
         var wa = _state.Monitor.WorkArea;
@@ -1875,15 +1907,18 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
                 GdiPlusHelper.DrawText(g, family, $"{_layout.HiddenRightCount}▶", nextR, 11.5f * s, theme.TextPrimaryArgb, bold: true, align: 1);
             }
 
-            // 破線ポケット（スペースドラッグ中 / 受け入れ中）
-            if (_spacePocketRect is { } pocket)
+            var winDragActive = _owner.IsAnyWindowDragging;
+
+            // 破線ポケット（スペースドラッグ中 / 受け入れ中）。ウィンドウの行き先が既存スペースや「+」の間は、隙間だけ残して隠す
+            var pocketRect = winDragActive && _externalDrop.Kind != "insert_space" ? null : _spacePocketRect;
+            var pocketIsNarrow = pocketRect is { } pr && _layout.SpaceCards.Count > 0 && pr.Width < _layout.SpaceCards[0].Rect.Width / 2;
+            if (pocketRect is { } pocket && !pocketIsNarrow)
             {
                 GdiPlusHelper.DrawRoundedBoxDashed(g, pocket.X, pocket.Y, pocket.Width, pocket.Height, 9f * s,
                     0x14FFFFFFu, theme.AccentArgb, Math.Max(1.4f, 1.8f * s));
             }
 
             // 3. スペースカード列
-            var winDragActive = _owner.IsAnyWindowDragging;
             var dragSrcMonitorId = _owner.ActiveWindowDragMonitorId;
             var isSameMonWinDrag = winDragActive && string.Equals(dragSrcMonitorId, _state.Monitor.Id, StringComparison.Ordinal);
 
@@ -1913,6 +1948,14 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             if (appearing is not null)
             {
                 DrawAppearingSpaceCard(g, family, appearing, appearT, theme, s, winDragActive, isSameMonWinDrag);
+            }
+
+            // カードがよけきれず隙間が狭いときは、カードに隠れないよう上から細い印を描く
+            if (pocketRect is { } mark && pocketIsNarrow)
+            {
+                var markW = Math.Max(4, (int)Math.Round(5 * s));
+                GdiPlusHelper.DrawRoundedBox(g, new LayoutRect(mark.CenterX - markW / 2, mark.Y, markW, mark.Height), markW / 2f,
+                    theme.AccentArgb, theme.AccentBrightArgb, 1f);
             }
 
             // 「+」追加ボタン（カードと同高・ドラッグ中は「新規」ラベル表示）
@@ -2240,9 +2283,13 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         {
             return $"ここで離すと、このモニターのスペース {activeSpaceNum} へ移動";
         }
+        if (_externalDrop.Kind == "insert_space")
+        {
+            return $"ここで離すと、新しいスペース {_externalDrop.SpaceIndex + 1} を作って移動";
+        }
         if (_draggingWindow)
         {
-            return "上のスペース・+・別モニターへドラッグして移動 · ここで離すとキャンセル";
+            return "上のスペースや別モニターへドラッグして移動 · カードの間で少し止めると新しいスペース · ここで離すとキャンセル";
         }
         if (_draggingSpace)
         {
@@ -2753,6 +2800,14 @@ public sealed class MultiMonitorOverview : IDisposable
     private bool _windowDragging;
     private string _windowDragSourceMonitorId = "";
 
+    // ウィンドウを上部バーで止めたとき、新しいスペースの候補地を開くまでの待ち
+    private const string TimerWindowDwell = "overview_window_dwell";
+    private const int WindowDwellMs = 300;
+    private const int WindowDwellSlopDip = 10;
+    private bool _dwelling;
+    private int _dwellX, _dwellY;
+    private int _dragX, _dragY;
+
     // 全モニターの開閉を画面更新に合わせて同じフレームで進める
     private bool _animActive;
     private bool _animClosing;
@@ -3112,79 +3167,123 @@ public sealed class MultiMonitorOverview : IDisposable
 
     internal void MoveWindowDrag(int screenX, int screenY)
     {
-        var overBar = false;
+        (_dragX, _dragY) = (screenX, screenY);
+        MoveWindowGhost();
+        double? dwellScale = null;
         foreach (var ov in _overlays.Values)
         {
-            if (!ov.IsVisible || ov.Layout is null || ov.State is null) continue;
-            if (!ov.TryGetScreenPoint(screenX, screenY, out var lx, out var ly))
-            {
-                ov.SetExternalWindowDrop(new WindowDropTarget("none"));
-                continue;
-            }
-            var isSameMon = string.Equals(ov.MonitorId, _windowDragSourceMonitorId, StringComparison.Ordinal);
-            var target = isSameMon
-                ? OverviewLayoutCalculator.HitTestDropTarget(ov.Layout, lx, ly, allowActive: false)
-                : OverviewLayoutCalculator.HitTestCrossMonitorWindowDrop(ov.Layout, lx, ly);
-            ov.SetExternalWindowDrop(target);
-            if (ov.IsScreenPointOverSpacesBar(screenX, screenY))
-            {
-                overBar = true;
-            }
+            var hit = HitTestWindowDrag(ov);
+            if (ov.IncomingSpaceSlot >= 0) ov.SetIncomingSpaceSlot(hit.InsertSlot);
+            else if (hit.InsertSlot >= 0) dwellScale = ov.Layout!.DpiScale;
+            ov.SetExternalWindowDrop(hit.Drop);
         }
-        _ghost.MoveWindow(screenX, screenY, overBar);
+        UpdateDwell(dwellScale);
+    }
+
+    private void MoveWindowGhost()
+    {
+        var overBar = _overlays.Values.Any(ov =>
+            ov.IsScreenPointOverSpacesBar(_dragX, _dragY) ||
+            (ov.IncomingSpaceSlot >= 0 && ov.Layout is { } layout && ov.TryGetScreenPoint(_dragX, _dragY, out _, out var ly) &&
+             OverviewLayoutCalculator.IsInSpaceDragBar(layout, ly)));
+        _ghost.MoveWindow(_dragX, _dragY, overBar);
+    }
+
+    private WindowDragHit HitTestWindowDrag(Win32MonitorOverviewOverlay ov)
+    {
+        if (!ov.IsVisible || ov.Layout is null || ov.State is null || !ov.TryGetScreenPoint(_dragX, _dragY, out var lx, out var ly))
+        {
+            return new WindowDragHit(new WindowDropTarget("none"), -1);
+        }
+        var centerX = _ghost.WindowCenterX is { } cx ? cx - ov.State.Monitor.WorkArea.Left : lx;
+        var isSameMon = string.Equals(ov.MonitorId, _windowDragSourceMonitorId, StringComparison.Ordinal);
+        return OverviewWindowDrop.HitTest(ov.Layout, lx, ly, centerX, isSameMon, ov.IncomingSpaceSlot);
+    }
+
+    /// <summary>候補地になる場所で止まっている時間を計る。動いている間は計り直し、通り過ぎただけでは開かない。</summary>
+    private void UpdateDwell(double? dpiScale)
+    {
+        if (dpiScale is not { } scale)
+        {
+            StopDwell();
+            return;
+        }
+        var slop = WindowDwellSlopDip * scale;
+        if (_dwelling && Math.Abs(_dragX - _dwellX) <= slop && Math.Abs(_dragY - _dwellY) <= slop) return;
+        _dwelling = true;
+        (_dwellX, _dwellY) = (_dragX, _dragY);
+        _scheduler.SetOnce(TimerWindowDwell, WindowDwellMs, OpenNewSpaceSlot);
+    }
+
+    private void StopDwell()
+    {
+        if (!_dwelling) return;
+        _dwelling = false;
+        _scheduler.Cancel(TimerWindowDwell);
+    }
+
+    private void OpenNewSpaceSlot()
+    {
+        _dwelling = false;
+        if (!_windowDragging) return;
+        foreach (var ov in _overlays.Values)
+        {
+            var hit = HitTestWindowDrag(ov);
+            if (hit.InsertSlot < 0) continue;
+            ov.SetIncomingSpaceSlot(hit.InsertSlot);
+            ov.SetExternalWindowDrop(HitTestWindowDrag(ov).Drop);
+        }
     }
 
     internal bool EndWindowDrag(int screenX, int screenY, long dragHwnd)
     {
+        (_dragX, _dragY) = (screenX, screenY);
+        MoveWindowGhost();
+        var dropOn = _overlays.Values.FirstOrDefault(ov => ov.IsVisible && ov.TryGetScreenPoint(screenX, screenY, out _, out _));
+        var target = dropOn is null ? new WindowDropTarget("none") : HitTestWindowDrag(dropOn).Drop;
         _windowDragging = false;
         ClearAllExternalHighlights();
 
-        foreach (var ov in _overlays.Values)
+        if (dropOn?.State is { } state && target.Kind != "none")
         {
-            if (!ov.IsVisible || ov.Layout is null || ov.State is null) continue;
-            if (!ov.TryGetScreenPoint(screenX, screenY, out var lx, out var ly)) continue;
-
-            var monitorId = ov.MonitorId;
-            var isSameMon = string.Equals(monitorId, _windowDragSourceMonitorId, StringComparison.Ordinal);
-            var target = isSameMon
-                ? OverviewLayoutCalculator.HitTestDropTarget(ov.Layout, lx, ly, allowActive: false)
-                : OverviewLayoutCalculator.HitTestCrossMonitorWindowDrop(ov.Layout, lx, ly);
-
-            if (target.Kind == "add_space")
+            var monitorId = dropOn.MonitorId;
+            if (target.Kind is "add_space" or "insert_space")
             {
-                var existing = ov.State.Spaces.Select(sp => sp.SpaceId).ToHashSet();
-                var moved = Callbacks.OnMoveWindowToNewSpace?.Invoke(dragHwnd, monitorId) ?? false;
-                FlyGhostIntoSpace(moved, monitorId, card => !existing.Contains(card.SpaceId));
+                var existing = state.Spaces.Select(sp => sp.SpaceId).ToHashSet();
+                int? at = target.Kind == "insert_space" ? target.SpaceIndex : null;
+                var moved = Callbacks.OnMoveWindowToNewSpace?.Invoke(dragHwnd, monitorId, at) ?? false;
+                FlyGhostIntoSpace(moved, monitorId, spaceId => !existing.Contains(spaceId));
                 return moved;
             }
-            if (target.Kind == "space" && target.SpaceId > 0)
+            if (target.SpaceId > 0)
             {
                 var moved = Callbacks.OnMoveWindowToSpace?.Invoke(dragHwnd, monitorId, target.SpaceId) ?? false;
-                FlyGhostIntoSpace(moved, monitorId, card => card.SpaceId == target.SpaceId);
+                FlyGhostIntoSpace(moved, monitorId, spaceId => spaceId == target.SpaceId);
                 return moved;
             }
-            break;
         }
         _ghost.End();
         return false;
     }
 
     /// <summary>移動を終えた後のレイアウトから移動先カードのプレビューを探し、ゴーストをそこへ吸い込ませる。</summary>
-    private void FlyGhostIntoSpace(bool moved, string monitorId, Func<SpaceCardLayout, bool> isTarget)
+    private void FlyGhostIntoSpace(bool moved, string monitorId, Func<int, bool> isTarget)
     {
-        if (!moved || !_overlays.TryGetValue(monitorId, out var ov) || !ov.IsVisible || ov.Layout is null || ov.State is null)
+        if (!moved || !_overlays.TryGetValue(monitorId, out var ov) || !ov.IsVisible || ov.Layout is null || ov.State is null ||
+            ov.State.Spaces.FirstOrDefault(sp => isTarget(sp.SpaceId)) is not { } space)
         {
             _ghost.End();
             return;
         }
-        var card = ov.Layout.SpaceCards.FirstOrDefault(isTarget);
-        if (card is null)
+        // 隠れたページへ入ったときは、そのページへ送るボタンに吸い込ませる
+        var place = ov.Layout.SpaceCards.FirstOrDefault(c => c.SpaceId == space.SpaceId)?.PreviewRect
+                    ?? (space.Index < ov.Layout.FirstVisibleSpaceIndex ? ov.Layout.PrevPageRect : ov.Layout.NextPageRect);
+        if (place is not { } p)
         {
             _ghost.End();
             return;
         }
         var wa = ov.State.Monitor.WorkArea;
-        var p = card.PreviewRect;
         _ghost.FlyTo(new PixelRect(wa.Left + p.X, wa.Top + p.Y, wa.Left + p.Right, wa.Top + p.Bottom));
     }
 
@@ -3322,6 +3421,7 @@ public sealed class MultiMonitorOverview : IDisposable
 
     private void ClearAllExternalHighlights()
     {
+        StopDwell();
         foreach (var ov in _overlays.Values)
         {
             ov.SetExternalWindowDrop(new WindowDropTarget("none"));

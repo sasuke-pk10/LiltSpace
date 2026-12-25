@@ -37,6 +37,7 @@
     <Compile Include="../../src/Win32/OverviewLayout.cs" Link="Win32/OverviewLayout.cs" />
     <Compile Include="../../src/Win32/OverviewScatter.cs" Link="Win32/OverviewScatter.cs" />
     <Compile Include="../../src/Win32/OverviewAnimations.cs" Link="Win32/OverviewAnimations.cs" />
+    <Compile Include="../../src/Win32/OverviewWindowDrop.cs" Link="Win32/OverviewWindowDrop.cs" />
     <Compile Include="../../src/Win32/TrayFlyoutMenu.cs" Link="Win32/TrayFlyoutMenu.cs" />
     <Compile Include="../../src/Win32/SettingsWindow.cs" Link="Win32/SettingsWindow.cs" />
     <Compile Include="../../src/App/AppPaths.cs" Link="App/AppPaths.cs" />
