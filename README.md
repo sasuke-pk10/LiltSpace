@@ -45,7 +45,7 @@ Per-User MSI インストーラ（管理者権限・UAC 不要）または単一
 
 ### 方法 A：MSI インストーラで導入する（おすすめ）
 
-1. [GitHub Releases](https://github.com/sasuke-pk10/LiltSpace/releases) から `LiltSpace-v1.1.0-win-x64.msi` をダウンロードします。
+1. [GitHub Releases](https://github.com/sasuke-pk10/LiltSpace/releases) から `LiltSpace-v1.2.0-win-x64.msi` をダウンロードします。
 2. `.msi` をダブルクリックしてインストールします（管理者権限・UAC 不要）。
 
 以下が自動でセットアップされ、インストール完了後に設定画面が開きます：
@@ -125,10 +125,10 @@ dotnet test tests/Core.Tests/Core.Tests.csproj -c Release
 dotnet publish src/App/App.csproj -c Release -r win-x64 -o dist
 
 # WiX v5 Per-User MSI のビルド（Windows 上で実行）
-dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=1.1.0 -p:PublishDir=../../dist
+dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=1.2.0 -p:PublishDir=../../dist
 
 # Microsoft Store / サイドロード向け MSIX パッケージのビルド（Windows 上で実行）
-pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v1.1.0-win-x64.msix -Version 1.1.0 -TestSign
+pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v1.2.0-win-x64.msix -Version 1.2.0 -TestSign
 ```
 
 実機チェック項目は [docs/manual-test.md](docs/manual-test.md)、Microsoft Store 提出手順は [docs/microsoft-store-submission.md](docs/microsoft-store-submission.md) を参照してください。
