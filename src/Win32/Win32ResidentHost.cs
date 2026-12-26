@@ -23,6 +23,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     private const int CmdSettings = 1005;
     private const int CmdApplyUpdate = 1006;
     private const int CmdCheckUpdates = 1007;
+    private const int CmdTutorial = 1008;
     private const int CmdQuit = 1009;
 
     private const int TaskbarClickMaxMovePx = 8;
@@ -123,6 +124,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     private readonly MultiMonitorOverview _overview;
     private readonly Win32TrayFlyoutMenu _flyout;
     private readonly Win32SettingsWindow _settingsWindow;
+    private TutorialCard? _tutorial;
     private long _lastTrayMenuTicks;
 
     private string _themeId = ThemeCatalog.DefaultThemeId;
@@ -175,6 +177,8 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public Action? OnOpenOverview { get; set; }
     public Action? OnOverviewHidden { get; set; }
     public Action? OnOpenSettings { get; set; }
+    public Action? OnOpenTutorial { get; set; }
+    public Action<TutorialCommand>? OnTutorialCommand { get; set; }
     public Action? OnAddSpace { get; set; }
     public Action? OnRemoveSpace { get; set; }
     public Action? OnRestoreAll { get; set; }
@@ -1000,7 +1004,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         {
             var mon = _monitors.FromWindow(hwnd);
             var cropWa = mon?.WorkArea ?? new PixelRect(0, 0, 1920, 1080);
-            _snapshotCache.CaptureWindowThumbnail(hwnd, rect, sdc, cropWa, fallbackIsScreenDc: true);
+            Slow.Begin(); try { _snapshotCache.CaptureWindowThumbnail(hwnd, rect, sdc, cropWa, fallbackIsScreenDc: true); } finally { Slow.End(); }
         }
         finally
         {
@@ -1054,6 +1058,19 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         _windowControl.LockForeground(false);
     }
 
+    public bool ShowTutorial(TutorialView view, MonitorInfo monitor)
+    {
+        // ほとんどの人が一度しか見ないので、使うときに作る
+        _tutorial ??= new TutorialCard(
+            this,
+            command => PostUiAction(() => OnTutorialCommand?.Invoke(command)),
+            () => _slide.IsActive || _swipeStage?.IsActive == true || _overview.IsAnimating || _overview.IsInteracting,
+            _themeId);
+        return _tutorial.Show(view, monitor);
+    }
+
+    public void HideTutorial() => _tutorial?.Hide();
+
     public void OpenSettingsWindow(AppSettings settings, bool startupEnabled)
     {
         var mon = _monitors.FromCursor() ?? _monitors.GetAll().FirstOrDefault();
@@ -1084,6 +1101,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         _overview.SetTheme(_themeId);
         _flyout.SetTheme(_themeId);
         _settingsWindow.SetTheme(_themeId);
+        _tutorial?.SetTheme(_themeId);
         AddOrUpdateTrayIcon(add: false);
     }
 
@@ -1204,6 +1222,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             new("separator"),
             new("action", CmdRestoreAll, "すべてのウィンドウを戻す"),
             new("action", CmdSettings, "設定..."),
+            new("action", CmdTutorial, "使い方を見る"),
             new("separator"),
         };
 
@@ -1264,6 +1283,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_SEPARATOR, 0, null);
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdRestoreAll, "すべてのウィンドウを戻す");
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdSettings, "設定...");
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdTutorial, "使い方を見る");
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_SEPARATOR, 0, null);
             var (apply, check) = UpdateUiText.TrayItems(_updateState);
             if (apply is not null)
@@ -1299,6 +1319,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         {
             case CmdOverview: OnOpenOverview?.Invoke(); break;
             case CmdSettings: OnOpenSettings?.Invoke(); break;
+            case CmdTutorial: OnOpenTutorial?.Invoke(); break;
             case CmdAddSpace: OnAddSpace?.Invoke(); break;
             case CmdRemoveSpace: OnRemoveSpace?.Invoke(); break;
             case CmdRestoreAll: OnRestoreAll?.Invoke(); break;
@@ -1619,6 +1640,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
         try { CleanupWindowResources(); } catch { }
         try { _settingsWindow.Dispose(); } catch { }
+        try { _tutorial?.Dispose(); } catch { }
         try { _flyout.Dispose(); } catch { }
         try { _overview.Dispose(); } catch { }
         try { _slide.Dispose(); } catch { }

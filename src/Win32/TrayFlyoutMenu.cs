@@ -224,7 +224,7 @@ public sealed class Win32TrayFlyoutMenu : IDisposable
         _hwnd = NativeMethods.CreateWindowExW(ex, _className, "LiltSpace Menu", NativeMethods.WS_POPUP, -10000, -10000, 260, 280, 0, 0, hinst, 0);
         if (_hwnd != 0)
         {
-            try { NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE); } catch { }
+            try { Slow.Exclude(_hwnd); } catch { }
         }
     }
 

@@ -124,7 +124,7 @@ internal sealed class FloatingDragGhost : IDisposable
         _hwnd = NativeMethods.CreateWindowExW(ex, _className, "LiltSpace DragGhost", NativeMethods.WS_POPUP, -10000, -10000, 120, 80, 0, 0, hinst, 0);
         if (_hwnd != 0)
         {
-            try { NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE); } catch { }
+            try { Slow.Exclude(_hwnd); } catch { }
         }
     }
 
@@ -799,7 +799,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         _hwnd = NativeMethods.CreateWindowExW(ex, _className, "LiltSpace Overview", NativeMethods.WS_POPUP, -10000, -10000, 320, 240, 0, 0, hinst, 0);
         if (_hwnd != 0)
         {
-            try { _excludedFromCapture = NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE); } catch { }
+            try { _excludedFromCapture = Slow.Exclude(_hwnd); } catch { }
         }
     }
 
@@ -950,9 +950,9 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
         if (sdc == 0) return;
         try
         {
-            _cache.StoreFromDc(activeSpace.SpaceId, _state.Monitor.Id, wa,
+            Slow.Begin(); try { _cache.StoreFromDc(activeSpace.SpaceId, _state.Monitor.Id, wa,
                 activeSpace.WindowHandles ?? _state.Windows.Select(w => w.Hwnd).ToList(),
-                sdc, wa.Left, wa.Top, storeFull: false);
+                sdc, wa.Left, wa.Top, storeFull: false); } finally { Slow.End(); }
         }
         finally
         {
@@ -1559,7 +1559,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
             _bgH = wa.Height;
 
             // 1. 開閉クロスフェード・スペースサムネ撮影用の実画面を _sharpBgDc に保持
-            NativeMethods.BitBlt(_sharpBgDc, 0, 0, wa.Width, wa.Height, sdc, wa.Left, wa.Top, NativeMethods.SRCCOPY);
+            Slow.Grab(() => NativeMethods.BitBlt(_sharpBgDc, 0, 0, wa.Width, wa.Height, sdc, wa.Left, wa.Top, NativeMethods.SRCCOPY));
 
             if (captureThumbnailsBeforeBlur)
             {
@@ -2565,6 +2565,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 
     private nint WndProcCore(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
+        FrontCard.StayBehind(msg, lParam);
         if (msg == NativeMethods.WM_ERASEBKGND) return 1;
         if (msg == NativeMethods.WM_PAINT)
         {
@@ -2700,6 +2701,7 @@ public sealed class MultiMonitorOverview : IDisposable
     public Action? OnAllHidden { get; set; }
     public bool IsVisible => _overlays.Values.Any(o => o.IsVisible);
     public bool IsInteracting => _overlays.Values.Any(o => o.IsInteracting);
+    public bool IsAnimating => _animActive || _clock.IsDeferringWork;
     internal int VisibleOverlayCount => _overlays.Values.Count(o => o.IsVisible);
     internal bool IsAnyWindowDragging => _windowDragging;
     internal string ActiveWindowDragMonitorId => _windowDragSourceMonitorId;

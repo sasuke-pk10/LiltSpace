@@ -1,0 +1,340 @@
+using LiltSpace.Core.Settings;
+using LiltSpace.Core.Spaces;
+using LiltSpace.Core.Tutorial;
+using LiltSpace.Win32;
+
+namespace LiltSpace.App;
+
+/// <summary>
+/// はじめての案内。実際のスペースを動かしながら覚えてもらうため、途中でどうやめても、足した練習用のスペースだけを片付ける。
+/// </summary>
+public sealed partial class SpacesController
+{
+    private const string TimerTutorialNext = "ctrl_tutorial_next";
+    private const int TutorialDoneMs = 1150;
+
+    private sealed class TutorialRun(string monitorId, bool firstRun)
+    {
+        public bool FirstRun { get; } = firstRun;
+
+        /// <summary>カードを出しているモニター。練習用のスペースができたら、そのモニターへ移る。</summary>
+        public string MonitorId { get; set; } = monitorId;
+        public TutorialFlow Flow { get; set; } = new();
+
+        /// <summary>案内とは関係なく使っているスペース。消してはいけない。</summary>
+        public HashSet<int> OwnSpaces { get; set; } = [];
+        public int PracticeId { get; set; }
+
+        /// <summary>練習用のスペースを足す前に見ていたスペース。モニターごと。</summary>
+        public Dictionary<string, int> ActiveBefore { get; } = new(StringComparer.Ordinal);
+        public int OriginId { get; set; }
+
+        /// <summary>「できました」と見せている手順。</summary>
+        public TutorialStep? Celebrating { get; set; }
+
+        /// <summary>モニター構成が落ち着くまで、スペースの増減を案内の操作とみなさない。</summary>
+        public bool Paused { get; set; }
+        public TutorialView? Shown { get; set; }
+    }
+
+    private TutorialRun? _tutorial;
+    private readonly HashSet<HotkeyAction> _unavailableHotkeys = [];
+
+    /// <summary>起動したときに最初に見せるもの。はじめて使う人には設定画面の代わりに案内を出す。</summary>
+    public void OpenInitialWindow(bool firstRun, bool background, bool settingsRequested)
+    {
+        // インストーラーとスタートメニューのショートカットは、いつも設定画面を求める引数付きで起動する
+        if (firstRun && !background) StartTutorial(firstRun: true);
+        else if (!background || settingsRequested) OpenSettings();
+    }
+
+    public void StartTutorial(bool firstRun = false)
+    {
+        if (_shuttingDown) return;
+        if (_tutorial is { Flow.Step: TutorialStep.Finished }) EndTutorial();
+        if (_tutorial is null)
+        {
+            if (ResolveTargetMonitor() is not { } monitor) return;
+            _tutorial = new TutorialRun(monitor.Id, firstRun) { Paused = _displaySettling };
+            NoteOwnSpaces(_tutorial);
+        }
+        ShowTutorialCard(force: true);
+        if (_tutorial is not null) return;
+
+        if (firstRun) OpenSettings();
+        else _platform.NotifyTray("LiltSpace", "使い方を表示できませんでした", warning: true);
+    }
+
+    public void OnTutorialCommand(TutorialCommand command)
+    {
+        if (_shuttingDown || _tutorial is not { } run) return;
+        switch (command)
+        {
+            case TutorialCommand.Start:
+                run.Flow.Begin();
+                AdvanceTutorial();
+                break;
+            case TutorialCommand.Demonstrate when run.Celebrating is null && !run.Paused:
+                Demonstrate(run);
+                break;
+            case TutorialCommand.Skip:
+                if (_platform.IsOverviewVisible) CloseOverview(animate: false);
+                var leavesPractice = LocateSpace(run.PracticeId)?.Space.IsActive == true;
+                EndTutorial();
+                var moved = ReturnToOrigin(run, quietly: run.FirstRun);
+                if (run.FirstRun) OpenSettings();
+                else if (leavesPractice && !moved && ChooseUsableFocus(run.MonitorId) is { } hwnd) _platform.TryActivateWindow(hwnd, restoreMinimized: false);
+                break;
+            case TutorialCommand.OpenSettings:
+                EndTutorial();
+                OpenSettings();
+                break;
+            case TutorialCommand.Close:
+                EndTutorial();
+                break;
+        }
+    }
+
+    /// <summary>スペースやウィンドウが動いたあと、案内を進める。操作の途中で割り込まないよう後回しにする。</summary>
+    private void QueueTutorialAdvance()
+    {
+        if (_tutorial is not null) _platform.PostUiAction(AdvanceTutorial);
+    }
+
+    private void AdvanceTutorial()
+    {
+        if (_shuttingDown || _tutorial is not { Paused: false } run) return;
+        FindPracticeSpace(run);
+        var before = run.Flow.Step;
+        // 一覧は閉じたことが見て分かるので、「できました」を挟まない
+        if (run.Flow.Observe(ObserveScene(run)) is { } done && done != TutorialStep.Overview)
+        {
+            run.Celebrating = done;
+            _timers.SetOnce(TimerTutorialNext, TutorialDoneMs, ShowNextTutorialStep);
+        }
+        else if (run.Flow.Step == TutorialStep.Finished && before != TutorialStep.Finished && run.Celebrating is null)
+        {
+            ReturnToOrigin(run);
+        }
+        ShowTutorialCard();
+    }
+
+    private void ShowNextTutorialStep()
+    {
+        if (_shuttingDown || _tutorial is not { } run) return;
+        run.Celebrating = null;
+        if (run.Flow.Step == TutorialStep.Finished) ReturnToOrigin(run);
+        ShowTutorialCard();
+    }
+
+    private void FindPracticeSpace(TutorialRun run)
+    {
+        if (run.PracticeId != 0) return;
+        foreach (var monitor in _platform.GetAllMonitors())
+        {
+            var spaces = _manager.GetMonitorSnapshot(monitor.Id).Spaces;
+            // つないだばかりのモニターの最初のスペースは、足したものではない
+            var added = spaces.Count > 1 ? spaces.FirstOrDefault(s => !run.OwnSpaces.Contains(s.SpaceId)) : null;
+            if (added is null) continue;
+            run.PracticeId = added.SpaceId;
+            run.MonitorId = monitor.Id;
+            run.OriginId = run.ActiveBefore.GetValueOrDefault(monitor.Id);
+            return;
+        }
+        NoteOwnSpaces(run);
+    }
+
+    private void NoteOwnSpaces(TutorialRun run)
+    {
+        run.OwnSpaces = _manager.AllSpaceIds();
+        foreach (var monitor in _platform.GetAllMonitors()) run.ActiveBefore[monitor.Id] = _manager.ActiveSpaceId(monitor.Id);
+    }
+
+    private (string MonitorId, SpaceSnapshot Space)? LocateSpace(int spaceId)
+    {
+        if (spaceId == 0) return null;
+        foreach (var monitor in _platform.GetAllMonitors())
+        {
+            if (_manager.GetMonitorSnapshot(monitor.Id).Spaces.FirstOrDefault(s => s.SpaceId == spaceId) is { } space) return (monitor.Id, space);
+        }
+        return null;
+    }
+
+    private TutorialScene ObserveScene(TutorialRun run)
+    {
+        var overview = _platform.IsOverviewVisible;
+        if (LocateSpace(run.PracticeId) is not var (monitorId, practice)) return new(false, false, false, false, overview);
+        var home = _manager.GetMonitorSnapshot(monitorId).Spaces.FirstOrDefault(s => s.Index == practice.Index - HomeDirection(practice));
+        return new(
+            HasPractice: true,
+            OnPractice: practice.IsActive,
+            PracticeHasWindow: practice.Windows.Count > 0,
+            CanMoveWindow: home?.Windows.Any(w => home.IsActive ? !IsLeftMinimized(w.Handle) : !_hider.IsKeptMinimized(w)) == true,
+            overview);
+    }
+
+    /// <summary>元のスペースから見て、練習用のスペースがある向き。足したスペースは右端にできるので、ふつうは右。</summary>
+    private static int HomeDirection(SpaceSnapshot practice) => practice.Index > 0 ? 1 : -1;
+
+    /// <summary>いま押してほしい操作。寄り道していたら、先に練習の場所へ戻ってもらう。</summary>
+    private HotkeyAction? NextTutorialAction(TutorialRun run)
+    {
+        static HotkeyAction Switch(int delta) => delta < 0 ? HotkeyAction.SwitchLeft : HotkeyAction.SwitchRight;
+
+        if (run.Celebrating is { } done) return UsualAction(done);
+        var step = run.Flow.Step;
+        if (step is TutorialStep.AddSpace or TutorialStep.Overview || LocateSpace(run.PracticeId) is not var (monitorId, practice)) return UsualAction(step);
+
+        var toPractice = practice.Index - _manager.GetMonitorSnapshot(monitorId).ActiveIndex;
+        return step switch
+        {
+            TutorialStep.GoBack => Switch(-HomeDirection(practice)),
+            TutorialStep.MoveWindow when practice.IsActive => Switch(-HomeDirection(practice)),
+            TutorialStep.MoveWindow when Math.Abs(toPractice) == 1 => toPractice < 0 ? HotkeyAction.MoveWindowLeft : HotkeyAction.MoveWindowRight,
+            TutorialStep.MoveWindow or TutorialStep.FollowWindow => Switch(toPractice),
+            TutorialStep.RemoveSpace when !practice.IsActive => Switch(toPractice),
+            _ => UsualAction(step),
+        };
+    }
+
+    private static HotkeyAction? UsualAction(TutorialStep step) => step switch
+    {
+        TutorialStep.AddSpace => HotkeyAction.AddSpace,
+        TutorialStep.GoBack => HotkeyAction.SwitchLeft,
+        TutorialStep.MoveWindow => HotkeyAction.MoveWindowRight,
+        TutorialStep.FollowWindow => HotkeyAction.SwitchRight,
+        TutorialStep.Overview => HotkeyAction.ToggleMissionControl,
+        TutorialStep.RemoveSpace => HotkeyAction.RemoveSpace,
+        _ => null,
+    };
+
+    /// <summary>お手本。前面のウィンドウやマウスの位置に左右されないよう、相手を名指しして動かす。</summary>
+    private void Demonstrate(TutorialRun run)
+    {
+        if (NextTutorialAction(run) is not { } action) return;
+        if (action == HotkeyAction.ToggleMissionControl)
+        {
+            ToggleOverview();
+            return;
+        }
+        if (_platform.IsOverviewVisible) CloseOverview(animate: false);
+        if (action == HotkeyAction.AddSpace)
+        {
+            AddSpaceOnTargetMonitor(run.MonitorId);
+            return;
+        }
+        if (LocateSpace(run.PracticeId) is not var (monitorId, practice) ||
+            _platform.GetAllMonitors().FirstOrDefault(m => m.Id == monitorId) is not { } monitor) return;
+
+        switch (action)
+        {
+            case HotkeyAction.SwitchLeft:
+            case HotkeyAction.SwitchRight:
+                SwitchSpace(monitor, action == HotkeyAction.SwitchLeft ? -1 : 1);
+                break;
+            case HotkeyAction.MoveWindowLeft:
+            case HotkeyAction.MoveWindowRight:
+                if (ChooseUsableFocus(monitorId) is { } hwnd) MoveWindow(hwnd, action == HotkeyAction.MoveWindowLeft ? -1 : 1);
+                break;
+            case HotkeyAction.RemoveSpace:
+                RemoveSpaceOnTargetMonitor(monitorId, practice.SpaceId);
+                break;
+        }
+    }
+
+    private void ShowTutorialCard(bool force = false)
+    {
+        if (_tutorial is not { } run) return;
+        var monitors = _platform.GetAllMonitors();
+        var monitor = monitors.FirstOrDefault(m => m.Id == run.MonitorId) ?? monitors.FirstOrDefault(m => m.IsPrimary) ?? monitors.FirstOrDefault();
+        if (monitor is null) return;
+
+        var view = new TutorialView(
+            run.Celebrating ?? run.Flow.Step,
+            NextTutorialAction(run),
+            run.Celebrating is not null,
+            _platform.IsOverviewVisible,
+            _settings.Hotkeys,
+            _unavailableHotkeys.ToHashSet());
+        if (!force && run.Shown is { } shown &&
+            (shown.Step, shown.Action, shown.Done, shown.OverviewOpen) == (view.Step, view.Action, view.Done, view.OverviewOpen)) return;
+
+        run.Shown = view;
+        _log?.Info($"CARD {view.Step} action={view.Action} done={view.Done} overview={view.OverviewOpen}");
+        if (_platform.ShowTutorial(view, monitor)) return;
+        _log?.Warn("使い方の案内を表示できませんでした");
+        EndTutorial();
+    }
+
+    /// <summary>案内を閉じ、練習用のスペースを片付ける。終了処理や画面構成の変更中にも呼ぶので、画面の演出や整合は行わない。</summary>
+    private void EndTutorial()
+    {
+        if (_tutorial is not { } run) return;
+        _tutorial = null;
+        _timers.Cancel(TimerTutorialNext);
+        _platform.HideTutorial();
+        RemovePracticeSpace(run);
+    }
+
+    private void RemovePracticeSpace(TutorialRun run)
+    {
+        if (LocateSpace(run.PracticeId) is not var (monitorId, practice)) return;
+        if (practice.IsActive) _platform.CancelSpaceTransition();
+        var before = _manager.SnapshotState();
+        if (_manager.RemoveSpaceAt(monitorId, practice.Index) is not { } plan) return;
+        ApplyPlan(plan, before, _platform.GetAllMonitors(), deferPostJournal: false);
+        _platform.InvalidateSpaceSnapshot(practice.SpaceId);
+    }
+
+    /// <summary>案内を始める前に見ていたスペースへ戻る。</summary>
+    /// <param name="quietly">続けて設定画面を前面に出すとき。切り替えの演出も、ウィンドウの前面化もしない。</param>
+    /// <returns>スペースを切り替えたか。</returns>
+    private bool ReturnToOrigin(TutorialRun run, bool quietly = false)
+    {
+        if (LocateSpace(run.OriginId) is not var (monitorId, origin) || origin.IsActive) return false;
+        var monitors = _platform.GetAllMonitors();
+        if (quietly)
+        {
+            var before = _manager.SnapshotState();
+            return _manager.SwitchTo(monitorId, origin.Index) is { } plan && ApplyPlan(plan, before, monitors, deferPostJournal: false);
+        }
+        SwitchSpace(
+            monitors.First(m => m.Id == monitorId),
+            origin.Index - _manager.GetMonitorSnapshot(monitorId).ActiveIndex,
+            useSlide: !_platform.IsOverviewVisible);
+        return true;
+    }
+
+    /// <summary>モニター構成が変わる前に練習用のスペースを片付ける。変更前の配置として記憶されると、あとで復元されてしまう。</summary>
+    private void PauseTutorial()
+    {
+        if (_tutorial is not { Paused: false } run) return;
+        run.Paused = true;
+        run.Celebrating = null;
+        _timers.Cancel(TimerTutorialNext);
+        RemovePracticeSpace(run);
+    }
+
+    private void ResumeTutorial()
+    {
+        if (_tutorial is not { Paused: true } run) return;
+        run.Paused = false;
+        if (run.Flow.Step is not (TutorialStep.Welcome or TutorialStep.Finished))
+        {
+            run.Flow = new TutorialFlow();
+            run.Flow.Begin();
+        }
+        run.PracticeId = 0;
+        run.OriginId = 0;
+        NoteOwnSpaces(run);
+        ShowTutorialCard(force: true);
+    }
+
+    private int RegisterHotkey(HotkeyAction action, Hotkey hotkey)
+    {
+        var err = _platform.RegisterHotkey(HotkeyIds[action], hotkey);
+        if (err == 0) _unavailableHotkeys.Remove(action);
+        else _unavailableHotkeys.Add(action);
+        return err;
+    }
+}

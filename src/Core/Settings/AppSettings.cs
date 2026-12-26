@@ -214,7 +214,8 @@ public sealed record AppSettings(
     }
 }
 
-public sealed record SettingsLoadResult(AppSettings Settings, IReadOnlyList<string> Problems);
+/// <param name="IsFirstRun">設定ファイルがなく、いま既定値で作った。書き込めない環境では、起動のたびに初回とみなさないよう false。</param>
+public sealed record SettingsLoadResult(AppSettings Settings, IReadOnlyList<string> Problems, bool IsFirstRun = false);
 
 public static class SettingsStore
 {
@@ -228,13 +229,15 @@ public static class SettingsStore
     {
         if (!File.Exists(path))
         {
+            var created = false;
             try
             {
                 WriteDefaults(path);
+                created = true;
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
-            return new SettingsLoadResult(AppSettings.Defaults(), []);
+            return new SettingsLoadResult(AppSettings.Defaults(), [], IsFirstRun: created);
         }
 
         var problems = new List<string>();

@@ -1,0 +1,18 @@
+name: first run guide (temporary)
+on: {push: {branches: ["verify/first-run-guide"]}}
+permissions: {contents: read}
+jobs:
+  check:
+    strategy: {fail-fast: false, matrix: {include: [{case: keys, dpi: 2}, {case: demo, dpi: 0}, {case: stop, dpi: 1}]}}
+    name: ${{ matrix.case }}
+    runs-on: windows-latest
+    timeout-minutes: 12
+    env: {CASE: "${{ matrix.case }}", DPI: "${{ matrix.dpi }}"}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with: {dotnet-version: "10.0.x"}
+      - {shell: pwsh, run: dotnet publish src/App/App.csproj -c Release -r win-x64 -o app --nologo -v q}
+      - {shell: pwsh, timeout-minutes: 6, run: ./check/drive.ps1}
+      - {if: always(), shell: pwsh, run: 'Get-Content "$env:LOCALAPPDATA\LiltSpace\log.txt" -Encoding utf8 -ErrorAction SilentlyContinue'}
+      - {if: always(), uses: actions/upload-artifact@v4, with: {name: "guide-${{ matrix.case }}", path: out, retention-days: 1}}

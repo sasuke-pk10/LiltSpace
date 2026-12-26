@@ -168,7 +168,7 @@ public sealed class Win32SlideTransition : IDisposable
             _hwnd = NativeMethods.CreateWindowExW(ex, _className, "LiltSpace Slide", NativeMethods.WS_POPUP, -10000, -10000, 100, 100, 0, 0, hinst, 0);
             if (_hwnd != 0)
             {
-                try { _excludeFromCaptureOk = NativeMethods.SetWindowDisplayAffinity(_hwnd, NativeMethods.WDA_EXCLUDEFROMCAPTURE); }
+                try { _excludeFromCaptureOk = Slow.Exclude(_hwnd); }
                 catch { _excludeFromCaptureOk = false; }
             }
         }
@@ -230,7 +230,7 @@ public sealed class Win32SlideTransition : IDisposable
         {
             var buf = CreateFastSurface(sdc, wa.Width, wa.Height);
             if (buf is null) return null;
-            if (!NativeMethods.BitBlt(buf.Dc, 0, 0, wa.Width, wa.Height, sdc, wa.Left, wa.Top, NativeMethods.SRCCOPY))
+            if (!Slow.Grab(() => NativeMethods.BitBlt(buf.Dc, 0, 0, wa.Width, wa.Height, sdc, wa.Left, wa.Top, NativeMethods.SRCCOPY)))
             {
                 buf.Dispose();
                 return null;
@@ -897,6 +897,7 @@ public sealed class Win32SlideTransition : IDisposable
     {
         try
         {
+            FrontCard.StayBehind(msg, lParam);
             if (msg == NativeMethods.WM_ERASEBKGND) return 1;
             if (msg == NativeMethods.WM_PAINT)
             {
@@ -947,6 +948,7 @@ public sealed class Win32SlideTransition : IDisposable
 
     private nint WndProcCore(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
+        FrontCard.StayBehind(msg, lParam);
         if (msg == NativeMethods.WM_ERASEBKGND) return 1;
         if (msg == NativeMethods.WM_PAINT)
         {

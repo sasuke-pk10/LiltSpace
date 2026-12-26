@@ -64,6 +64,51 @@ internal static class GdiPlusHelper
         nint graphics, LayoutRect r, float radius, uint fillArgb, uint borderArgb = 0, float borderWidth = 1f) =>
         DrawRoundedBox(graphics, r.X, r.Y, r.Width, r.Height, radius, fillArgb, borderArgb, borderWidth);
 
+    /// <summary>左上から右下へ色が移る角丸の面。</summary>
+    public static void FillRoundedGradient(nint graphics, float x, float y, float w, float h, float radius, uint fromArgb, uint toArgb)
+    {
+        if (w <= 0f || h <= 0f) return;
+        nint path = 0, brush = 0;
+        try
+        {
+            const int forwardDiagonal = 2, tileFlipXY = 3;
+            var rect = new NativeMethods.RectF(x, y, w, h);
+            NativeMethods.GdipCreatePath(0, out path);
+            if (path == 0 || !AddRoundedRect(path, x, y, w, h, radius)) return;
+            NativeMethods.GdipCreateLineBrushFromRect(ref rect, fromArgb, toArgb, forwardDiagonal, tileFlipXY, out brush);
+            if (brush != 0) NativeMethods.GdipFillPath(graphics, brush, path);
+        }
+        finally
+        {
+            if (brush != 0) NativeMethods.GdipDeleteBrush(brush);
+            if (path != 0) NativeMethods.GdipDeletePath(path);
+        }
+    }
+
+    /// <summary>上の角だけを丸めた面。</summary>
+    public static void FillTopRounded(nint graphics, float x, float y, float w, float h, float radius, uint argb)
+    {
+        var d = Math.Min(radius * 2f, Math.Min(w, h * 2f));
+        if (d <= 0f) return;
+        nint path = 0, brush = 0;
+        try
+        {
+            NativeMethods.GdipCreatePath(0, out path);
+            if (path == 0) return;
+            NativeMethods.GdipAddPathArc(path, x, y, d, d, 180f, 90f);
+            NativeMethods.GdipAddPathArc(path, x + w - d, y, d, d, 270f, 90f);
+            NativeMethods.GdipAddPathLine(path, x + w, y + h, x, y + h);
+            NativeMethods.GdipClosePathFigure(path);
+            NativeMethods.GdipCreateSolidFill(argb, out brush);
+            if (brush != 0) NativeMethods.GdipFillPath(graphics, brush, path);
+        }
+        finally
+        {
+            if (brush != 0) NativeMethods.GdipDeleteBrush(brush);
+            if (path != 0) NativeMethods.GdipDeletePath(path);
+        }
+    }
+
     /// <summary>Python v1.4.1 と完全同一の 32 単位比率によるマット 3 本ウェーブミニアイコン描画。</summary>
     public static void DrawMiniWaveIcon(nint graphics, float x, float y, float size, ThemeSpec theme)
     {

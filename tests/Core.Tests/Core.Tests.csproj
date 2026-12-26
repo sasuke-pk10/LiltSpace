@@ -47,6 +47,8 @@
     <Compile Include="../../src/Win32/TouchpadRawInput.cs" Link="Win32/TouchpadRawInput.cs" />
     <Compile Include="../../src/Win32/SwipeRecognizer.cs" Link="Win32/SwipeRecognizer.cs" />
     <Compile Include="../../src/Win32/SwipeMotion.cs" Link="Win32/SwipeMotion.cs" />
+    <Compile Include="../../src/Win32/TutorialContent.cs" Link="Win32/TutorialContent.cs" />
+    <Compile Include="../../src/Win32/TutorialCardLayout.cs" Link="Win32/TutorialCardLayout.cs" />
     <Compile Include="../../src/App/AppPaths.cs" Link="App/AppPaths.cs" />
     <Compile Include="../../src/App/PackageIdentity.cs" Link="App/PackageIdentity.cs" />
     <Compile Include="../../src/App/FileLog.cs" Link="App/FileLog.cs" />
@@ -55,6 +57,7 @@
     <Compile Include="../../src/App/UpdateChannel.cs" Link="App/UpdateChannel.cs" />
     <Compile Include="../../src/App/SpacesController.cs" Link="App/SpacesController.cs" />
     <Compile Include="../../src/App/SpacesController.Swipe.cs" Link="App/SpacesController.Swipe.cs" />
+    <Compile Include="../../src/App/SpacesController.Tutorial.cs" Link="App/SpacesController.Tutorial.cs" />
   </ItemGroup>
 
 </Project>

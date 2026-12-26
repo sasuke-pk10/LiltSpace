@@ -310,6 +310,8 @@ public static class Program
             host.OnOpenOverview = controller.ToggleOverview;
             host.OnOverviewHidden = controller.OnOverviewHidden;
             host.OnOpenSettings = controller.OpenSettings;
+            host.OnOpenTutorial = () => controller.StartTutorial();
+            host.OnTutorialCommand = controller.OnTutorialCommand;
             host.OnAddSpace = () => controller.AddSpaceOnTargetMonitor();
             host.OnRemoveSpace = () => controller.RemoveSpaceOnTargetMonitor();
             host.OnRestoreAll = controller.RestoreEverything;
@@ -423,10 +425,7 @@ public static class Program
                     }
                 }
 
-                if (!isBackground || forceShowSettings)
-                {
-                    controller.OpenSettings();
-                }
+                controller.OpenInitialWindow(loaded.IsFirstRun, isBackground, forceShowSettings);
                 exitCode = host.RunMessageLoop();
             }
             catch (Exception ex)

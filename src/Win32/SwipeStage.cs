@@ -395,6 +395,7 @@ internal sealed class SwipeStage : IDisposable
 
     private nint WndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
+        FrontCard.StayBehind(msg, lParam);
         if (msg == NativeMethods.WM_ERASEBKGND) return 1;
         return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
     }

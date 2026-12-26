@@ -705,7 +705,7 @@ internal sealed partial class Win32MonitorOverviewOverlay
             if (!_excludedFromCapture) return;
             var sdc = NativeMethods.GetDC(0);
             if (sdc == 0) return;
-            try { NativeMethods.BitBlt(_sharpBgDc, 0, 0, wa.Width, wa.Height, sdc, wa.Left, wa.Top, NativeMethods.SRCCOPY); }
+            try { Slow.Grab(() => NativeMethods.BitBlt(_sharpBgDc, 0, 0, wa.Width, wa.Height, sdc, wa.Left, wa.Top, NativeMethods.SRCCOPY)); }
             finally { NativeMethods.ReleaseDC(0, sdc); }
         }
         _sharpBgStale = false;

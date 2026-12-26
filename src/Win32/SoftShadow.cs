@@ -20,6 +20,9 @@ public static class SoftShadow
     /// <summary>切り替え表示の影。</summary>
     public static readonly ShadowLayer[] Panel = [new(1.6, 2.4, 0x33), new(11.2, 14.4, 0x66)];
 
+    /// <summary>案内のカードの影。影の上ではクリックが下のアプリへ届かないので、広げすぎない。</summary>
+    public static readonly ShadowLayer[] Card = [new(0, 0.5, 0x38), new(2, 3, 0x33), new(6, 5.6, 0x5A)];
+
     /// <summary>影が box の外へ届く最大の距離。</summary>
     public static int Extent(ReadOnlySpan<ShadowLayer> layers, double scale)
     {
