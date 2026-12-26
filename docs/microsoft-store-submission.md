@@ -51,7 +51,7 @@ Microsoft Store では、外部から HTTPS で閲覧できる **プライバシ
 - 620×300 ワイドロゴ：`installer/LiltSpace.Msix/Assets/Wide310x150Logo.scale-200.png`
 
 ### ストア掲載用のスクリーンショット
-デスクトップ用は PNG で最大 10 枚まで登録でき、4 枚以上が推奨されています。見た目が変わる版では撮り直し、古い画像を **ストア登録情報 → スクリーンショット** から削除して差し替えます。画像は `dist/store-submit/screenshots-v<バージョン>/` に置きます（`dist/` は Git の管理外）。
+デスクトップ用は PNG で最大 10 枚まで登録でき、4 枚以上が推奨されています。スクリーンショットに GIF などの動く画像は使えません（動画は「トレーラー」として別に登録します）。見た目が変わる版では撮り直し、古い画像を **ストア登録情報 → スクリーンショット** から削除して差し替えます。画像は `dist/store-submit/screenshots-v<バージョン>/` に置きます（`dist/` は Git の管理外）。
 
 v1.2.0 の画像と説明文（1 枚につき 200 文字まで）：
 
@@ -63,7 +63,7 @@ v1.2.0 の画像と説明文（1 枚につき 200 文字まで）：
 | `04-switch.png` | Ctrl + Alt + ← / → で、隣のスペースへなめらかに切り替わります。 | Press Ctrl + Alt + Left / Right to slide smoothly to the next space. |
 | `05-settings.png` | テーマ・ショートカットキー・自動起動などを、1つの画面で変更できます。 | Change the theme, shortcuts, startup and more in a single window. |
 
-`01-per-monitor-spaces.png` は、2 つのスペースの画面をモニターの枠に並べた説明図です。README では `docs/images/` の画像を使っています（`overview.png` は `02` と同じ、`drag-to-space.webp` は `03`、`themes.webp` は `05` の拡大、`per-monitor-spaces.webp` は各スペースの画面から作った動く説明図）。見た目が変わったら、こちらも差し替えます。
+`01-per-monitor-spaces.png` は、2 つのスペースの画面をモニターの枠に並べた説明図です。README では `docs/images/` の動く画像（アニメーション WebP）を使っています。どれも v1.2.0 の画面を録画したもので、`per-monitor-spaces.webp` は 2 台分の録画をモニターの枠に並べています。見た目や動きが変わったら、こちらも撮り直します。
 
 ### 審査員向けメモ（Notes for certification — そのまま英語でコピペ可能）
 
