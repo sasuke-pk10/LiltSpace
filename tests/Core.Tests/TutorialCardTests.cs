@@ -94,14 +94,14 @@ public sealed class TutorialCardTests
     }
 
     [Fact]
-    public void A_Shortcut_Taken_By_Another_App_Points_To_The_Demonstration_Instead()
+    public void A_Shortcut_Taken_By_Another_App_Points_To_The_Next_Button_Instead()
     {
         var content = TutorialCardContent.From(View(TutorialStep.AddSpace, HotkeyAction.AddSpace, unavailable: HotkeyAction.AddSpace));
 
         Assert.True(content.KeysUnavailable);
         Assert.Contains("ほかのアプリが使っています", string.Concat(content.Body));
-        Assert.Contains("お手本", string.Concat(content.Body));
-        Assert.Contains(content.Buttons, b => b.Command == TutorialCommand.Demonstrate);
+        var next = Assert.Single(content.Buttons, b => b.Command == TutorialCommand.Next);
+        Assert.Contains(next.Label, string.Concat(content.Body));
     }
 
     [Theory]

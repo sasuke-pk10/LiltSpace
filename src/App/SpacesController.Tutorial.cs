@@ -74,8 +74,14 @@ public sealed partial class SpacesController
                 run.Flow.Begin();
                 AdvanceTutorial();
                 break;
-            case TutorialCommand.Demonstrate when run.Celebrating is null && !run.Paused:
-                Demonstrate(run);
+            case TutorialCommand.Next when !run.Paused:
+                if (run.Celebrating is null)
+                {
+                    PerformNextAction(run);
+                    break;
+                }
+                _timers.Cancel(TimerTutorialNext);
+                ShowNextTutorialStep();
                 break;
             case TutorialCommand.Skip:
                 if (_platform.IsOverviewVisible) CloseOverview(animate: false);
@@ -208,8 +214,8 @@ public sealed partial class SpacesController
         _ => null,
     };
 
-    /// <summary>お手本。前面のウィンドウやマウスの位置に左右されないよう、相手を名指しして動かす。</summary>
-    private void Demonstrate(TutorialRun run)
+    /// <summary>いま押してほしい操作を代わりに行う。前面のウィンドウやマウスの位置に左右されないよう、相手を名指しして動かす。</summary>
+    private void PerformNextAction(TutorialRun run)
     {
         if (NextTutorialAction(run) is not { } action) return;
         if (action == HotkeyAction.ToggleMissionControl)

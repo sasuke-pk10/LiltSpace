@@ -7,8 +7,12 @@ namespace LiltSpace.Win32;
 public enum TutorialCommand
 {
     Start,
+
+    /// <summary>案内全体をやめる。</summary>
     Skip,
-    Demonstrate,
+
+    /// <summary>いまの手順の操作を代わりに行って、次の手順へ進む。</summary>
+    Next,
     OpenSettings,
     Close,
 }
@@ -57,8 +61,6 @@ public sealed record TutorialCardContent(
     /// <summary>何番目の手順か（0 から）。</summary>
     public int StepIndex => Step - TutorialStep.AddSpace;
 
-    private static readonly TutorialButton Skip = new(TutorialCommand.Skip, "スキップ", TutorialButtonStyle.Quiet);
-
     public static TutorialCardContent From(TutorialView view) => view.Step switch
     {
         TutorialStep.Welcome => new(
@@ -66,7 +68,7 @@ public sealed record TutorialCardContent(
             "LiltSpace へようこそ",
             ["作業ごとに画面を分けて、", "ショートカットキーですぐに行き来できます。", "実際に動かしながら、1分ほどで覚えられます。"],
             [], false, null, [],
-            [Skip, new(TutorialCommand.Start, "はじめる", TutorialButtonStyle.Primary)]),
+            [new(TutorialCommand.Skip, "スキップ", TutorialButtonStyle.Quiet), new(TutorialCommand.Start, "はじめる", TutorialButtonStyle.Primary)]),
         TutorialStep.Finished => new(
             view.Step,
             "準備ができました",
@@ -87,7 +89,7 @@ public sealed record TutorialCardContent(
         var (title, body, done) = view.Step switch
         {
             TutorialStep.AddSpace => (
-                "スペースを追加する", new[] { "まっさらな画面が、右どなりにもう1つできます。" }, "スペースが2つになりました"),
+                "スペースを追加する", new[] { "まっさらな画面が、右どなりにもう1つできます。", "キーを押すか「次へ」を押すと、実際に動きます。" }, "スペースが2つになりました"),
             TutorialStep.GoBack => (
                 "元のスペースへ戻る", ["さっきまでのウィンドウは、", "元のスペースにそのまま残っています。"], "戻ってきました"),
             TutorialStep.MoveWindow => (
@@ -101,14 +103,14 @@ public sealed record TutorialCardContent(
         };
         var switching = view.Action is HotkeyAction.SwitchLeft or HotkeyAction.SwitchRight;
         var unavailable = !view.Done && view.Action is { } action && view.Unavailable.Contains(action);
-        if (unavailable) body = ["このキーは、ほかのアプリが使っています。", "「お手本を見る」を押すと、先へ進めます。"];
+        if (unavailable) body = ["このキーは、ほかのアプリが使っています。", "「次へ」を押すと、代わりに動かして先へ進みます。"];
         else if (view is { Step: TutorialStep.Overview, OverviewOpen: true }) body = ["ウィンドウは、上のスペースへドラッグで移せます。", "もう一度同じキーを押すと、一覧を閉じます。"];
         else if (view.Step == TutorialStep.MoveWindow && switching && !view.Done) body = ["先に、ウィンドウのあるスペースへ切り替えます。"];
         else if (view.Step == TutorialStep.RemoveSpace && switching && !view.Done) body = ["先に、いま足したスペースへ切り替えます。"];
 
         return new(
             view.Step, title, body, view.Action is { } a ? Caps(view, a) : [], unavailable, view.Done ? done : null, [],
-            [Skip, new(TutorialCommand.Demonstrate, view is { Step: TutorialStep.Overview, OverviewOpen: true } ? "一覧を閉じる" : "お手本を見る", TutorialButtonStyle.Normal)]);
+            [new(TutorialCommand.Skip, "すべてスキップ", TutorialButtonStyle.Quiet), new(TutorialCommand.Next, "次へ", TutorialButtonStyle.Normal)]);
     }
 
     private static string[] Parts(TutorialView view, HotkeyAction action) =>

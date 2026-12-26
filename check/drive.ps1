@@ -44,7 +44,7 @@ function Card{$w=[U]::Wins()|?{$_.Value -eq 'LiltSpace Guide'}|select -First 1;i
 function WaitCard($on,$ms=8000){$sw=[Diagnostics.Stopwatch]::StartNew();while($sw.ElapsedMilliseconds -lt $ms){if([bool](Card) -eq $on){return $true};Start-Sleep -Milliseconds 100};$false}
 # right: カードの右端からボタンの中央まで、up: 下端から（どちらも 100% 表示での長さ）
 function Press($right,$up){$c=Card;[U]::Click([int]($c.R-$right*$c.S),[int]($c.B-$up*$c.S))}
-$demo={Press 65 32};$skip={Press 165 32};$start={Press 55 36};$skipHello={Press 145 36};$close={Press 48 36};$toSettings={Press 140 36}
+$demo={Press 45 32};$skip={Press 125 32};$start={Press 55 36};$skipHello={Press 145 36};$close={Press 48 36};$toSettings={Press 140 36}
 function Start-App($a){if($a){$script:app=Start-Process app/LiltSpace.exe $a -PassThru}else{$script:app=Start-Process app/LiltSpace.exe -PassThru}}
 function Ctl{[U]::FindWindow([NullString]::Value,'LiltSpace.MessageHost.Control')}
 function Quit{[void][U]::PostMessageW((Ctl),0x10,[IntPtr]::Zero,[IntPtr]::Zero);$ok=$script:app.WaitForExit(8000);Start-Sleep -Milliseconds 500;$ok}
@@ -72,7 +72,7 @@ switch($env:CASE){
 'demo'{
  $fg0=[U]::GetForegroundWindow();Start-App;Check '引数なしでも案内が出る' (WaitCard $true);Start-Sleep -Milliseconds 1000;$fg1=[U]::GetForegroundWindow();Shot '1-welcome'
  & $start;Start-Sleep -Milliseconds 700;Check 'カードを押しても前面は変わらない' ([U]::GetForegroundWindow() -eq $fg1) "$([U]::Title($fg0)) → $([U]::Title($fg1)) → $([U]::Title([U]::GetForegroundWindow()))";Shot '2-add'
- foreach($n in 'add','back','move','see'){& $demo;Start-Sleep -Milliseconds 700;Shot "3-$n-done";Start-Sleep -Milliseconds 1300;Shot "3-$n-next"}
+ foreach($n in 'add','back','move','see'){& $demo;Start-Sleep -Milliseconds 850;Shot "3-$n-done";& $demo;Start-Sleep -Milliseconds 500;Shot "3-$n-next"}
  & $demo;Start-Sleep -Milliseconds 1300;Shot '4-overview'
  $x=[int]($ScrW*0.5);$y=[int]($ScrH*0.93);[U]::Click($x,$y);Start-Sleep -Milliseconds 700;Shot '5-overview-clicked';$c=Card;Check '一覧を押してもカードが上' ([U]::At([int](($c.L+$c.R)/2),[int](($c.T+$c.B)/2)) -eq 'LiltSpace Guide')
  for($i=0;$i -lt 5;$i++){& $demo;Start-Sleep -Milliseconds 2200;Shot "6-rest-$i";$c=Card;if(($c.R-$c.L)/$c.S -gt 400){break}}

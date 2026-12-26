@@ -122,7 +122,7 @@ public sealed partial class SpacesControllerTests
     });
 
     [Fact]
-    public void Watching_The_Demonstrations_Also_Finishes_The_Guide_Wherever_The_Cursor_And_Focus_Are() => WithGuide(g =>
+    public void Pressing_Only_Next_Also_Finishes_The_Guide_Wherever_The_Cursor_And_Focus_Are() => WithGuide(g =>
     {
         g.Platform.AllWindows.Add(new(new WindowRef(90, 9, "Other"), "M2"));
         g.Ctrl.StartTutorial();
@@ -132,7 +132,7 @@ public sealed partial class SpacesControllerTests
         for (var i = 0; i < 20 && g.View.Step != TutorialStep.Finished; i++)
         {
             g.Platform.ForegroundHwnd = 90;
-            g.Click(TutorialCommand.Demonstrate);
+            g.Click(TutorialCommand.Next);
             if (g.View is { Step: TutorialStep.Overview, OverviewOpen: true } && !g.Platform.IsOverviewVisible) g.Ctrl.OnOverviewHidden();
             g.Next();
         }
@@ -141,6 +141,20 @@ public sealed partial class SpacesControllerTests
         Assert.Equal("M1", g.Platform.TutorialMonitorId);
         Assert.Equal([10L, 11L], SpaceWindows(g.Ctrl, "M1").Single().Order());
         Assert.Equal([[90L]], SpaceWindows(g.Ctrl, "M2"));
+    });
+
+    [Fact]
+    public void Next_While_A_Step_Is_Shown_As_Done_Only_Moves_On_To_The_Following_Step() => WithGuide(g =>
+    {
+        g.Ctrl.StartTutorial();
+        g.Click(TutorialCommand.Start);
+        g.Press(HotkeyAction.AddSpace);
+        Assert.True(g.View.Done);
+
+        g.Click(TutorialCommand.Next);
+
+        Assert.Equal((TutorialStep.GoBack, HotkeyAction.SwitchLeft, false), (g.View.Step, g.View.Action, g.View.Done));
+        Assert.Equal((2, 2), (g.Current, g.Spaces));
     });
 
     [Fact]
@@ -162,7 +176,7 @@ public sealed partial class SpacesControllerTests
         g.Press(HotkeyAction.SwitchLeft);
         Assert.Equal((TutorialStep.RemoveSpace, HotkeyAction.SwitchRight), (g.View.Step, g.View.Action));
 
-        g.Click(TutorialCommand.Demonstrate);
+        g.Click(TutorialCommand.Next);
         Assert.Equal(HotkeyAction.RemoveSpace, g.View.Action);
         g.Press(HotkeyAction.RemoveSpace);
         Assert.Equal([10L, 11L], SpaceWindows(g.Ctrl, "M1").Single().Order());
