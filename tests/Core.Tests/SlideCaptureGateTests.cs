@@ -35,6 +35,16 @@ public sealed class SlideCaptureGateTests
     }
 
     [Fact]
+    public void Without_A_Time_Limit_It_Waits_As_Long_As_A_Window_Has_Not_Landed()
+    {
+        var gate = new SlideCaptureGate(baseSettleMs: 75, restoresMinimized: false);
+
+        Assert.False(gate.IsSettled(1000, allLanded: false));
+        Assert.False(gate.IsSettled(1016, allLanded: true));
+        Assert.True(gate.IsSettled(1048, allLanded: true));
+    }
+
+    [Fact]
     public void A_Window_That_Leaves_After_Landing_Restarts_The_Settle_Time()
     {
         var gate = new SlideCaptureGate(baseSettleMs: 0, restoresMinimized: false);

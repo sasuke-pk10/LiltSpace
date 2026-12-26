@@ -331,7 +331,7 @@ internal sealed partial class Win32MonitorOverviewOverlay
 
     private static LayoutRect Shift(LayoutRect r, int dx) => new(r.X + dx, r.Y, r.Width, r.Height);
 
-    private static void PlaceClippedThumbnail(nint thumb, LayoutRect dest, int sourceWidth, int sourceHeight, LayoutRect visible)
+    internal static void PlaceClippedThumbnail(nint thumb, LayoutRect dest, int sourceWidth, int sourceHeight, LayoutRect visible)
     {
         if (sourceWidth <= 0 || sourceHeight <= 0)
         {

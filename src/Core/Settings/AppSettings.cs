@@ -51,7 +51,9 @@ public sealed record AppSettings(
     string TargetMonitorMode = AppSettings.MonitorModeCursor,
     string HideMode = AppSettings.DefaultHideMode,
     IReadOnlyList<string>? RecentThemes = null,
-    AutoUpdateSettings? AutoUpdate = null)
+    AutoUpdateSettings? AutoUpdate = null,
+    int TouchpadSwipeFingers = 0,
+    string TouchpadSwipeTravel = AppSettings.SwipeTravelStandard)
 {
     public const string DefaultTheme = "cobalt";
     public const string MonitorModeCursor = "cursor";
@@ -60,6 +62,15 @@ public sealed record AppSettings(
     public const string HideModeHide = "hide";
     public const string DefaultHideMode = HideModeMinimize;
     public const int RecentThemesLimit = 8;
+
+    /// <summary>スペースを切り替える横スワイプの指の本数として選べる値。0 はオフ。</summary>
+    public static readonly IReadOnlyList<int> ValidTouchpadSwipeFingers = [0, 3, 4];
+
+    /// <summary>隣のスペースまで動かすのに必要な、指の移動量。</summary>
+    public const string SwipeTravelShort = "short";
+    public const string SwipeTravelStandard = "standard";
+    public const string SwipeTravelLong = "long";
+    public static readonly IReadOnlyList<string> ValidTouchpadSwipeTravels = [SwipeTravelShort, SwipeTravelStandard, SwipeTravelLong];
 
     public static readonly IReadOnlyList<string> ValidThemes =
         ["cobalt", "forest", "matcha", "violet", "plum", "slate"];
@@ -99,6 +110,19 @@ public sealed record AppSettings(
         string.Equals(mode?.Trim(), HideModeHide, StringComparison.OrdinalIgnoreCase)
             ? HideModeHide
             : DefaultHideMode;
+
+    public static int NormalizeTouchpadSwipeFingers(int fingers) =>
+        ValidTouchpadSwipeFingers.Contains(fingers) ? fingers : 0;
+
+    public static string NormalizeTouchpadSwipeTravel(string? travel) =>
+        ValidTouchpadSwipeTravels.FirstOrDefault(v => string.Equals(v, travel?.Trim(), StringComparison.OrdinalIgnoreCase)) ?? SwipeTravelStandard;
+
+    public static double TouchpadSwipeTravelMm(string travel) => travel switch
+    {
+        SwipeTravelShort => 60,
+        SwipeTravelLong => 100,
+        _ => 80,
+    };
 
     public static string? CanonicalThemeId(string? raw)
     {
@@ -242,6 +266,8 @@ public static class SettingsStore
             var hideMode = AppSettings.DefaultHideMode;
             IReadOnlyList<string> recentThemes = [];
             var autoUpdate = AutoUpdateSettings.Default;
+            var touchpadSwipeFingers = 0;
+            var touchpadSwipeTravel = AppSettings.SwipeTravelStandard;
 
             foreach (var prop in doc.RootElement.EnumerateObject())
             {
@@ -279,6 +305,26 @@ public static class SettingsStore
                     if (prop.Value.ValueKind == JsonValueKind.String)
                     {
                         targetMonitorMode = AppSettings.NormalizeTargetMonitorMode(prop.Value.GetString());
+                    }
+                }
+                else if (nameLower is "touchpad_swipe_fingers" or "touchpadswipefingers")
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.Number && prop.Value.TryGetInt32(out var fingers) &&
+                        AppSettings.ValidTouchpadSwipeFingers.Contains(fingers))
+                    {
+                        touchpadSwipeFingers = fingers;
+                    }
+                    else if (prop.Value.ValueKind != JsonValueKind.Null)
+                    {
+                        problems.Add(
+                            $"touchpad_swipe_fingers は {string.Join(" / ", AppSettings.ValidTouchpadSwipeFingers)} のいずれかである必要があります。既定値（0: オフ）を使います");
+                    }
+                }
+                else if (nameLower is "touchpad_swipe_travel" or "touchpadswipetravel")
+                {
+                    if (prop.Value.ValueKind == JsonValueKind.String)
+                    {
+                        touchpadSwipeTravel = AppSettings.NormalizeTouchpadSwipeTravel(prop.Value.GetString());
                     }
                 }
                 else if (nameLower is "hide_mode" or "hidemode")
@@ -381,7 +427,7 @@ public static class SettingsStore
             }
 
             return new SettingsLoadResult(
-                new AppSettings(hotkeys, theme, restoreLayout, targetMonitorMode, hideMode, recentThemes, autoUpdate),
+                new AppSettings(hotkeys, theme, restoreLayout, targetMonitorMode, hideMode, recentThemes, autoUpdate, touchpadSwipeFingers, touchpadSwipeTravel),
                 problems);
         }
     }
@@ -458,6 +504,7 @@ public static class SettingsStore
             ["restore_layout_on_restart"] = true,
             ["target_monitor_mode"] = AppSettings.MonitorModeCursor,
             ["hide_mode"] = AppSettings.DefaultHideMode,
+            ["touchpad_swipe_fingers"] = 0,
             ["hotkeys"] = BuildDefaultHotkeysNode(),
             ["auto_update"] = BuildAutoUpdateNode(AutoUpdateSettings.Default),
         };
@@ -491,6 +538,8 @@ public static class SettingsStore
             ["restore_layout_on_restart"] = settings.RestoreLayoutOnRestart,
             ["target_monitor_mode"] = AppSettings.NormalizeTargetMonitorMode(settings.TargetMonitorMode),
             ["hide_mode"] = AppSettings.NormalizeHideMode(settings.HideMode),
+            ["touchpad_swipe_fingers"] = AppSettings.NormalizeTouchpadSwipeFingers(settings.TouchpadSwipeFingers),
+            ["touchpad_swipe_travel"] = AppSettings.NormalizeTouchpadSwipeTravel(settings.TouchpadSwipeTravel),
             ["recent_themes"] = recentArr,
             ["hotkeys"] = hkObj,
             ["auto_update"] = BuildAutoUpdateNode(settings.EffectiveAutoUpdate),

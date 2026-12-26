@@ -27,19 +27,25 @@ public sealed class SlideCaptureGate
         _floorMs = Math.Clamp(floor, 0, MaxWaitMs);
     }
 
+    /// <summary>着地した状態が続き、描き終わったと見なせるか。待つ時間の上限は含まない。</summary>
+    public bool IsSettled(double elapsedMs, bool allLanded)
+    {
+        if (!allLanded)
+        {
+            _landedAtMs = null;
+            return false;
+        }
+        var landedAt = _landedAtMs ??= elapsedMs;
+        return elapsedMs - landedAt >= SettleAfterLandingMs && elapsedMs >= _floorMs;
+    }
+
     public SlideCaptureDecision Evaluate(double elapsedMs, bool allLanded)
     {
-        if (allLanded) _landedAtMs ??= elapsedMs;
-        else _landedAtMs = null;
-
+        var settled = IsSettled(elapsedMs, allLanded);
         if (elapsedMs >= MaxWaitMs)
         {
             return allLanded ? SlideCaptureDecision.Capture : SlideCaptureDecision.CaptureTimedOut;
         }
-        if (_landedAtMs is double landedAt && elapsedMs - landedAt >= SettleAfterLandingMs && elapsedMs >= _floorMs)
-        {
-            return SlideCaptureDecision.Capture;
-        }
-        return SlideCaptureDecision.Wait;
+        return settled ? SlideCaptureDecision.Capture : SlideCaptureDecision.Wait;
     }
 }

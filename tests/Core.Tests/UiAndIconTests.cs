@@ -252,11 +252,11 @@ public sealed class UiAndIconTests
     }
 
     [Fact]
-    public void SettingsWindowCalculator_Computes_Six_Themes_Five_Cards_All_Controls_And_AutoDownscale()
+    public void SettingsWindowCalculator_Computes_Six_Themes_Six_Cards_All_Controls_And_AutoDownscale()
     {
         var layout = SettingsWindowCalculator.Compute(dpiScale: 1.25);
         Assert.Equal(6, layout.ThemeCards.Count);
-        Assert.Equal(5, layout.GeneralCards.Count);
+        Assert.Equal(6, layout.GeneralCards.Count);
         Assert.True(layout.GeneralCards[^1].Bottom < layout.HotkeyTitleRect.Y);
         Assert.Equal(7, layout.HotkeyRows.Count);
 
@@ -268,7 +268,7 @@ public sealed class UiAndIconTests
         Assert.Equal(3, layout.AutoUpdateIntervalPills.Count);
         foreach (var ip in layout.AutoUpdateIntervalPills)
         {
-            Assert.True(layout.GeneralCards[4].Contains(ip.Rect.CenterX, ip.Rect.CenterY));
+            Assert.True(layout.GeneralCards[5].Contains(ip.Rect.CenterX, ip.Rect.CenterY));
             Assert.True(ip.Rect.Right < layout.AutoUpdateToggleRect.X);
             Assert.Equal(new SettingsHit("auto_update_interval", ip.Hours.ToString()),
                 SettingsWindowCalculator.HitTest(layout, ip.Rect.CenterX, ip.Rect.CenterY));
@@ -277,11 +277,24 @@ public sealed class UiAndIconTests
         Assert.Contains("最終確認", SettingsWindowCalculator.BuildAutoUpdateDescription(AutoUpdateSettings.Default, new DateTimeOffset(2026, 12, 20, 12, 34, 0, TimeSpan.Zero), null));
         Assert.Contains("自動で更新を確認しません", SettingsWindowCalculator.BuildAutoUpdateDescription(AutoUpdateSettings.Default, null, "unavailable"));
         Assert.Equal(new SettingsHit("update"), SettingsWindowCalculator.HitTest(layout, layout.UpdateBtnRect.CenterX, layout.UpdateBtnRect.CenterY));
-        Assert.True(layout.GeneralCards[4].Contains(layout.AutoUpdateToggleRect.CenterX, layout.AutoUpdateToggleRect.CenterY));
+        Assert.True(layout.GeneralCards[5].Contains(layout.AutoUpdateToggleRect.CenterX, layout.AutoUpdateToggleRect.CenterY));
         Assert.Equal(new SettingsHit("monitor_mode", AppSettings.MonitorModeCursor), SettingsWindowCalculator.HitTest(layout, layout.MonitorCursorPillRect.CenterX, layout.MonitorCursorPillRect.CenterY));
         Assert.Equal(new SettingsHit("monitor_mode", AppSettings.MonitorModeActiveWindow), SettingsWindowCalculator.HitTest(layout, layout.MonitorActivePillRect.CenterX, layout.MonitorActivePillRect.CenterY));
         Assert.Equal(new SettingsHit("hide_mode", AppSettings.HideModeMinimize), SettingsWindowCalculator.HitTest(layout, layout.HideModeMinimizePillRect.CenterX, layout.HideModeMinimizePillRect.CenterY));
         Assert.Equal(new SettingsHit("hide_mode", AppSettings.HideModeHide), SettingsWindowCalculator.HitTest(layout, layout.HideModeHidePillRect.CenterX, layout.HideModeHidePillRect.CenterY));
+
+        var touchpad = layout.GeneralCards[4];
+        Assert.Equal([0, 3, 4], layout.SwipeFingersPills.Select(p => p.Fingers));
+        Assert.Equal(AppSettings.ValidTouchpadSwipeTravels, layout.SwipeTravelPills.Select(p => p.Travel));
+        Assert.All(layout.SwipeFingersPills, p => Assert.Equal(new SettingsHit("swipe_fingers", p.Fingers.ToString()), SettingsWindowCalculator.HitTest(layout, p.Rect.CenterX, p.Rect.CenterY)));
+        Assert.All(layout.SwipeTravelPills, p => Assert.Equal(new SettingsHit("swipe_travel", p.Travel), SettingsWindowCalculator.HitTest(layout, p.Rect.CenterX, p.Rect.CenterY)));
+        Assert.Equal(new SettingsHit("touchpad_settings"), SettingsWindowCalculator.HitTest(layout, layout.TouchpadSettingsBtnRect.CenterX, layout.TouchpadSettingsBtnRect.CenterY));
+        // 2 段のどれもカードに収まり、互いに重ならない
+        var row1 = layout.SwipeFingersPills.Select(p => p.Rect).ToArray();
+        var row2 = layout.SwipeTravelPills.Select(p => p.Rect).Prepend(layout.SwipeTravelLabelRect).Append(layout.TouchpadSettingsBtnRect).ToArray();
+        Assert.All(row1.Concat(row2), r => Assert.True(r.X > touchpad.X && r.Right < touchpad.Right && r.Y > touchpad.Y && r.Bottom < touchpad.Bottom));
+        Assert.All(row1.Zip(row1.Skip(1)).Concat(row2.Zip(row2.Skip(1))), p => Assert.True(p.First.Right <= p.Second.X));
+        Assert.True(row1.Max(r => r.Bottom) < row2.Min(r => r.Y));
 
         var hk0 = layout.HotkeyRows[0];
         Assert.Equal(new SettingsHit("hotkey", "", hk0.Action), SettingsWindowCalculator.HitTest(layout, hk0.PillRect.CenterX, hk0.PillRect.CenterY));

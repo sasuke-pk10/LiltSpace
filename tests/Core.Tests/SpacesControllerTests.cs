@@ -228,6 +228,42 @@ public sealed partial class SpacesControllerTests
             onFinished?.Invoke();
         }
         public void CancelSpaceTransition() => SlideCancelCount++;
+
+        // 指に追従する表示。離したときの行き先はテストが決める
+        public bool IsSwipeActive { get; set; }
+        public bool SwipeAvailable { get; set; } = true;
+        public int SwipeReleaseSlot { get; set; }
+        public int TouchpadSwipeFingers { get; private set; } = -1;
+        public SwipeScene? LastSwipeScene { get; private set; }
+        public double LastSwipeTravelMm { get; private set; }
+        public Action? PendingSwipeFinish { get; private set; }
+        public bool TouchpadPresent { get; set; } = true;
+        public bool SetTouchpadSwipe(int fingers)
+        {
+            TouchpadSwipeFingers = fingers;
+            return fingers != 0 && TouchpadPresent;
+        }
+        public void ClaimForegroundRight() => Events.Add("claim_foreground");
+        public bool BeginSwipe(SwipeScene scene, double startedMs, double travelMm)
+        {
+            LastSwipeScene = scene;
+            LastSwipeTravelMm = travelMm;
+            Events.Add($"swipe_begin:{startedMs}");
+            return IsSwipeActive = SwipeAvailable;
+        }
+        public void DragSwipe(double offsetMm, double timeMs) => Events.Add($"swipe_drag:{offsetMm}@{timeMs}");
+        public int ReleaseSwipe(double offsetMm, double velocityMmPerSec)
+        {
+            Events.Add($"swipe_release:{offsetMm}:{velocityMmPerSec}");
+            return SwipeReleaseSlot;
+        }
+        public void LandSwipe(int slot, SlideLanding? landing, Action? onFinished)
+        {
+            Events.Add($"swipe_land:{slot}");
+            LastLanding = landing;
+            PendingSwipeFinish = onFinished;
+        }
+        public void ReturnSwipe() => Events.Add("swipe_return");
         public void PruneSpaceSnapshots(HashSet<int> validSpaceIds, HashSet<long>? validWindowHandles = null) { }
         public void ClearFullSpaceSnapshots() { }
         public void InvalidateSpaceSnapshot(int spaceId) { }

@@ -67,7 +67,7 @@ v1.2.0 の画像と説明文（1 枚につき 200 文字まで）：
 
 ### 審査員向けメモ（Notes for certification — そのまま英語でコピペ可能）
 
-`runFullTrust` およびタスクバークリック検知用 `WH_MOUSE_LL` の利用目的を明確に伝えておくと、審査がスムーズに通ります：
+`runFullTrust`、タスクバークリック検知用 `WH_MOUSE_LL`、タッチパッドの読み取りの利用目的を明確に伝えておくと、審査がスムーズに通ります：
 
 ```text
 LiltSpace is a native Win32 desktop productivity utility that provides per-monitor independent virtual spaces and a Spaces Overview for Windows 10/11.
@@ -78,13 +78,16 @@ LiltSpace organizes standard Win32 desktop application windows across monitors u
 2. Use of WH_MOUSE_LL (Low-Level Mouse Hook):
 LiltSpace registers a low-level mouse hook strictly to detect mouse clicks over the Windows taskbar area so that clicking a taskbar button belonging to another virtual space smoothly switches to that window's space. Mouse coordinates and click events are never logged, stored, or transmitted.
 
-3. Startup Task:
+3. Touchpad input (Raw Input):
+The "Touchpad swipe" option ("タッチパッドの横スワイプ") is off by default. Only while the user turns it on, LiltSpace reads precision touchpad contact positions through Raw Input (RIDEV_INPUTSINK), including while other apps are in the foreground, solely to move the screen with the user's fingers. Finger positions are never logged, stored, or transmitted.
+
+4. Startup Task:
 The declared desktop:StartupTask ("LiltSpaceStartup") defaults to Enabled="false". Users can opt in via the in-app Settings window or Windows Settings > Apps > Startup, which launches LiltSpace silently to the system tray with "--background".
 
-4. Updates:
+5. Updates:
 When running as an MSIX / Microsoft Store package, LiltSpace never downloads or installs code from outside the Store; its GitHub updater is not used. Updates come exclusively from the Microsoft Store through the official Windows.Services.Store.StoreContext API: the app checks for a Store package update, lets Windows download it in the background when allowed, and installs it only after the user presses "更新して再起動" (Update and restart) in the tray menu or Settings window. Before installing, LiltSpace restores every hidden window and registers itself for restart. The app makes no other network calls and collects no telemetry or personal data. Automatic checks can be turned off in Settings ("自動で更新を確認").
 
-5. How to test quickly:
+6. How to test quickly:
 - Launch LiltSpace from the Start Menu (the Settings window and system tray icon appear).
 - Press Ctrl+Alt+N to add a virtual space on the active monitor.
 - Press Ctrl+Alt+Left / Ctrl+Alt+Right to switch spaces independently per monitor.
