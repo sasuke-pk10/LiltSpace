@@ -51,6 +51,7 @@ public sealed class SettingsAndRecoveryTests : IDisposable
         Assert.Equal("cobalt", first.Settings.Theme);
         Assert.True(first.Settings.RestoreLayoutOnRestart);
         Assert.Equal("minimize", first.Settings.HideMode);
+        Assert.Equal((0, "standard"), (first.Settings.TouchpadSwipeFingers, first.Settings.TouchpadSwipeTravel));
         Assert.Equal(6, AppSettings.ValidThemes.Count);
         Assert.True(first.Settings.EffectiveAutoUpdate.Enabled);
         Assert.Equal(6, first.Settings.EffectiveAutoUpdate.IntervalHours);
@@ -78,9 +79,10 @@ public sealed class SettingsAndRecoveryTests : IDisposable
         }
 
         // 不正 hide_mode と不正テーマ
-        File.WriteAllText(path, """{"theme": "not_a_theme", "hide_mode": "cloak", "auto_update": {"enabled": false, "interval_hours": 12}}""");
+        File.WriteAllText(path, """{"theme": "not_a_theme", "hide_mode": "cloak", "touchpad_swipe_fingers": 5, "auto_update": {"enabled": false, "interval_hours": 12}}""");
         var badVals = SettingsStore.Load(path);
-        Assert.Equal(2, badVals.Problems.Count);
+        Assert.Equal(3, badVals.Problems.Count);
+        Assert.Equal(0, badVals.Settings.TouchpadSwipeFingers);
         Assert.Equal("cobalt", badVals.Settings.Theme);
         Assert.Equal("minimize", badVals.Settings.HideMode);
         Assert.False(badVals.Settings.EffectiveAutoUpdate.Enabled);
@@ -91,6 +93,8 @@ public sealed class SettingsAndRecoveryTests : IDisposable
         {
             Theme = "violet",
             HideMode = AppSettings.HideModeHide,
+            TouchpadSwipeFingers = 4,
+            TouchpadSwipeTravel = AppSettings.SwipeTravelLong,
             RecentThemes = ["violet", "forest"],
             AutoUpdate = new AutoUpdateSettings(Enabled: true, IntervalHours: 24, Repo: "sasuke-pk10/LiltSpace"),
         };
@@ -99,6 +103,7 @@ public sealed class SettingsAndRecoveryTests : IDisposable
         Assert.Empty(afterSave.Problems);
         Assert.Equal("violet", afterSave.Settings.Theme);
         Assert.Equal("hide", afterSave.Settings.HideMode);
+        Assert.Equal((4, "long"), (afterSave.Settings.TouchpadSwipeFingers, afterSave.Settings.TouchpadSwipeTravel));
         Assert.Equal(["violet", "forest"], afterSave.Settings.EffectiveRecentThemes);
         Assert.True(afterSave.Settings.EffectiveAutoUpdate.Enabled);
         Assert.Equal(24, afterSave.Settings.EffectiveAutoUpdate.IntervalHours);

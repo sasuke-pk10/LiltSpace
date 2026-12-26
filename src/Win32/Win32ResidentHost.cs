@@ -130,6 +130,14 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     private string _addSpaceShortcut = "Ctrl+Alt+N";
     private string _removeSpaceShortcut = "Ctrl+Alt+W";
     private bool _startupEnabled;
+    private const string TimerSwipeWatch = "touchpad_swipe_watch";
+    private const int SwipeWatchMs = 30;
+    /// <summary>報告が途絶えてから、権限の高いアプリに遮られたか確かめるまでの時間。</summary>
+    private const double SwipeCutOffMs = 300;
+    private readonly TouchpadRawInput _touchpad = new();
+    private SwipeStage? _swipeStage;
+    private SwipeRecognizer? _swipe;
+    private nint _swipeDevice;
     private UpdateUiState _updateState = UpdateUiState.Idle;
 
     /// <summary>ドラッグ開始時に撮ったウィンドウの画像を、ドロップ時に撮り直さず使える時間。</summary>
@@ -934,8 +942,11 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         bool cacheSourceSnapshot = true,
         bool preferCachedSource = false)
     {
+        // スワイプで切り替えた直後は、落ち着く前の画面を記録に残さない
+        var landing = _swipeStage?.IsLandingOn(monitor.Id) == true;
+        StopSwipe();
         _slideMonitorId = monitor.Id;
-        _slide.Begin(monitor, direction, sourceSpaceId, sourceWindowHandles?.ToList(), cacheSourceSnapshot, preferCachedSource);
+        _slide.Begin(monitor, direction, sourceSpaceId, sourceWindowHandles?.ToList(), cacheSourceSnapshot && !landing, preferCachedSource || landing);
     }
 
     public void AnimateSpaceTransition(
@@ -946,7 +957,11 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         SlideLanding? landing = null) =>
         _slide.Animate(_slideMonitorId, targetSpaceId, targetWindowHandles?.ToList(), onPanStarted, onFinished, landing);
 
-    public void CancelSpaceTransition() => _slide.Cancel();
+    public void CancelSpaceTransition()
+    {
+        StopSwipe();
+        _slide.Cancel();
+    }
 
     public void PruneSpaceSnapshots(HashSet<int> validSpaceIds, HashSet<long>? validWindowHandles = null) =>
         _snapshotCache.Prune(validSpaceIds, validWindowHandles);
@@ -1111,6 +1126,18 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public void OpenFolder(string directory)
     {
         try { Win32WindowControl.OpenFolderInExplorer(directory); } catch { }
+    }
+
+    public void OpenTouchpadSettings()
+    {
+        try
+        {
+            using var _ = Process.Start(new ProcessStartInfo("ms-settings:devices-touchpad") { UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _onLog?.Invoke($"Windows のタッチパッド設定を開けませんでした: {ex.Message}");
+        }
     }
 
     public void RequestQuit()
@@ -1281,10 +1308,131 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         }
     }
 
+    // --- タッチパッドの横スワイプ ---
+
+    public Action<SwipeUpdate>? OnTouchpadSwipe { get; set; }
+
+    public bool SetTouchpadSwipe(int fingers)
+    {
+        PublishSwipe(_swipe?.Cancel() ?? default);
+        _swipe = null;
+        if (fingers <= 0)
+        {
+            _touchpad.Disable();
+            _swipeStage?.Dispose();
+            _swipeStage = null;
+            return false;
+        }
+        _touchpad.OnFrame = OnTouchpadFrame;
+        _touchpad.OnLog = _onLog;
+        if (!_touchpad.Enable(_hwnd))
+        {
+            _onLog?.Invoke($"タッチパッドの読み取りを始められませんでした（RegisterRawInputDevices {Marshal.GetLastPInvokeError()}）");
+            return false;
+        }
+        _swipeStage ??= new SwipeStage(_snapshotCache, PostUiAction);
+        _swipe = new SwipeRecognizer(fingers);
+        return TouchpadRawInput.IsPresent();
+    }
+
+    public bool IsSwipeActive => _swipeStage?.IsActive == true;
+
+    public bool BeginSwipe(SwipeScene scene, double startedMs, double travelMm)
+    {
+        var interruptsSlide = _slide.IsActiveOn(scene.Monitor.Id);
+        var pending = _slide.CancelForHandover();
+        _slide.CancelPreCover(keepCapture: false);
+        // 切り替え先の前面化がこれから行われるかもしれない
+        if (interruptsSlide) ClaimForegroundRight();
+        return _swipeStage?.Begin(
+            scene, startedMs, travelMm, liveWindows: _hider.ParksWindows(), interruptsSlide, onFinished: interruptsSlide ? pending : null) == true;
+    }
+
+    public void DragSwipe(double offsetMm, double timeMs) => _swipeStage?.Drag(offsetMm, timeMs);
+
+    public int ReleaseSwipe(double offsetMm, double velocityMmPerSec) => _swipeStage?.Release(offsetMm, velocityMmPerSec) ?? 0;
+
+    public void LandSwipe(int slot, SlideLanding? landing, Action? onFinished) => _swipeStage?.Land(slot, landing, onFinished);
+
+    public void ReturnSwipe() => _swipeStage?.Return();
+
+    /// <summary>ほかの方法での切り替えなどが始まるので、スワイプをやめる。続きの指の動きも、離すまで無視する。</summary>
+    private void StopSwipe()
+    {
+        if (_swipe?.IsTracking == true) PublishSwipe(_swipe.Cancel());
+        _swipeStage?.Cancel();
+    }
+
+    /// <summary>
+    /// 次の前面化を Windows に認めてもらう。タッチパッドの指は裏で読んでいるだけなので、
+    /// そのままでは「最後に入力を受けたアプリ」と見なされず、切り替え先のウィンドウを前面にできない。
+    /// </summary>
+    public unsafe void ClaimForegroundRight()
+    {
+        var input = new NativeMethods.INPUT { type = NativeMethods.INPUT_MOUSE, mouseFlags = NativeMethods.MOUSEEVENTF_MOVE };
+        if (NativeMethods.SendInput(1, &input, sizeof(NativeMethods.INPUT)) != 1)
+        {
+            _onLog?.Invoke("スワイプ後の前面化の準備に失敗しました");
+        }
+    }
+
+    private void OnTouchpadFrame(nint device, TouchpadFrame frame)
+    {
+        if (_swipe is null) return;
+        if (device != _swipeDevice)
+        {
+            // 別のタッチパッドの指を、いま動かしている指に混ぜない
+            if (_swipe.IsTracking) return;
+            _swipeDevice = device;
+            _swipe = new SwipeRecognizer(_swipe.Fingers);
+        }
+        PublishSwipe(_swipe.Process(frame));
+    }
+
+    private void WatchSwipe()
+    {
+        if (_swipe is null) return;
+        var now = TouchpadRawInput.NowMs();
+        // 権限の高いアプリが前面に出ると、指を離した報告も届かなくなる。待たずに画面を返す
+        var cutOff = _swipe.SilentMs(now) >= SwipeCutOffMs && IsForegroundOutOfReach();
+        PublishSwipe(cutOff ? _swipe.Cancel() : _swipe.Tick(now));
+    }
+
+    private bool IsForegroundOutOfReach()
+    {
+        var fg = NativeMethods.GetForegroundWindow();
+        if (fg == 0) return false;
+        NativeMethods.GetWindowThreadProcessId(fg, out var pid);
+        return pid != 0 && !_processAccess.CanManage((int)pid);
+    }
+
+    private void PublishSwipe(SwipeUpdate update)
+    {
+        if (update.Phase == SwipePhase.Begin) SetInterval(TimerSwipeWatch, SwipeWatchMs, WatchSwipe);
+        else if (update.Phase is SwipePhase.End or SwipePhase.Cancel) Cancel(TimerSwipeWatch);
+        if (update.Phase != SwipePhase.None) OnTouchpadSwipe?.Invoke(update);
+    }
+
     private nint WndProc(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
         try
         {
+            if (msg == NativeMethods.WM_INPUT)
+            {
+                _touchpad.OnInput(lParam);
+                return NativeMethods.DefWindowProcW(hwnd, msg, wParam, lParam);
+            }
+
+            if (msg == NativeMethods.WM_INPUT_DEVICE_CHANGE)
+            {
+                if (wParam == NativeMethods.GIDC_REMOVAL)
+                {
+                    _touchpad.OnDeviceRemoved(lParam);
+                    if (lParam == _swipeDevice) PublishSwipe(_swipe?.Cancel() ?? default);
+                }
+                return 0;
+            }
+
             if (_taskbarCreatedMsg != 0 && msg == _taskbarCreatedMsg)
             {
                 _trayAdded = false;
@@ -1442,6 +1590,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             try { NativeMethods.UnregisterSuspendResumeNotification(_suspendResumeHandle); } catch { }
             _suspendResumeHandle = 0;
         }
+        _touchpad.Disable();
         StopMouseWatch();
         StopForegroundWatch();
         _windowControl.LockForeground(false);
@@ -1473,6 +1622,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         try { _flyout.Dispose(); } catch { }
         try { _overview.Dispose(); } catch { }
         try { _slide.Dispose(); } catch { }
+        try { _swipeStage?.Dispose(); } catch { }
         try { _hud.Dispose(); } catch { }
         try { _snapshotCache.Dispose(); } catch { }
 

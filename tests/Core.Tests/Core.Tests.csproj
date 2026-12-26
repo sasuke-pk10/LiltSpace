@@ -43,6 +43,10 @@
     <Compile Include="../../src/Win32/OverviewWindowDrop.cs" Link="Win32/OverviewWindowDrop.cs" />
     <Compile Include="../../src/Win32/TrayFlyoutMenu.cs" Link="Win32/TrayFlyoutMenu.cs" />
     <Compile Include="../../src/Win32/SettingsWindow.cs" Link="Win32/SettingsWindow.cs" />
+    <Compile Include="../../src/Win32/TouchpadFrames.cs" Link="Win32/TouchpadFrames.cs" />
+    <Compile Include="../../src/Win32/TouchpadRawInput.cs" Link="Win32/TouchpadRawInput.cs" />
+    <Compile Include="../../src/Win32/SwipeRecognizer.cs" Link="Win32/SwipeRecognizer.cs" />
+    <Compile Include="../../src/Win32/SwipeMotion.cs" Link="Win32/SwipeMotion.cs" />
     <Compile Include="../../src/App/AppPaths.cs" Link="App/AppPaths.cs" />
     <Compile Include="../../src/App/PackageIdentity.cs" Link="App/PackageIdentity.cs" />
     <Compile Include="../../src/App/FileLog.cs" Link="App/FileLog.cs" />
@@ -50,6 +54,7 @@
     <Compile Include="../../src/App/GitHubReleaseUpdater.cs" Link="App/GitHubReleaseUpdater.cs" />
     <Compile Include="../../src/App/UpdateChannel.cs" Link="App/UpdateChannel.cs" />
     <Compile Include="../../src/App/SpacesController.cs" Link="App/SpacesController.cs" />
+    <Compile Include="../../src/App/SpacesController.Swipe.cs" Link="App/SpacesController.Swipe.cs" />
   </ItemGroup>
 
 </Project>

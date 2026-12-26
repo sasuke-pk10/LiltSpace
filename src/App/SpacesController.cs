@@ -10,7 +10,7 @@ namespace LiltSpace.App;
 /// ホットキー・モニター独立スペース切替・画面外退避(Parking)確認・前面/最小化解除追従・タスクバー先行カバー・
 /// VSync スライド遷移・スペース一覧 GUI・5 層リカバリ・再起動時レイアウト復元・テーマ＆ピン留めアイコン連動を統括する。
 /// </summary>
-public sealed class SpacesController
+public sealed partial class SpacesController
 {
     private const int ReconcileIntervalMs = 2000;
     private const int PendingRetryIntervalMs = 3000;
@@ -213,6 +213,8 @@ public sealed class SpacesController
         if (_isStartupEnabledQuery is not null) _platform.SetStartupEnabled(_isStartupEnabledQuery());
 
         var failedHotkeys = RegisterAllHotkeys();
+
+        _platform.SetTouchpadSwipe(_settings.TouchpadSwipeFingers);
 
         LoadRememberedLayouts();
         var restoredLayout = ReconcileCore(showNotice: false, keepInPlace: null).RestoredTopology;
@@ -1146,7 +1148,7 @@ public sealed class SpacesController
 
     private void OnReconcileTick()
     {
-        if (_shuttingDown || _displaySettling || _platform.IsOverviewInteracting) return;
+        if (_shuttingDown || _displaySettling || _platform.IsOverviewInteracting || _platform.IsSwipeActive) return;
         // 前面化への追従を待つ間は取り込まない（新しいダイアログが今のスペースに入ると、追従の切替で隠れてしまう）
         if (_followCandidates.Count > 0) return;
         Reconcile(showNotice: true);
@@ -1154,7 +1156,7 @@ public sealed class SpacesController
 
     private void RetryPendingShowAndParkCheck()
     {
-        if (_shuttingDown || _displaySettling) return;
+        if (_shuttingDown || _displaySettling || _platform.IsSwipeActive) return;
         try { _hider.CheckParked(); } catch { }
         SyncPreCoverArmed();
 
@@ -2100,7 +2102,8 @@ public sealed class SpacesController
         bool cacheSourceSnapshot = true,
         bool preferCachedSource = false,
         bool transitionAlreadyBegun = false,
-        bool refreshOverview = true)
+        bool refreshOverview = true,
+        int swipeSlot = 0)
     {
         _timers.Cancel(TimerPreFocus);
         _timers.Cancel(TimerDelayedFocus);
@@ -2118,7 +2121,7 @@ public sealed class SpacesController
         if (plan is null) return false;
         var landing = useSlide ? new ShowLanding() : null;
 
-        if (useSlide && !transitionAlreadyBegun)
+        if (useSlide && !transitionAlreadyBegun && swipeSlot == 0)
         {
             _platform.BeginSpaceTransition(
                 monitor,
@@ -2131,7 +2134,7 @@ public sealed class SpacesController
 
         if (!ApplyPlan(plan, before, _platform.GetAllMonitors(), deferPostJournal: useSlide, landing))
         {
-            if (useSlide) _platform.CancelSpaceTransition();
+            if (useSlide && swipeSlot == 0) _platform.CancelSpaceTransition();
             return false;
         }
 
@@ -2156,22 +2159,31 @@ public sealed class SpacesController
                 });
             }
 
-            _platform.AnimateSpaceTransition(
-                targetSpaceId,
-                targetHandles,
-                onPanStarted: () => _platform.ShowOverlay(monitor, statusAfter),
-                onFinished: () =>
+            void OnFinished()
+            {
+                _platform.ShowOverlay(monitor, statusAfter);
+                if (focusTarget is long f && f > 0 && !ShouldYieldFocusToUserSwitch())
                 {
-                    _platform.ShowOverlay(monitor, statusAfter);
-                    if (focusTarget is long f && f > 0 && !ShouldYieldFocusToUserSwitch())
-                    {
-                        _platform.TryActivateWindow(f, restoreMinimized: false, behindOverlay: false);
-                    }
-                },
-                landing: new SlideLanding(
-                    landing!.Handles,
-                    landing.RestoresMinimized,
-                    notLanded => _log?.Warn($"切替先ウィンドウの着地を待ちきれずに撮影しました (未着地={notLanded.Count}/{landing.Handles.Count})")));
+                    _platform.TryActivateWindow(f, restoreMinimized: false, behindOverlay: false);
+                }
+            }
+            var slideLanding = new SlideLanding(
+                landing!.Handles,
+                landing.RestoresMinimized,
+                notLanded => _log?.Warn($"切替先ウィンドウの着地を待ちきれませんでした (未着地={notLanded.Count}/{landing.Handles.Count})"));
+            if (swipeSlot != 0)
+            {
+                _platform.LandSwipe(swipeSlot, slideLanding, OnFinished);
+            }
+            else
+            {
+                _platform.AnimateSpaceTransition(
+                    targetSpaceId,
+                    targetHandles,
+                    onPanStarted: () => _platform.ShowOverlay(monitor, statusAfter),
+                    onFinished: OnFinished,
+                    landing: slideLanding);
+            }
         }
         else
         {

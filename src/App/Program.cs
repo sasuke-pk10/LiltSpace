@@ -306,6 +306,7 @@ public static class Program
             host.OnTaskbarMouseDown = controller.OnTaskbarMouseDown;
             host.OnTaskbarMouseUp = controller.OnTaskbarMouseUp;
             host.OnOtherMouseDown = controller.OnNonTaskbarMouseDown;
+            host.OnTouchpadSwipe = controller.OnTouchpadSwipe;
             host.OnOpenOverview = controller.ToggleOverview;
             host.OnOverviewHidden = controller.OnOverviewHidden;
             host.OnOpenSettings = controller.OpenSettings;
@@ -330,6 +331,9 @@ public static class Program
             host.SettingsCallbacks.OnSetRestoreLayout = controller.SetRestoreLayoutOnRestart;
             host.SettingsCallbacks.OnSetTargetMonitorMode = controller.SetTargetMonitorMode;
             host.SettingsCallbacks.OnSetHideMode = controller.SetHideMode;
+            host.SettingsCallbacks.OnSetTouchpadSwipeFingers = controller.SetTouchpadSwipeFingers;
+            host.SettingsCallbacks.OnSetTouchpadSwipeTravel = controller.SetTouchpadSwipeTravel;
+            host.SettingsCallbacks.OnOpenTouchpadSettings = host.OpenTouchpadSettings;
             host.SettingsCallbacks.OnChangeHotkey = controller.UpdateHotkey;
             host.SettingsCallbacks.OnResetHotkeys = controller.ResetHotkeysToDefault;
             host.SettingsCallbacks.OnOpenSettingsFolder = () => host.OpenFolder(AppPaths.DataDir);

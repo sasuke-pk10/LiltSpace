@@ -101,6 +101,7 @@ public sealed class Win32SlideTransition : IDisposable
     private Thread? _vsyncThread;
 
     public bool IsActive => _active;
+    public bool IsActiveOn(string monitorId) => _active && string.Equals(_activeMonitorId, monitorId, StringComparison.Ordinal);
     public bool IsPreCoverActive => _preCoverActive;
     public string LastBeginSource => _lastBeginSource;
 
@@ -397,7 +398,7 @@ public sealed class Win32SlideTransition : IDisposable
         bool cacheSourceSnapshot = true,
         bool preferCachedSource = false)
     {
-        var interruptedSameMon = _active && string.Equals(_activeMonitorId, monitor.Id, StringComparison.Ordinal);
+        var interruptedSameMon = IsActiveOn(monitor.Id);
         // 同一モニターの連続切替では隠さず、表示中のフレームを次の旧画面にする
         // （隠すと素のデスクトップが見え、撮り直すと着地途中の画面が写る）
         var shownFrame = interruptedSameMon ? DetachShownFrame(monitor.WorkArea) : null;
@@ -625,7 +626,7 @@ public sealed class Win32SlideTransition : IDisposable
         return NativeMethods.MonitorFromPoint(center, NativeMethods.MONITOR_DEFAULTTONULL);
     }
 
-    private static bool HasLanded(nint hwnd, nint targetMonitor) =>
+    internal static bool HasLanded(nint hwnd, nint targetMonitor) =>
         targetMonitor != 0 &&
         NativeMethods.IsWindowVisible(hwnd) &&
         !NativeMethods.IsIconic(hwnd) &&
@@ -865,6 +866,14 @@ public sealed class Win32SlideTransition : IDisposable
     }
 
     public void Cancel() => Stop(hideWindow: true);
+
+    /// <summary>途中でやめる。終わったあとに行うはずだった処理は、引き継ぐ側へ渡す。</summary>
+    public Action? CancelForHandover()
+    {
+        var pending = _onFinished;
+        Cancel();
+        return pending;
+    }
 
     private void Stop(bool hideWindow)
     {

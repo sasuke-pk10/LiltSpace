@@ -63,6 +63,7 @@ public static unsafe class NativeMethods
     public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
     public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     public const uint PM_NOREMOVE = 0x0000;
+    public const uint PM_REMOVE = 0x0001;
     public const int HC_ACTION = 0;
     public const uint SHCNE_UPDATEITEM = 0x00002000;
     public const uint SHCNE_ASSOCCHANGED = 0x08000000;
@@ -141,6 +142,7 @@ public static unsafe class NativeMethods
     public const uint WM_SHOW_SETTINGS_SIGNAL = WM_APP + 6;
     public const uint WM_APP_TASKBAR_MOUSE = WM_APP + 7;
     public const uint WM_APP_INVOKE = WM_APP + 8;
+    public const uint WM_SWIPE_WAKE = WM_APP + 9;
 
     public const int HTCLIENT = 1;
     public const uint TME_LEAVE = 0x00000002;
@@ -417,6 +419,7 @@ public static unsafe class NativeMethods
     // --- user32.dll ---
     [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, nint lParam);
     [DllImport("user32.dll")] public static extern bool IsWindow(nint hwnd);
+    [DllImport("user32.dll")] public static extern nint GetShellWindow();
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(nint hwnd);
     [DllImport("user32.dll")] public static extern bool IsIconic(nint hwnd);
     [DllImport("user32.dll")] public static extern bool IsZoomed(nint hwnd);
@@ -769,4 +772,103 @@ public static unsafe class NativeMethods
         var v = (int)(((long)val >> 16) & 0xFFFF);
         return v >= 0x8000 ? v - 0x10000 : v;
     }
+
+    [StructLayout(LayoutKind.Explicit, Size = 40)]
+    public struct INPUT
+    {
+        [FieldOffset(0)] public uint type;
+        // MOUSEINPUT の必要な項目だけ
+        [FieldOffset(20)] public uint mouseFlags;
+    }
+
+    public const uint INPUT_MOUSE = 0;
+    public const uint MOUSEEVENTF_MOVE = 0x0001;
+
+    [DllImport("user32.dll", SetLastError = true)] public static extern uint SendInput(uint cInputs, INPUT* pInputs, int cbSize);
+
+    // --- Raw Input / HID（精密タッチパッド） ---
+    public const uint WM_INPUT = 0x00FF;
+    public const uint WM_INPUT_DEVICE_CHANGE = 0x00FE;
+    public const uint GIDC_REMOVAL = 2;
+    public const uint RIDEV_REMOVE = 0x00000001;
+    public const uint RIDEV_INPUTSINK = 0x00000100;
+    public const uint RIDEV_DEVNOTIFY = 0x00002000;
+    public const uint RID_INPUT = 0x10000003;
+    public const uint RIDI_PREPARSEDDATA = 0x20000005;
+    public const uint RIDI_DEVICEINFO = 0x2000000B;
+    public const uint RIM_TYPEHID = 2;
+    public const int HidP_Input = 0;
+    public const int HIDP_STATUS_SUCCESS = 0x00110000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTDEVICE
+    {
+        public ushort usUsagePage, usUsage;
+        public uint dwFlags;
+        public nint hwndTarget;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTDEVICELIST
+    {
+        public nint hDevice;
+        public uint dwType;
+    }
+
+    /// <summary>RID_DEVICE_INFO の HID の場合。共用体の最大はキーボードなので、全体は 32 バイトになる。</summary>
+    [StructLayout(LayoutKind.Sequential, Size = 32)]
+    public struct RID_DEVICE_INFO_HID
+    {
+        public uint cbSize, dwType, dwVendorId, dwProductId, dwVersionNumber;
+        public ushort usUsagePage, usUsage;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RAWINPUTHEADER
+    {
+        public uint dwType, dwSize;
+        public nint hDevice;
+        public nuint wParam;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 64)]
+    public struct HIDP_CAPS
+    {
+        [FieldOffset(46)] public ushort NumberInputButtonCaps;
+        [FieldOffset(48)] public ushort NumberInputValueCaps;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 72)]
+    public struct HIDP_VALUE_CAPS
+    {
+        [FieldOffset(0)] public ushort UsagePage;
+        [FieldOffset(6)] public ushort LinkCollection;
+        [FieldOffset(32)] public uint UnitsExp;
+        [FieldOffset(36)] public uint Units;
+        [FieldOffset(40)] public int LogicalMin;
+        [FieldOffset(44)] public int LogicalMax;
+        [FieldOffset(48)] public int PhysicalMin;
+        [FieldOffset(52)] public int PhysicalMax;
+        [FieldOffset(56)] public ushort Usage;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 72)]
+    public struct HIDP_BUTTON_CAPS
+    {
+        [FieldOffset(0)] public ushort UsagePage;
+        [FieldOffset(6)] public ushort LinkCollection;
+        [FieldOffset(12)] public byte IsRange;
+        [FieldOffset(56)] public ushort UsageMin;
+        [FieldOffset(58)] public ushort UsageMax;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool RegisterRawInputDevices(ref RAWINPUTDEVICE pRawInputDevices, uint uiNumDevices, uint cbSize);
+    [DllImport("user32.dll")] public static extern uint GetRawInputData(nint hRawInput, uint uiCommand, byte* pData, ref uint pcbSize, uint cbSizeHeader);
+    [DllImport("user32.dll", SetLastError = true)] public static extern uint GetRawInputDeviceList(RAWINPUTDEVICELIST* pRawInputDeviceList, ref uint puiNumDevices, uint cbSize);
+    [DllImport("user32.dll")] public static extern uint GetRawInputDeviceInfoW(nint hDevice, uint uiCommand, byte* pData, ref uint pcbSize);
+    [DllImport("hid.dll")] public static extern int HidP_GetCaps(byte* preparsedData, out HIDP_CAPS capabilities);
+    [DllImport("hid.dll")] public static extern int HidP_GetValueCaps(int reportType, HIDP_VALUE_CAPS* valueCaps, ref ushort valueCapsLength, byte* preparsedData);
+    [DllImport("hid.dll")] public static extern int HidP_GetButtonCaps(int reportType, HIDP_BUTTON_CAPS* buttonCaps, ref ushort buttonCapsLength, byte* preparsedData);
+    [DllImport("hid.dll")] public static extern int HidP_GetUsageValue(int reportType, ushort usagePage, ushort linkCollection, ushort usage, out uint usageValue, byte* preparsedData, byte* report, uint reportLength);
+    [DllImport("hid.dll")] public static extern int HidP_GetUsages(int reportType, ushort usagePage, ushort linkCollection, ushort* usageList, ref uint usageLength, byte* preparsedData, byte* report, uint reportLength);
 }

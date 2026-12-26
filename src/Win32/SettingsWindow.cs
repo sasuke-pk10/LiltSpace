@@ -10,6 +10,9 @@ public sealed class SettingsWindowCallbacks
     public Action<bool>? OnSetRestoreLayout { get; set; }
     public Action<string>? OnSetTargetMonitorMode { get; set; }
     public Action<string>? OnSetHideMode { get; set; }
+    public Action<int>? OnSetTouchpadSwipeFingers { get; set; }
+    public Action<string>? OnSetTouchpadSwipeTravel { get; set; }
+    public Action? OnOpenTouchpadSettings { get; set; }
     public Func<HotkeyAction, Hotkey, (bool Ok, string? Error)>? OnChangeHotkey { get; set; }
     public Action? OnResetHotkeys { get; set; }
     public Action? OnOpenSettingsFolder { get; set; }
@@ -23,6 +26,8 @@ public sealed class SettingsWindowCallbacks
 public sealed record SettingsThemeCard(string ThemeId, string DisplayName, LayoutRect Rect);
 public sealed record SettingsHotkeyRow(HotkeyAction Action, string Label, LayoutRect RowRect, LayoutRect PillRect);
 public sealed record SettingsIntervalPill(int Hours, string Label, LayoutRect Rect);
+public sealed record SettingsSwipeFingersPill(int Fingers, string Label, LayoutRect Rect);
+public sealed record SettingsSwipeTravelPill(string Travel, string Label, LayoutRect Rect);
 
 public sealed record SettingsWindowLayout(
     int Width,
@@ -42,6 +47,10 @@ public sealed record SettingsWindowLayout(
     LayoutRect MonitorActivePillRect,
     LayoutRect HideModeMinimizePillRect,
     LayoutRect HideModeHidePillRect,
+    IReadOnlyList<SettingsSwipeFingersPill> SwipeFingersPills,
+    LayoutRect SwipeTravelLabelRect,
+    IReadOnlyList<SettingsSwipeTravelPill> SwipeTravelPills,
+    LayoutRect TouchpadSettingsBtnRect,
     LayoutRect HotkeyTitleRect,
     IReadOnlyList<SettingsHotkeyRow> HotkeyRows,
     LayoutRect StatusRect,
@@ -59,7 +68,8 @@ public static class SettingsWindowCalculator
 {
     public const int BaseWidth = 620;
     public const int ThemeCols = 3;
-    public const int GeneralCardCount = 5;
+    public const int GeneralCardCount = 6;
+    private const int TouchpadCardIndex = 4;
     public const double MinLayoutScale = 0.6;
 
     public static readonly IReadOnlyList<(int Hours, string Label, int WidthPx)> AutoUpdateIntervalOptions =
@@ -68,6 +78,24 @@ public static class SettingsWindowCalculator
         (6, "6時間", 48),
         (24, "24時間", 56),
     ];
+
+    public static readonly IReadOnlyList<(int Fingers, string Label)> SwipeFingersOptions = [(0, "オフ"), (3, "3本指"), (4, "4本指")];
+
+    public static readonly IReadOnlyList<(string Travel, string Label)> SwipeTravelOptions =
+    [
+        (AppSettings.SwipeTravelShort, "少なめ"),
+        (AppSettings.SwipeTravelStandard, "標準"),
+        (AppSettings.SwipeTravelLong, "大きめ"),
+    ];
+
+    /// <summary>Windows 標準のスワイプは止められず同時に動くので、オンの間はその切り方を案内する。</summary>
+    public static string BuildTouchpadDescription(int fingers) => fingers == 0
+        ? "指の動きに合わせて隣のスペースへ動きます"
+        : $"Windows の{fingers}本指の左右スワイプは「何もしない」にしてください";
+
+    /// <summary>開いた Windows の設定で、どこを変えればよいか。左右だけの項目は、最初の画面にはない。</summary>
+    public static string BuildTouchpadGuide(int fingers) =>
+        $"「高度なジェスチャ」で、{(fingers == 0 ? "使う本数" : $"{fingers}本指")}の左方向・右方向のスワイプを「何もしない」にしてください";
 
     public static string BuildAutoUpdateDescription(AutoUpdateSettings au, DateTimeOffset? lastCheckedAt, string? unavailable)
     {
@@ -113,7 +141,7 @@ public static class SettingsWindowCalculator
         var themeTop = themeTitleRect.Bottom + titleGap;
         var themeGap = Px(8, s);
         var themeCardW = (contentW - themeGap * (ThemeCols - 1)) / ThemeCols;
-        var themeCardH = Px(44, s);
+        var themeCardH = Px(42, s);
         var themes = ThemeCatalog.All();
         var themeCards = new List<SettingsThemeCard>(themes.Count);
         for (var i = 0; i < themes.Count; i++)
@@ -126,23 +154,25 @@ public static class SettingsWindowCalculator
         }
         var themeBottom = themeCards.Count > 0 ? themeCards.Max(tc => tc.Rect.Bottom) : themeTop;
 
-        // セクション 2: 一般（Windows 11 設定アプリ風の 5 枚スタックカード）
-        var generalTitleRect = new LayoutRect(padX, themeBottom + Px(14, s), contentW, titleH);
-        var cardH = Px(52, s);
+        // セクション 2: 一般（Windows 11 設定アプリ風のスタックカード。タッチパッドだけ 2 段）
+        var generalTitleRect = new LayoutRect(padX, themeBottom + Px(12, s), contentW, titleH);
+        var cardH = Px(48, s);
         var cardGap = Px(2, s);
         var innerPad = Px(16, s);
         var cards = new List<LayoutRect>(GeneralCardCount);
         var cy = generalTitleRect.Bottom + titleGap;
         for (var i = 0; i < GeneralCardCount; i++)
         {
-            cards.Add(new LayoutRect(padX, cy, contentW, cardH));
-            cy += cardH + cardGap;
+            var h0 = i == TouchpadCardIndex ? cardH + Px(32, s) : cardH;
+            cards.Add(new LayoutRect(padX, cy, contentW, h0));
+            cy += h0 + cardGap;
         }
         var startupCard = cards[0];
         var restoreCard = cards[1];
         var monitorCard = cards[2];
         var hideCard = cards[3];
-        var autoUpdateCard = cards[4];
+        var touchpadCard = cards[TouchpadCardIndex];
+        var autoUpdateCard = cards[5];
 
         var toggleW = Px(40, s);
         var toggleH = Px(20, s);
@@ -179,12 +209,28 @@ public static class SettingsWindowCalculator
         var hidePill = new LayoutRect(padX + contentW - innerPad - hidePillW, hidePillY, hidePillW, pillH);
         var minimizePill = new LayoutRect(hidePill.X - pillGap - minimizePillW, hidePillY, minimizePillW, pillH);
 
+        // タッチパッド: 上の段で本数、下の段で指を動かす量と Windows の設定への入口
+        var swipePillW = Px(58, s);
+        var swipeRight = padX + contentW - innerPad;
+        LayoutRect SwipePill(int right, int fromRight, int y, int height) =>
+            new(right - swipePillW - fromRight * (swipePillW + pillGap), y, swipePillW, height);
+        var fingersPills = SwipeFingersOptions
+            .Select((o, i) => new SettingsSwipeFingersPill(o.Fingers, o.Label, SwipePill(swipeRight, SwipeFingersOptions.Count - 1 - i, touchpadCard.Y + (cardH - pillH) / 2, pillH)))
+            .ToArray();
+        var travelY = touchpadCard.Y + cardH - Px(2, s);
+        var touchpadBtn = new LayoutRect(swipeRight - Px(150, s), travelY, Px(150, s), intervalPillH);
+        var travelLabel = new LayoutRect(padX + innerPad, travelY, Px(92, s), intervalPillH);
+        var travelRight = travelLabel.Right + SwipeTravelOptions.Count * swipePillW + (SwipeTravelOptions.Count - 1) * pillGap;
+        var travelPills = SwipeTravelOptions
+            .Select((o, i) => new SettingsSwipeTravelPill(o.Travel, o.Label, SwipePill(travelRight, SwipeTravelOptions.Count - 1 - i, travelY, intervalPillH)))
+            .ToArray();
+
         // セクション 3: ショートカットキー（1 枚のカードに区切り線で並べる）
-        var hotkeyTitleRect = new LayoutRect(padX, cards[^1].Bottom + Px(14, s), contentW, titleH);
+        var hotkeyTitleRect = new LayoutRect(padX, cards[^1].Bottom + Px(12, s), contentW, titleH);
         var hkTop = hotkeyTitleRect.Bottom + titleGap;
-        var hkRowH = Px(34, s);
+        var hkRowH = Px(30, s);
         var hkPillW = Px(188, s);
-        var hkPillH = Px(26, s);
+        var hkPillH = Px(24, s);
         var hkRows = new List<SettingsHotkeyRow>(HotkeyDefinitions.Count);
         for (var i = 0; i < HotkeyDefinitions.Count; i++)
         {
@@ -211,6 +257,7 @@ public static class SettingsWindowCalculator
             generalTitleRect, cards,
             startupToggle, restoreToggle, autoUpdateToggle, intervalPills, cursorPill, activePill,
             minimizePill, hidePill,
+            fingersPills, travelLabel, travelPills, touchpadBtn,
             hotkeyTitleRect, hkRows, statusRect,
             resetBtn, folderBtn, restartBtn, closeBtn);
     }
@@ -253,6 +300,15 @@ public static class SettingsWindowCalculator
         if (layout.MonitorActivePillRect.Contains(x, y)) return new SettingsHit("monitor_mode", AppSettings.MonitorModeActiveWindow);
         if (layout.HideModeMinimizePillRect.Contains(x, y)) return new SettingsHit("hide_mode", AppSettings.HideModeMinimize);
         if (layout.HideModeHidePillRect.Contains(x, y)) return new SettingsHit("hide_mode", AppSettings.HideModeHide);
+        foreach (var fp in layout.SwipeFingersPills)
+        {
+            if (fp.Rect.Contains(x, y)) return new SettingsHit("swipe_fingers", fp.Fingers.ToString());
+        }
+        foreach (var tp in layout.SwipeTravelPills)
+        {
+            if (tp.Rect.Contains(x, y)) return new SettingsHit("swipe_travel", tp.Travel);
+        }
+        if (layout.TouchpadSettingsBtnRect.Contains(x, y)) return new SettingsHit("touchpad_settings");
         foreach (var hr in layout.HotkeyRows)
         {
             if (hr.PillRect.Contains(x, y)) return new SettingsHit("hotkey", "", hr.Action);
@@ -268,11 +324,12 @@ public static class SettingsWindowCalculator
 /// <summary>
 /// Windows 11 ダーク Fluent 調ネイティブ Win32 + GDI+ 設定ウィンドウ（Python v1.4.1 完全準拠）。
 /// DWM ダークタイトルバー（#202020）・AUMID/Relaunch* ピン留め対応・3×2 テーマカード・
-/// 5 枚スタックカード・ヘッダーの更新ボタン・ショートカット変更・自動作業領域縮小を備える。
+/// スタックカード・ヘッダーの更新ボタン・ショートカット変更・自動作業領域縮小を備える。
 /// </summary>
 public sealed class Win32SettingsWindow : IDisposable
 {
     private const uint HeadingArgb = 0xFFECECEC;
+    private const uint DisabledTextArgb = 0xFF6E6E72;
 
     private readonly NativeMethods.WndProc _wndProcDelegate;
     private readonly string _className;
@@ -678,7 +735,7 @@ public sealed class Win32SettingsWindow : IDisposable
                 GdiPlusHelper.DrawText(g, fam, tc.DisplayName, textRect, 11.2f * s, selected ? primary : secondary, bold: selected);
             }
 
-            // セクション 2: 一般（4 枚スタックカード）
+            // セクション 2: 一般
             Heading("一般", l.GeneralTitleRect);
             foreach (var card in l.GeneralCards)
             {
@@ -688,7 +745,8 @@ public sealed class Win32SettingsWindow : IDisposable
             var restoreCard = l.GeneralCards[1];
             var monitorCard = l.GeneralCards[2];
             var hideCard = l.GeneralCards[3];
-            var autoUpdateCard = l.GeneralCards[4];
+            var touchpadCard = l.GeneralCards[4];
+            var autoUpdateCard = l.GeneralCards[5];
 
             CardText(startupCard, "Windows 起動時に自動で開始", "サインインすると LiltSpace を常駐させます", l.StartupToggleRect.X);
             DrawToggleSwitch(g, l.StartupToggleRect, _startupEnabled, _hover.Kind == "startup", theme);
@@ -696,7 +754,7 @@ public sealed class Win32SettingsWindow : IDisposable
             CardText(restoreCard, "終了後もスペース構成を記憶", "同じサインイン中にアプリを開き直すと戻します", l.RestoreToggleRect.X);
             DrawToggleSwitch(g, l.RestoreToggleRect, _settings.RestoreLayoutOnRestart, _hover.Kind == "restore", theme);
 
-            CardText(monitorCard, "切り替えの対象モニター", "ショートカットで操作するモニターの決め方", l.MonitorCursorPillRect.X);
+            CardText(monitorCard, "切り替えの対象モニター", "キーやスワイプで操作するモニターの決め方", l.MonitorCursorPillRect.X);
             var isCursorMode = !string.Equals(_settings.TargetMonitorMode, AppSettings.MonitorModeActiveWindow, StringComparison.OrdinalIgnoreCase);
             DrawSegmentPill(g, fam, l.MonitorCursorPillRect, "カーソル位置", isCursorMode,
                 _hover.Kind == "monitor_mode" && _hover.Value == AppSettings.MonitorModeCursor, theme, s);
@@ -709,6 +767,29 @@ public sealed class Win32SettingsWindow : IDisposable
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeMinimize, theme, s);
             DrawSegmentPill(g, fam, l.HideModeHidePillRect, "タスクバーからも隠す", !isMinimizeMode,
                 _hover.Kind == "hide_mode" && _hover.Value == AppSettings.HideModeHide, theme, s);
+
+            CardText(touchpadCard with { Height = hideCard.Height }, "タッチパッドの横スワイプ（試験的）",
+                SettingsWindowCalculator.BuildTouchpadDescription(_settings.TouchpadSwipeFingers), l.SwipeFingersPills[0].Rect.X);
+            foreach (var fp in l.SwipeFingersPills)
+            {
+                DrawSegmentPill(g, fam, fp.Rect, fp.Label, _settings.TouchpadSwipeFingers == fp.Fingers,
+                    _hover.Kind == "swipe_fingers" && _hover.Value == fp.Fingers.ToString(), theme, s);
+            }
+            var swipeOn = _settings.TouchpadSwipeFingers != 0;
+            GdiPlusHelper.DrawText(g, fam, "指を動かす量", l.SwipeTravelLabelRect, 11f * s, swipeOn ? primary : DisabledTextArgb);
+            foreach (var tp in l.SwipeTravelPills)
+            {
+                if (swipeOn)
+                {
+                    DrawSegmentPill(g, fam, tp.Rect, tp.Label, _settings.TouchpadSwipeTravel == tp.Travel,
+                        _hover.Kind == "swipe_travel" && _hover.Value == tp.Travel, theme, s);
+                }
+                else
+                {
+                    DrawDisabledPill(g, fam, tp.Rect, tp.Label, s);
+                }
+            }
+            DrawButton(g, fam, l.TouchpadSettingsBtnRect, "Windows の設定を開く", primary: false, _hover.Kind == "touchpad_settings", theme, s);
 
             var au = _settings.EffectiveAutoUpdate;
             var autoDesc = SettingsWindowCalculator.BuildAutoUpdateDescription(au, _lastUpdateCheckAt, _autoUpdateUnavailable);
@@ -726,8 +807,7 @@ public sealed class Win32SettingsWindow : IDisposable
                 }
                 else
                 {
-                    GdiPlusHelper.DrawRoundedBox(g, ip.Rect, 4f * s, ThemeCatalog.SurfaceCardArgb, ThemeCatalog.HairlineArgb, 1f);
-                    GdiPlusHelper.DrawText(g, fam, ip.Label, ip.Rect, 10.5f * s, 0xFF6E6E72u, align: 1, lineAlign: 1);
+                    DrawDisabledPill(g, fam, ip.Rect, ip.Label, s);
                 }
             }
 
@@ -833,6 +913,12 @@ public sealed class Win32SettingsWindow : IDisposable
         }
         GdiPlusHelper.DrawRoundedBox(g, r, 4f * s, fill, border, bw);
         GdiPlusHelper.DrawText(g, fam, text, r, 11f * s, active ? theme.TextPrimaryArgb : theme.TextSecondaryArgb, bold: active, align: 1, lineAlign: 1);
+    }
+
+    private static void DrawDisabledPill(nint g, nint fam, LayoutRect r, string text, float s)
+    {
+        GdiPlusHelper.DrawRoundedBox(g, r, 4f * s, ThemeCatalog.SurfaceCardArgb, ThemeCatalog.HairlineArgb, 1f);
+        GdiPlusHelper.DrawText(g, fam, text, r, 10.5f * s, DisabledTextArgb, align: 1, lineAlign: 1);
     }
 
     private static void DrawButton(nint g, nint fam, LayoutRect r, string text, bool primary, bool hover, ThemeSpec theme, float s)
@@ -1097,6 +1183,18 @@ public sealed class Win32SettingsWindow : IDisposable
                     : "他スペースのウィンドウをタスクバーからも隠すようにしました";
                 _statusIsError = false;
                 Redraw();
+                break;
+            case "swipe_fingers":
+                Callbacks.OnSetTouchpadSwipeFingers?.Invoke(int.Parse(hit.Value));
+                break;
+            case "swipe_travel":
+                if (_settings.TouchpadSwipeFingers != 0) Callbacks.OnSetTouchpadSwipeTravel?.Invoke(hit.Value);
+                break;
+            case "touchpad_settings":
+                _statusMessage = SettingsWindowCalculator.BuildTouchpadGuide(_settings.TouchpadSwipeFingers);
+                _statusIsError = false;
+                Redraw();
+                Callbacks.OnOpenTouchpadSettings?.Invoke();
                 break;
             case "hotkey":
                 _capturingAction = _capturingAction == hit.Action ? null : hit.Action;

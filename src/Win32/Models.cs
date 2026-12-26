@@ -33,6 +33,17 @@ public sealed record SlideLanding(
     bool RestoresMinimized,
     Action<IReadOnlyList<long>>? OnTimedOut = null);
 
+/// <summary>スワイプ中に見せる、スペース 1 つ分の中身。</summary>
+/// <param name="WindowHandles">記録した画面が今も使えるかを確かめるための、スペースの全ウィンドウ。</param>
+/// <param name="Windows">画面に出ているはずのウィンドウと位置。先頭は切り替えると前面に出るもので、残りの順に意味はない。</param>
+public sealed record SwipeFace(
+    int SpaceId,
+    IReadOnlyList<long> WindowHandles,
+    IReadOnlyList<(long Hwnd, PixelRect Rect)> Windows);
+
+/// <summary>スワイプを始めるモニターと、いまのスペース、その左右のスペース（なければ null）。</summary>
+public sealed record SwipeScene(MonitorInfo Monitor, SwipeFace Current, SwipeFace? Left, SwipeFace? Right);
+
 /// <summary>更新の確認から適用までの段階。トレイと設定画面のボタン表示を決める。</summary>
 public enum UpdatePhase
 {
@@ -158,6 +169,22 @@ public interface IPlatformAdapter
         Action? onFinished = null,
         SlideLanding? landing = null);
     void CancelSpaceTransition();
+    /// <summary>スペースを切り替える横スワイプを読み取る指の本数。0 なら読み取らない。</summary>
+    bool SetTouchpadSwipe(int fingers) => false;
+    /// <summary>指に追従する表示が出ている間（離して落ち着くまでを含む）。</summary>
+    bool IsSwipeActive => false;
+    /// <summary>指に追従する表示を出す。前のスワイプの表示がまだ動いていれば、その位置からつかみ直す。</summary>
+    /// <param name="startedMs">指が動き始めた時刻。</param>
+    bool BeginSwipe(SwipeScene scene, double startedMs, double travelMm) => false;
+    void DragSwipe(double offsetMm, double timeMs) { }
+    /// <summary>指を離す。返すのは行き先（左 -1、そのまま 0、右 1）。0 以外なら <see cref="LandSwipe"/> か <see cref="ReturnSwipe"/> を続けて呼ぶ。</summary>
+    int ReleaseSwipe(double offsetMm, double velocityMmPerSec) => 0;
+    /// <summary>切り替え先のウィンドウを出し終えたので、着地を待って表示を外す。</summary>
+    void LandSwipe(int slot, SlideLanding? landing, Action? onFinished) { }
+    /// <summary>切り替えずに、いまのスペースへ戻す。</summary>
+    void ReturnSwipe() { }
+    /// <summary>キーやクリックを伴わない操作のあとでも、次の前面化が Windows に認められるようにする。</summary>
+    void ClaimForegroundRight() { }
     string LastTransitionBeginSource => "live_screen";
     bool IsPreCoverActive => false;
     void PreCaptureSpaceTransition(IReadOnlyList<PreCaptureTarget> targets, bool cacheable = true) { }

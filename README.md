@@ -89,6 +89,23 @@ Microsoft Store で「インストール」を押し、スタートメニュー�
 
 初期設定のキーです。すべて設定画面から変更できます。
 
+## タッチパッドの横スワイプ（試験的）
+
+3 本指か 4 本指を左右へ動かすと、画面が指についてきます。途中で止めれば止まり、戻せば戻り、払えば隣のスペースへ切り替わります。
+
+初期設定はオフです。次の手順で使えるようになります。
+
+1. LiltSpace の設定画面で「**タッチパッドの横スワイプ**」を「3本指」か「4本指」にする
+2. 「**Windows の設定を開く**」を押し、開いた画面の「関連設定」にある「**高度なジェスチャ**」を選ぶ
+3. 手順 1 と同じ本数の欄（「3本指ジェスチャの構成」か「4本指ジェスチャの構成」）で、「**左方向にスワイプ**」と「**右方向にスワイプ**」を「**何もしない**」にする
+
+手順 2 と 3 を省くと、Windows 標準の動作（アプリやデスクトップの切り替え）も同時に動きます。「高度なジェスチャ」が見つからないときは、「3本指ジェスチャ」か「4本指ジェスチャ」の「スワイプ」を「何もしない」にしてください。この場合は、上下のスワイプも止まります。
+
+画面が動きすぎるときは「**指を動かす量**」を「大きめ」に、あまり動かないときは「少なめ」にします。どのモニターが切り替わるかは「**切り替えの対象モニター**」の設定に従います（初期設定はカーソルのあるモニター）。使うのをやめるときは「オフ」にし、Windows 側の設定も元に戻してください。
+
+> [!NOTE]
+> 精密タッチパッドのある PC で使えます。管理者として実行しているアプリが前面にある間はスワイプが届かないため、ショートカットキーを使ってください。開発者の手元に対応する PC がなく、実機での確認がまだのため「試験的」としています。うまく動かないときは、PC の機種名と `%LOCALAPPDATA%\LiltSpace\log.txt` を添えて [Issues](https://github.com/sasuke-pk10/LiltSpace/issues) で知らせてください。
+
 ## くわしい動作
 
 <details>
@@ -119,7 +136,7 @@ DWM VSync（`DwmFlush`）に同期した水平スライドアニメーション�
 <summary>設定画面とテーマ</summary>
 <br>
 
-トレイ右クリックメニューの「**設定...**」から、6 テーマ（`クラシック・ブルー` / `フォレスト` / `抹茶・和紙` / `すみれ` / `プラム・ボタニカル` / `モノ・スレート`）・自動起動・前回スペース構成の自動復元・対象モニター・ウィンドウの隠し方・全 7 ショートカットキーをライブ変更できます。テーマ変更時はタイトルバーとタスクトレイのアイコンも連動して切り替わります（MSI／ポータブル版はタスクバーとスタートメニューのアイコンも連動。Microsoft Store 版のタスクバー・スタートメニューのアイコンは OS の仕様によりパッケージのロゴで固定されます）。
+トレイ右クリックメニューの「**設定...**」から、6 テーマ（`クラシック・ブルー` / `フォレスト` / `抹茶・和紙` / `すみれ` / `プラム・ボタニカル` / `モノ・スレート`）・自動起動・前回スペース構成の自動復元・対象モニター・ウィンドウの隠し方・タッチパッドの横スワイプ・全 7 ショートカットキーをライブ変更できます。テーマ変更時はタイトルバーとタスクトレイのアイコンも連動して切り替わります（MSI／ポータブル版はタスクバーとスタートメニューのアイコンも連動。Microsoft Store 版のタスクバー・スタートメニューのアイコンは OS の仕様によりパッケージのロゴで固定されます）。
 
 </details>
 
@@ -157,7 +174,7 @@ Microsoft Store の公式の仕組みで更新を確認し、裏で準備しま�
 
 設定・ログ・キャッシュはすべてローカル端末内の `%LOCALAPPDATA%\LiltSpace\` にのみ保存されます：
 
-- `settings.json`：ショートカットキー、`theme`、`recent_themes`、`hide_mode`（`minimize` / `hide`）、`target_monitor_mode`（`cursor` / `active_window`）、`restore_layout_on_restart`、`auto_update`
+- `settings.json`：ショートカットキー、`theme`、`recent_themes`、`hide_mode`（`minimize` / `hide`）、`target_monitor_mode`（`cursor` / `active_window`）、`restore_layout_on_restart`、`touchpad_swipe_fingers`（`0` / `3` / `4`。`0` はオフ）、`touchpad_swipe_travel`（`short` / `standard` / `long`）、`auto_update`
 - `app-<theme>.ico` / `app.ico`：テーマ連動アイコン
 - `log.txt`：ローカル動作ログ（1 MB 自動ローテーション）
 - `session-layout.json`：モニター構成ごとのスペース・ウィンドウ配置の記憶（最大 16 構成。「終了後もスペース構成を記憶」がオンのときだけ保存し、同じサインイン中にアプリを開き直したときに使います。異常終了・ログオフ・「すべてのウィンドウを戻す」で消去）
@@ -200,10 +217,10 @@ dotnet test tests/Core.Tests/Core.Tests.csproj -c Release
 dotnet publish src/App/App.csproj -c Release -r win-x64 -o dist
 
 # WiX v5 Per-User MSI のビルド（Windows 上で実行）
-dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=1.2.0 -p:PublishDir=../../dist
+dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=1.3.0 -p:PublishDir=../../dist
 
 # Microsoft Store / サイドロード向け MSIX パッケージのビルド（Windows 上で実行）
-pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v1.2.0-win-x64.msix -Version 1.2.0 -TestSign
+pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v1.3.0-win-x64.msix -Version 1.3.0 -TestSign
 ```
 
 実機チェック項目は [docs/manual-test.md](docs/manual-test.md)、Microsoft Store 提出手順は [docs/microsoft-store-submission.md](docs/microsoft-store-submission.md) を参照してください。

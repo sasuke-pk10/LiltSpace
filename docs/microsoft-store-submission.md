@@ -25,9 +25,9 @@ Microsoft Store の無料署名と Store 配信を使って **LiltSpace** を公
    - `STORE_PUBLISHER`：`Package/Identity/Publisher` の値（`CN=...` をそのまま）
    - `STORE_PUBLISHER_DISPLAY_NAME`：`PublisherDisplayName` の値
 2. GitHub の **Actions → `Build Microsoft Store MSIX Package` → Run workflow** を実行します。
-3. 完了したランの Artifacts から **`LiltSpace-v1.2.0-store-msix`** をダウンロードします。
-   - `LiltSpace-v1.2.0-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
-   - `LiltSpace-v1.2.0-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
+3. 完了したランの Artifacts から **`LiltSpace-v1.3.0-store-msix`** をダウンロードします。
+   - `LiltSpace-v1.3.0-store-x64.msix`：Partner Center へそのままアップロードするパッケージ（マニフェストの `Publisher` と一致する証明書で署名済み。審査通過後に Microsoft が正式なストア証明書で自動再署名します）
+   - `LiltSpace-v1.3.0-sideload-test.cer`：手元の Windows 実機でストア提出前にサイドロード動作確認したいときだけ「ローカル コンピューター → 信頼されたユーザー」へ一時インポートして使えるテスト証明書
 
 ---
 
@@ -53,7 +53,7 @@ Microsoft Store では、外部から HTTPS で閲覧できる **プライバシ
 ### ストア掲載用のスクリーンショット
 デスクトップ用は PNG で最大 10 枚まで登録でき、4 枚以上が推奨されています。スクリーンショットに GIF などの動く画像は使えません（動画は「トレーラー」として別に登録します）。見た目が変わる版では撮り直し、古い画像を **ストア登録情報 → スクリーンショット** から削除して差し替えます。画像は `dist/store-submit/screenshots-v<バージョン>/` に置きます（`dist/` は Git の管理外）。
 
-v1.2.0 の画像と説明文（1 枚につき 200 文字まで）：
+v1.3.0 の画像と説明文（1 枚につき 200 文字まで。v1.2.0 から撮り直したのは、項目が増えた `05-settings.png` だけです）：
 
 | ファイル | 説明文（日本語） | 説明文（英語） |
 | --- | --- | --- |
@@ -63,11 +63,11 @@ v1.2.0 の画像と説明文（1 枚につき 200 文字まで）：
 | `04-switch.png` | Ctrl + Alt + ← / → で、隣のスペースへなめらかに切り替わります。 | Press Ctrl + Alt + Left / Right to slide smoothly to the next space. |
 | `05-settings.png` | テーマ・ショートカットキー・自動起動などを、1つの画面で変更できます。 | Change the theme, shortcuts, startup and more in a single window. |
 
-`01-per-monitor-spaces.png` は、2 つのスペースの画面をモニターの枠に並べた説明図です。README では `docs/images/` の動く画像（アニメーション WebP）を使っています。どれも v1.2.0 の画面を録画したもので、`per-monitor-spaces.webp` は 2 台分の録画をモニターの枠に並べています。見た目や動きが変わったら、こちらも撮り直します。
+`01-per-monitor-spaces.png` は、2 つのスペースの画面をモニターの枠に並べた説明図です。README では `docs/images/` の動く画像（アニメーション WebP）を使っています。`themes.webp` は v1.3.0、ほかは v1.2.0 の画面を録画したもので、`per-monitor-spaces.webp` は 2 台分の録画をモニターの枠に並べています。見た目や動きが変わったら、こちらも撮り直します。
 
 ### 審査員向けメモ（Notes for certification — そのまま英語でコピペ可能）
 
-`runFullTrust` およびタスクバークリック検知用 `WH_MOUSE_LL` の利用目的を明確に伝えておくと、審査がスムーズに通ります：
+`runFullTrust`、タスクバークリック検知用 `WH_MOUSE_LL`、タッチパッドの読み取りの利用目的を明確に伝えておくと、審査がスムーズに通ります：
 
 ```text
 LiltSpace is a native Win32 desktop productivity utility that provides per-monitor independent virtual spaces and a Spaces Overview for Windows 10/11.
@@ -78,13 +78,16 @@ LiltSpace organizes standard Win32 desktop application windows across monitors u
 2. Use of WH_MOUSE_LL (Low-Level Mouse Hook):
 LiltSpace registers a low-level mouse hook strictly to detect mouse clicks over the Windows taskbar area so that clicking a taskbar button belonging to another virtual space smoothly switches to that window's space. Mouse coordinates and click events are never logged, stored, or transmitted.
 
-3. Startup Task:
+3. Touchpad input (Raw Input):
+The "Touchpad swipe" option ("タッチパッドの横スワイプ") is off by default. Only while the user turns it on, LiltSpace reads precision touchpad contact positions through Raw Input (RIDEV_INPUTSINK), including while other apps are in the foreground, solely to move the screen with the user's fingers. Finger positions are never logged, stored, or transmitted.
+
+4. Startup Task:
 The declared desktop:StartupTask ("LiltSpaceStartup") defaults to Enabled="false". Users can opt in via the in-app Settings window or Windows Settings > Apps > Startup, which launches LiltSpace silently to the system tray with "--background".
 
-4. Updates:
+5. Updates:
 When running as an MSIX / Microsoft Store package, LiltSpace never downloads or installs code from outside the Store; its GitHub updater is not used. Updates come exclusively from the Microsoft Store through the official Windows.Services.Store.StoreContext API: the app checks for a Store package update, lets Windows download it in the background when allowed, and installs it only after the user presses "更新して再起動" (Update and restart) in the tray menu or Settings window. Before installing, LiltSpace restores every hidden window and registers itself for restart. The app makes no other network calls and collects no telemetry or personal data. Automatic checks can be turned off in Settings ("自動で更新を確認").
 
-5. How to test quickly:
+6. How to test quickly:
 - Launch LiltSpace from the Start Menu (the Settings window and system tray icon appear).
 - Press Ctrl+Alt+N to add a virtual space on the active monitor.
 - Press Ctrl+Alt+Left / Ctrl+Alt+Right to switch spaces independently per monitor.
@@ -99,23 +102,35 @@ When running as an MSIX / Microsoft Store package, LiltSpace never downloads or 
 Partner Center へ提出する前に手元の Windows PC で実機確認する手順です：
 
 1. Windows の **「設定 → システム → 開発者向け」** で開発者モード（またはサイドロード）を有効にします。
-2. ダウンロードした `LiltSpace-v1.2.0-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
-3. `LiltSpace-v1.2.0-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューと設定画面の「更新を確認」を押すと、サイドロード版のため「Microsoft Store から入手した版ではない」旨の案内が出て異常終了しないこと）を確認します。
+2. ダウンロードした `LiltSpace-v1.3.0-sideload-test.cer` を右クリック →「証明書のインストール」→「**ローカル コンピューター**」→「証明書をすべて次のストアに配置する」→「**信頼されたユーザー（Trusted People）**」へインストールします。
+3. `LiltSpace-v1.3.0-store-x64.msix` をダブルクリックしてインストールし、[docs/manual-test.md](manual-test.md) の項目（スペース切替・Overview・設定画面の自動起動トグルが Windows 設定 → スタートアップと連動すること・トレイメニューと設定画面の「更新を確認」を押すと、サイドロード版のため「Microsoft Store から入手した版ではない」旨の案内が出て異常終了しないこと）を確認します。
 4. 確認後、Windows の「設定 → アプリ → インストールされているアプリ」からアンインストールできます。
 
 ---
 
 ## 6. バージョンアップ版の提出（2 回目以降）
 
-1. `Directory.Build.props` の `<Version>` を上げた変更を `main` にマージします。Store は前回より大きいバージョンしか受け付けません（例：`0.3.0` → `1.2.0`。パッケージのバージョンは自動で `1.2.0.0` になります）。
-2. 手順 2 のワークフローを実行し、Artifacts から `LiltSpace-v1.2.0-store-x64.msix` を取得します。コマンドで取得するなら `gh run download <ランID> -n LiltSpace-v1.2.0-store-msix -D dist/store-submit` です（`dist/` は Git の管理外）。
+1. `Directory.Build.props` の `<Version>` を上げた変更を `main` にマージします。Store は前回より大きいバージョンしか受け付けません（例：`1.2.0` → `1.3.0`。パッケージのバージョンは自動で `1.3.0.0` になります）。
+2. 手順 2 のワークフローを実行し、Artifacts から `LiltSpace-v1.3.0-store-x64.msix` を取得します。コマンドで取得するなら `gh run download <ランID> -n LiltSpace-v1.3.0-store-msix -D dist/store-submit` です（`dist/` は Git の管理外）。
 3. Partner Center でアプリの概要ページを開き、**「更新」（Update）** を押して新しい申請を作成します。前回の申請の内容が引き継がれます。
 4. **パッケージ**：新しい `.msix` をアップロードします。前回の `.msix` が一覧に残っていても新しいバージョンが優先して配られますが、不要なら削除してかまいません。
 5. **ストア登録情報 → このバージョンの新機能（What's new in this version）**：変更点を記入します（下の例）。
 6. **ストア登録情報 → スクリーンショット**：見た目が変わった版では、手順 4 の「ストア掲載用のスクリーンショット」のとおり差し替えます。
-7. **審査員向けメモ**：手順 4 の「審査員向けメモ」を最新の文面に貼り替えます（v0.1.2 から「4. Updates」の内容が変わっています）。
-8. **プライバシーポリシー**：`PRIVACY.md` を変更した版では、手順 3 の掲載先が最新になっていることを確認します（v0.1.2 では更新時の通信の説明を変更しています）。
+7. **審査員向けメモ**：手順 4 の「審査員向けメモ」を最新の文面に貼り替えます（v1.3.0 で「3. Touchpad input」が加わりました）。
+8. **プライバシーポリシー**：`PRIVACY.md` を変更した版では、手順 3 の掲載先が最新になっていることを確認します（v1.3.0 ではタッチパッドの入力の説明を加えています）。
 9. 申請を提出します。審査に通ると、インストール済みのユーザーには Microsoft Store の更新として届きます。
+
+### v1.3.0 の「このバージョンの新機能」の例
+
+```text
+・タッチパッドの 3 本指か 4 本指の横スワイプで、画面を指に合わせて動かしながらスペースを切り替えられるようになりました（試験的な機能です）。途中で止めたり、戻したりもできます。
+・初期設定はオフです。設定画面の「タッチパッドの横スワイプ」で本数を選び、Windows の同じ本数の左右スワイプを「何もしない」にすると使えます。精密タッチパッドが必要です。
+```
+
+```text
+- New (experimental): swipe left or right with three or four fingers on a touchpad, and the screen follows your fingers as you switch spaces. Pause halfway or swipe back whenever you like.
+- It is off by default. Choose the number of fingers under "Touchpad swipe" (タッチパッドの横スワイプ) in Settings, then set the same left and right swipes to "Nothing" in Windows Settings. Requires a precision touchpad.
+```
 
 ### v1.2.0 の「このバージョンの新機能」の例
 
