@@ -331,7 +331,8 @@ public sealed class TutorialCard : IDisposable
     {
         if (_layout?.Scene is not { } scene || _content is null) return;
         var elapsed = MsBetween(_shownAt, now);
-        var time = _animate && elapsed <= RestAfterMs ? elapsed % TutorialScenes.LoopMs / TutorialScenes.LoopMs : TutorialScenes.Still;
+        // 出した直後にスライドで絵が止まっても空のままにならないよう、見えている時刻から始める
+        var time = _animate && elapsed <= RestAfterMs ? (elapsed / TutorialScenes.LoopMs + TutorialScenes.Appeared) % 1 : TutorialScenes.Still;
         TutorialScenes.Draw(_graphics, _content.Step, time, At(scene), _layout.Scale, ThemeCatalog.Get(_themeId));
     }
 

@@ -46,11 +46,11 @@ function WaitCard($on,$ms=8000){$sw=[Diagnostics.Stopwatch]::StartNew();while($s
 function Press($right,$up){$c=Card;[U]::Click([int]($c.R-$right*$c.S),[int]($c.B-$up*$c.S))}
 $demo={Press 65 32};$skip={Press 165 32};$start={Press 55 36};$skipHello={Press 145 36};$close={Press 48 36};$toSettings={Press 140 36}
 function Start-App($a){if($a){$script:app=Start-Process app/LiltSpace.exe $a -PassThru}else{$script:app=Start-Process app/LiltSpace.exe -PassThru}}
-function Ctl{[U]::FindWindow($null,'LiltSpace.MessageHost.Control')}
+function Ctl{[U]::FindWindow([NullString]::Value,'LiltSpace.MessageHost.Control')}
 function Quit{[void][U]::PostMessageW((Ctl),0x10,[IntPtr]::Zero,[IntPtr]::Zero);$ok=$script:app.WaitForExit(8000);Start-Sleep -Milliseconds 500;$ok}
 function Settings{[U]::Wins()|?{$_.Value -match '^LiltSpace' -and $_.Value -ne 'LiltSpace Guide'}|select -First 1}
 function Shown($k){-not [U]::IsIconic($H[$k]) -and $(
- $r=New-Object U+R;[void][U]::GetWindowRect($H[$k],[ref]$r);$r.L -gt -5000 -and $r.L -lt 5000)}
+ $r=New-Object U+R;[void][U]::GetWindowRect($H[$k],[ref]$r);$r.Ri -gt 0 -and $r.L -lt [U]::GetSystemMetrics(0) -and $r.B -gt 0 -and $r.T -lt [U]::GetSystemMetrics(1))}
 function Both{(Shown doc) -and (Shown chat)}
 function Tray{[U]::SetCursorPos($ScrW-160,$ScrH-30)|Out-Null;[void][U]::PostMessageW((Ctl),$TrayMsg,[IntPtr]1,[IntPtr]0x205);Start-Sleep -Milliseconds 700}
 $TrayMsg=0x8001
@@ -78,10 +78,10 @@ switch($env:CASE){
  for($i=0;$i -lt 5;$i++){& $demo;Start-Sleep -Milliseconds 2200;Shot "6-rest-$i";$c=Card;if(($c.R-$c.L)/$c.S -gt 400){break}}
  Check '2枚とも見えている' (Both);& $toSettings;Start-Sleep 2;Check '設定が開く' ([bool](Settings));Check 'カードは消える' (-not (Card));Shot '7-settings'
  $st=(Settings).Key;[void][U]::PostMessageW($st,0x10,[IntPtr]::Zero,[IntPtr]::Zero);Start-Sleep 1
- Tray;Shot '8-tray';[U]::GetForegroundWindow()|Out-Null
+ Tray;Shot '8-tray'
 }
 'stop'{
- $hold=Start-Process pwsh -ArgumentList '-NoProfile','-Command',"Add-Type 'using System;using System.Runtime.InteropServices;public static class K{[DllImport(`"user32.dll`")]public static extern bool RegisterHotKey(IntPtr h,int i,uint m,uint v);}';[K]::RegisterHotKey([IntPtr]::Zero,1,3,0x4e);Start-Sleep 300" -WindowStyle Hidden -PassThru;Start-Sleep 4
+ $hold=Start-Process pwsh -ArgumentList '-NoProfile','-File','check/hold.ps1' -WindowStyle Hidden -PassThru;for($i=0;$i -lt 60 -and -not(Test-Path held.txt);$i++){Start-Sleep -Milliseconds 200};"hold: $(Get-Content held.txt)"
  Start-App;Check '案内が出る' (WaitCard $true);Start-Sleep -Milliseconds 900;& $start;Start-Sleep -Milliseconds 700;Shot '1-key-taken';& $demo;Start-Sleep -Milliseconds 2000;Shot '2-after-demo'
  K $left;Start-Sleep -Milliseconds 2000;K $move;Start-Sleep -Milliseconds 700;Check '1枚は隠れた' (-not (Both));& $skip;Start-Sleep 2;Check 'スキップで2枚とも戻る' (Both);Check '設定が開く' ([bool](Settings));Check '設定が前面' ([U]::Title([U]::GetForegroundWindow()) -match 'LiltSpace') ([U]::Title([U]::GetForegroundWindow()));Shot '3-skipped'
  Stop-Process -Id $hold.Id -Force;[void][U]::PostMessageW((Settings).Key,0x10,[IntPtr]::Zero,[IntPtr]::Zero);Check '終了' (Quit)

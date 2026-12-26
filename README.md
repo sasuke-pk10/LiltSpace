@@ -70,7 +70,7 @@ Windows の仮想デスクトップは、切り替えるとすべての画面が
 </a>
 </p>
 
-Microsoft Store で「インストール」を押し、スタートメニューから **LiltSpace** を起動すると設定画面が開きます。更新も Store から自動で届きます。
+Microsoft Store で「インストール」を押し、スタートメニューから **LiltSpace** を起動します。初回は、実際のスペースを動かしながら覚える 1 分ほどの案内が出ます（途中でスキップできます）。更新も Store から自動で届きます。
 
 - **対応環境：** Windows 10 / 11（64 ビット、x64）。追加のランタイムは不要です。
 - **アンインストール：** Windows の「設定 → アプリ → インストールされているアプリ」から行えます。
@@ -87,7 +87,7 @@ Microsoft Store で「インストール」を押し、スタートメニュー�
 | 現在のモニターにスペースを追加 | `Ctrl + Alt + N` |
 | 現在のスペースを削除（ウィンドウは隣へ合流） | `Ctrl + Alt + W` |
 
-初期設定のキーです。すべて設定画面から変更できます。
+初期設定のキーです。すべて設定画面から変更できます。はじめての案内は、トレイアイコンの右クリックメニューの「**使い方を見る**」で、いつでも見直せます。
 
 ## タッチパッドの横スワイプ（試験的）
 
@@ -194,9 +194,9 @@ LiltSpace は個人情報・テレメトリ・画面内容・操作履歴を一�
 
 | オプション | 内容 |
 | --- | --- |
-| `LiltSpace.exe` | 常駐起動（設定画面を表示） |
+| `LiltSpace.exe` | 常駐起動（設定画面を表示。はじめて起動したときは使い方の案内） |
 | `LiltSpace.exe --background` | トレイ常駐のみ（設定画面を開かない） |
-| `LiltSpace.exe --settings` | 設定画面を表示して常駐起動 |
+| `LiltSpace.exe --settings` | 設定画面を表示して常駐起動（はじめて起動したときは使い方の案内） |
 | `LiltSpace.exe --restore` | ジャーナルに残った非表示ウィンドウを緊急復元 |
 | `LiltSpace.exe --version` | バージョン表示 |
 | `LiltSpace.exe --help` | ヘルプ表示 |
@@ -217,10 +217,10 @@ dotnet test tests/Core.Tests/Core.Tests.csproj -c Release
 dotnet publish src/App/App.csproj -c Release -r win-x64 -o dist
 
 # WiX v5 Per-User MSI のビルド（Windows 上で実行）
-dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=1.3.0 -p:PublishDir=../../dist
+dotnet build installer/LiltSpace.Installer/LiltSpace.Installer.wixproj -c Release -p:ProductVersion=1.4.0 -p:PublishDir=../../dist
 
 # Microsoft Store / サイドロード向け MSIX パッケージのビルド（Windows 上で実行）
-pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v1.3.0-win-x64.msix -Version 1.3.0 -TestSign
+pwsh -File installer/LiltSpace.Msix/Build-Msix.ps1 -PublishDir dist -OutputMsixPath dist/LiltSpace-v1.4.0-win-x64.msix -Version 1.4.0 -TestSign
 ```
 
 実機チェック項目は [docs/manual-test.md](docs/manual-test.md)、Microsoft Store 提出手順は [docs/microsoft-store-submission.md](docs/microsoft-store-submission.md) を参照してください。

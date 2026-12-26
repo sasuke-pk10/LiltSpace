@@ -3,7 +3,7 @@
 **Application:** LiltSpace  
 **Publisher / Maintainer:** sasuke-pk10  
 **Repository:** https://github.com/sasuke-pk10/LiltSpace  
-**Last Updated:** 2026-12-26
+**Last Updated:** 2026-12-27
 
 ---
 
@@ -48,6 +48,7 @@ To provide per-monitor virtual spaces, smooth slide transitions, taskbar click-t
 - **Window management APIs (`WinEventHook`, DWM, User32):** Used solely to organize and switch windows across virtual spaces.
 - **Low-level mouse hook (`WH_MOUSE_LL`):** Used solely to detect clicks on the Windows taskbar so LiltSpace can switch smoothly to the clicked window's space. Mouse coordinates and click events are never recorded, logged as user history, or transmitted.
 - **Touchpad input (Raw Input):** Read only while "Touchpad swipe" is turned on in the Settings window (off by default), and used solely to move the screen with your fingers. Finger positions are never recorded or transmitted.
+- **Key state (`GetAsyncKeyState`):** Checked only while the getting-started guide is on screen, only for the shortcut keys shown on its card, and used solely to light up the matching key pictures. Key presses are never recorded or transmitted.
 - **Screen / DWM thumbnails:** Used solely in memory to render slide transition frames and live previews inside Spaces Overview. Captures are never written to disk or sent over the network.
 
 ### 6. Changes to This Policy
@@ -100,6 +101,7 @@ LiltSpace は、モニター独立仮想スペース・スペース一覧・タ�
 - **ウィンドウ管理 API（`WinEventHook` / DWM / User32）:** 仮想スペースごとのウィンドウ表示・退避・復元のためにのみ使用します。
 - **低レベルマウスフック（`WH_MOUSE_LL`）:** タスクバー上のクリックを検知して該当スペースへ滑らかに追従するためにのみ使用します。操作履歴の記録や外部送信は一切行いません。
 - **タッチパッドの入力（Raw Input）：** 設定画面の「タッチパッドの横スワイプ」をオンにしている間だけ読み取り（初期設定はオフ）、指に合わせて画面を動かすためだけに使います。指の位置を記録したり送信したりすることはありません。
+- **キーの状態（`GetAsyncKeyState`）：** 使い方の案内を表示している間だけ、カードに出ているショートカットキーが押されているかを見て、絵のキーを光らせるためだけに使います。押したキーを記録したり送信したりすることはありません。
 - **画面キャプチャ / DWM サムネイル:** スライド遷移アニメーションおよびスペース一覧のライブプレビュー表示のためメモリ内でのみ使用し、ファイル保存や外部送信は行いません。
 
 ### 6. 本ポリシーの変更

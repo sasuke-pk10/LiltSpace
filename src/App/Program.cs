@@ -33,7 +33,7 @@ public static class Program
                 NativeMethods.MessageBoxW(0,
                     "LiltSpace (ネイティブ Win32 版)\n\n" +
                     "オプション:\n" +
-                    "  (引数なし)        常駐起動（設定画面を表示）\n" +
+                    "  (引数なし)        常駐起動（設定画面を表示。はじめて起動したときは使い方の案内）\n" +
                     "  --background     トレイ常駐のみ（設定画面を開かない）\n" +
                     "  --settings       設定画面を表示して常駐起動\n" +
                     "  --restore        非表示のまま残ったウィンドウを緊急復元\n" +

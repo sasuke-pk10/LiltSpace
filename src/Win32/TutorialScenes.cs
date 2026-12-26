@@ -13,6 +13,9 @@ internal static class TutorialScenes
     /// <summary>動かさないときに見せる時刻。どの絵も、動きが終わった形になっている。</summary>
     public const double Still = 0.62;
 
+    /// <summary>繰り返しの頭で、絵がはっきり見えるようになる時刻。</summary>
+    public const double Appeared = 0.05;
+
     private const uint DeskTop = 0x29485A, DeskBottom = 0x41707C, Paper = 0xF4F6F8;
 
     private readonly struct Canvas(nint graphics, LayoutRect area, float scale, ThemeSpec theme)
@@ -65,7 +68,7 @@ internal static class TutorialScenes
         else DrawPractice(canvas, step, time);
 
         // 繰り返しの継ぎ目を目立たせない
-        var shown = time > 0.93 ? 1 - (time - 0.93) / 0.07 : time < 0.05 ? time / 0.05 : 1;
+        var shown = time > 0.93 ? 1 - (time - 0.93) / 0.07 : time < Appeared ? time / Appeared : 1;
         if (shown < 1) canvas.Cover(ThemeCatalog.SurfaceCanvasArgb, 1 - shown);
     }
 
