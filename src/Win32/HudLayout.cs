@@ -9,6 +9,13 @@ public static class Motion
         var t = Math.Cbrt(Math.Clamp(progress, 0, 1));
         return t * t * (3 - 2 * t);
     }
+
+    /// <summary>Windows の設定で、アニメーション効果がオンになっているか。</summary>
+    public static unsafe bool IsEnabled()
+    {
+        var on = 1;
+        return !NativeMethods.SystemParametersInfoW(NativeMethods.SPI_GETCLIENTAREAANIMATION, 0, (char*)&on, 0) || on != 0;
+    }
 }
 
 public readonly record struct HudBar(LayoutRect Rect, int SpaceIndex, bool IsActive);

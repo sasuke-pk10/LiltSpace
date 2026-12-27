@@ -2565,6 +2565,7 @@ internal sealed partial class Win32MonitorOverviewOverlay : IDisposable
 
     private nint WndProcCore(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
+        FrontCard.StayBehind(msg, lParam);
         if (msg == NativeMethods.WM_ERASEBKGND) return 1;
         if (msg == NativeMethods.WM_PAINT)
         {
@@ -2700,6 +2701,7 @@ public sealed class MultiMonitorOverview : IDisposable
     public Action? OnAllHidden { get; set; }
     public bool IsVisible => _overlays.Values.Any(o => o.IsVisible);
     public bool IsInteracting => _overlays.Values.Any(o => o.IsInteracting);
+    public bool IsAnimating => _animActive || _clock.IsDeferringWork;
     internal int VisibleOverlayCount => _overlays.Values.Count(o => o.IsVisible);
     internal bool IsAnyWindowDragging => _windowDragging;
     internal string ActiveWindowDragMonitorId => _windowDragSourceMonitorId;

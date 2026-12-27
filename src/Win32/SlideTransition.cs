@@ -897,6 +897,7 @@ public sealed class Win32SlideTransition : IDisposable
     {
         try
         {
+            FrontCard.StayBehind(msg, lParam);
             if (msg == NativeMethods.WM_ERASEBKGND) return 1;
             if (msg == NativeMethods.WM_PAINT)
             {
@@ -947,6 +948,7 @@ public sealed class Win32SlideTransition : IDisposable
 
     private nint WndProcCore(nint hwnd, uint msg, nuint wParam, nint lParam)
     {
+        FrontCard.StayBehind(msg, lParam);
         if (msg == NativeMethods.WM_ERASEBKGND) return 1;
         if (msg == NativeMethods.WM_PAINT)
         {

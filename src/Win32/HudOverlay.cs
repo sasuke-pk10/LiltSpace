@@ -99,7 +99,7 @@ public sealed class GdiplusHudOverlay : IDisposable
             if (_phase == Phase.Shown) StartHold();
             return;
         }
-        if (!AnimationsEnabled())
+        if (!Motion.IsEnabled())
         {
             _clock.Unsubscribe(ClockKey);
             _phase = Phase.Shown;
@@ -114,15 +114,9 @@ public sealed class GdiplusHudOverlay : IDisposable
         Present(show: true);
     }
 
-    private static unsafe bool AnimationsEnabled()
-    {
-        var on = 1;
-        return !NativeMethods.SystemParametersInfoW(NativeMethods.SPI_GETCLIENTAREAANIMATION, 0, (char*)&on, 0) || on != 0;
-    }
-
     private void StartHold() => _scheduler.SetOnce(TimerHold, HoldMs, () =>
     {
-        if (AnimationsEnabled()) StartPhase(Phase.Leaving);
+        if (Motion.IsEnabled()) StartPhase(Phase.Leaving);
         else Hide();
     });
 

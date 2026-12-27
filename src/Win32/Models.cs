@@ -235,6 +235,11 @@ public interface IPlatformAdapter
     /// <summary>スペース一覧の吸い込み・出現アニメが動いている間は処理を後ろへ回し、終わってから実行する。</summary>
     void RunAfterOverviewAnimations(Action action) => action();
 
+    /// <summary>はじめての案内のカードを出す。出ていれば中身を差し替える。前面のウィンドウは変えない。</summary>
+    /// <returns>出せなければ false。</returns>
+    bool ShowTutorial(TutorialView view, MonitorInfo monitor) => false;
+    void HideTutorial() { }
+
     void OpenSettingsWindow(AppSettings settings, bool startupEnabled);
     void UpdateSettingsWindow(AppSettings settings, bool startupEnabled, string? statusMessage = null, bool statusIsError = false);
 

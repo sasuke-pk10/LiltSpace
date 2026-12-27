@@ -33,9 +33,9 @@ public static class Program
                 NativeMethods.MessageBoxW(0,
                     "LiltSpace (ネイティブ Win32 版)\n\n" +
                     "オプション:\n" +
-                    "  (引数なし)        常駐起動（設定画面を表示）\n" +
+                    "  (引数なし)        常駐起動（設定画面を表示。はじめて起動したときは使い方の案内）\n" +
                     "  --background     トレイ常駐のみ（設定画面を開かない）\n" +
-                    "  --settings       設定画面を表示して常駐起動\n" +
+                    "  --settings       設定画面を表示して常駐起動（はじめて起動したときは使い方の案内）\n" +
                     "  --restore        非表示のまま残ったウィンドウを緊急復元\n" +
                     "  --version        バージョン表示",
                     "LiltSpace ヘルプ",
@@ -310,6 +310,8 @@ public static class Program
             host.OnOpenOverview = controller.ToggleOverview;
             host.OnOverviewHidden = controller.OnOverviewHidden;
             host.OnOpenSettings = controller.OpenSettings;
+            host.OnOpenTutorial = () => controller.StartTutorial();
+            host.OnTutorialCommand = controller.OnTutorialCommand;
             host.OnAddSpace = () => controller.AddSpaceOnTargetMonitor();
             host.OnRemoveSpace = () => controller.RemoveSpaceOnTargetMonitor();
             host.OnRestoreAll = controller.RestoreEverything;
@@ -423,10 +425,7 @@ public static class Program
                     }
                 }
 
-                if (!isBackground || forceShowSettings)
-                {
-                    controller.OpenSettings();
-                }
+                controller.OpenInitialWindow(loaded.IsFirstRun, isBackground, forceShowSettings);
                 exitCode = host.RunMessageLoop();
             }
             catch (Exception ex)
