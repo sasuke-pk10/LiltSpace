@@ -23,6 +23,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     private const int CmdSettings = 1005;
     private const int CmdApplyUpdate = 1006;
     private const int CmdCheckUpdates = 1007;
+    private const int CmdTutorial = 1008;
     private const int CmdQuit = 1009;
 
     private const int TaskbarClickMaxMovePx = 8;
@@ -123,6 +124,8 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     private readonly MultiMonitorOverview _overview;
     private readonly Win32TrayFlyoutMenu _flyout;
     private readonly Win32SettingsWindow _settingsWindow;
+    private TutorialCard? _tutorial;
+    private bool _altPressRead;
     private long _lastTrayMenuTicks;
 
     private string _themeId = ThemeCatalog.DefaultThemeId;
@@ -175,6 +178,8 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
     public Action? OnOpenOverview { get; set; }
     public Action? OnOverviewHidden { get; set; }
     public Action? OnOpenSettings { get; set; }
+    public Action? OnOpenTutorial { get; set; }
+    public Action<TutorialCommand>? OnTutorialCommand { get; set; }
     public Action? OnAddSpace { get; set; }
     public Action? OnRemoveSpace { get; set; }
     public Action? OnRestoreAll { get; set; }
@@ -745,8 +750,20 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
     public uint? GetCurrentTickCount() => unchecked((uint)Environment.TickCount);
 
+    /// <summary>
+    /// キーがいま押されているか。GetAsyncKeyState は「前に読んだあとで押された」という印も返し、読むと消してしまう。
+    /// Alt の印は Alt+Tab の見分けに使うので、ここで消したぶんを覚えておく。
+    /// </summary>
+    private bool IsKeyDown(int virtualKey)
+    {
+        var state = NativeMethods.GetAsyncKeyState(virtualKey);
+        if (virtualKey == NativeMethods.VK_MENU && (state & 1) != 0) _altPressRead = true;
+        return (state & 0x8000) != 0;
+    }
+
     public void ClearWindowSwitchKeyLatch()
     {
+        _altPressRead = false;
         _ = NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU);
         _ = NativeMethods.GetAsyncKeyState(NativeMethods.VK_TAB);
         _ = NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE);
@@ -757,7 +774,9 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         var alt = NativeMethods.GetAsyncKeyState(NativeMethods.VK_MENU);
         var tab = NativeMethods.GetAsyncKeyState(NativeMethods.VK_TAB);
         var esc = NativeMethods.GetAsyncKeyState(NativeMethods.VK_ESCAPE);
-        return (alt & 0x8001) != 0 && ((tab & 0x8001) != 0 || (esc & 0x8001) != 0);
+        var altPressed = (alt & 0x8001) != 0 || _altPressRead;
+        _altPressRead = false;
+        return altPressed && ((tab & 0x8001) != 0 || (esc & 0x8001) != 0);
     }
 
     public long GetRootWindow(long hwnd)
@@ -1054,6 +1073,20 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         _windowControl.LockForeground(false);
     }
 
+    public bool ShowTutorial(TutorialView view, MonitorInfo monitor)
+    {
+        // ほとんどの人が一度しか見ないので、使うときに作る
+        _tutorial ??= new TutorialCard(
+            this,
+            command => PostUiAction(() => OnTutorialCommand?.Invoke(command)),
+            () => _slide.IsActive || _swipeStage?.IsActive == true || _overview.IsAnimating || _overview.IsInteracting,
+            IsKeyDown,
+            _themeId);
+        return _tutorial.Show(view, monitor);
+    }
+
+    public void HideTutorial() => _tutorial?.Hide();
+
     public void OpenSettingsWindow(AppSettings settings, bool startupEnabled)
     {
         var mon = _monitors.FromCursor() ?? _monitors.GetAll().FirstOrDefault();
@@ -1084,6 +1117,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         _overview.SetTheme(_themeId);
         _flyout.SetTheme(_themeId);
         _settingsWindow.SetTheme(_themeId);
+        _tutorial?.SetTheme(_themeId);
         AddOrUpdateTrayIcon(add: false);
     }
 
@@ -1204,6 +1238,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             new("separator"),
             new("action", CmdRestoreAll, "すべてのウィンドウを戻す"),
             new("action", CmdSettings, "設定..."),
+            new("action", CmdTutorial, "使い方を見る"),
             new("separator"),
         };
 
@@ -1264,6 +1299,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_SEPARATOR, 0, null);
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdRestoreAll, "すべてのウィンドウを戻す");
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdSettings, "設定...");
+            NativeMethods.AppendMenuW(menu, NativeMethods.MF_STRING, CmdTutorial, "使い方を見る");
             NativeMethods.AppendMenuW(menu, NativeMethods.MF_SEPARATOR, 0, null);
             var (apply, check) = UpdateUiText.TrayItems(_updateState);
             if (apply is not null)
@@ -1299,6 +1335,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
         {
             case CmdOverview: OnOpenOverview?.Invoke(); break;
             case CmdSettings: OnOpenSettings?.Invoke(); break;
+            case CmdTutorial: OnOpenTutorial?.Invoke(); break;
             case CmdAddSpace: OnAddSpace?.Invoke(); break;
             case CmdRemoveSpace: OnRemoveSpace?.Invoke(); break;
             case CmdRestoreAll: OnRestoreAll?.Invoke(); break;
@@ -1619,6 +1656,7 @@ public sealed class Win32ResidentHost : IPlatformAdapter, ITimerScheduler, IDisp
 
         try { CleanupWindowResources(); } catch { }
         try { _settingsWindow.Dispose(); } catch { }
+        try { _tutorial?.Dispose(); } catch { }
         try { _flyout.Dispose(); } catch { }
         try { _overview.Dispose(); } catch { }
         try { _slide.Dispose(); } catch { }

@@ -182,8 +182,10 @@ public sealed partial class SpacesControllerTests
             ForegroundHwnd = hwnd;
             return true;
         }
+        public HashSet<int> TakenHotkeyIds { get; } = [];
         public int RegisterHotkey(int hotkeyId, Hotkey hotkey)
         {
+            if (TakenHotkeyIds.Contains(hotkeyId)) return 1409;
             RegisteredHotkeyIds.Add(hotkeyId);
             return 0;
         }
@@ -294,7 +296,18 @@ public sealed partial class SpacesControllerTests
             ExpandCloses.Add((monitorId, spaceId, focusHwnd, states));
             CloseOverview(animate: true, focusHwnd, onBeforeHide);
         }
-        public void OpenSettingsWindow(AppSettings settings, bool startupEnabled) { }
+        public int SettingsOpenCount { get; private set; }
+        public void OpenSettingsWindow(AppSettings settings, bool startupEnabled) => SettingsOpenCount++;
+        public bool TutorialAvailable { get; set; } = true;
+        public TutorialView? Tutorial { get; private set; }
+        public string? TutorialMonitorId { get; private set; }
+        public bool ShowTutorial(TutorialView view, MonitorInfo monitor)
+        {
+            if (!TutorialAvailable) return false;
+            (Tutorial, TutorialMonitorId) = (view, monitor.Id);
+            return true;
+        }
+        public void HideTutorial() => Tutorial = null;
         public void UpdateSettingsWindow(AppSettings settings, bool startupEnabled, string? statusMessage = null, bool statusIsError = false) =>
             SettingsStatusUpdates.Add((statusMessage, statusIsError));
         public void SetOverviewHotkeyLabel(string label) { }

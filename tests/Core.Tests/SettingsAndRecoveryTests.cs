@@ -43,6 +43,22 @@ public sealed class SettingsAndRecoveryTests : IDisposable
     }
 
     [Fact]
+    public void Only_The_Launch_That_Creates_The_Settings_File_Counts_As_The_First_Run()
+    {
+        var path = Path.Combine(_tempDir, "settings.json");
+        Assert.True(SettingsStore.Load(path).IsFirstRun);
+        Assert.False(SettingsStore.Load(path).IsFirstRun);
+
+        File.WriteAllText(path, "{ broken");
+        Assert.False(SettingsStore.Load(path).IsFirstRun);
+
+        // 設定を書けない環境で、起動のたびに案内を出さない
+        var file = Path.Combine(_tempDir, "not-a-folder");
+        File.WriteAllText(file, "");
+        Assert.False(SettingsStore.Load(Path.Combine(file, "settings.json")).IsFirstRun);
+    }
+
+    [Fact]
     public void SettingsStore_Loads_6Themes_Migrates_Legacy_Aliases_And_Saves_HideMode_And_RecentThemes()
     {
         var path = Path.Combine(_tempDir, "settings.json");

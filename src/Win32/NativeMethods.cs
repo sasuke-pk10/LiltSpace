@@ -108,6 +108,8 @@ public static unsafe class NativeMethods
     public const uint WM_ERASEBKGND = 0x0014;
     public const uint WM_ENDSESSION = 0x0016;
     public const uint WM_SETCURSOR = 0x0020;
+    public const uint WM_MOUSEACTIVATE = 0x0021;
+    public const uint WM_WINDOWPOSCHANGING = 0x0046;
     public const uint WM_CONTEXTMENU = 0x007B;
     public const uint WM_DISPLAYCHANGE = 0x007E;
     public const uint WM_KEYDOWN = 0x0100;
@@ -366,6 +368,17 @@ public static unsafe class NativeMethods
         public nint DebugEventCallback;
         [MarshalAs(UnmanagedType.Bool)] public bool SuppressBackgroundThread;
         [MarshalAs(UnmanagedType.Bool)] public bool SuppressExternalCodecs;
+    }
+
+    public const nint MA_NOACTIVATE = 3;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWPOS
+    {
+        public nint hwnd;
+        public nint hwndInsertAfter;
+        public int x, y, cx, cy;
+        public uint flags;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -728,9 +741,11 @@ public static unsafe class NativeMethods
     [DllImport("gdiplus.dll")] public static extern int GdipCreatePath(int brushMode, out nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipDeletePath(nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipAddPathArc(nint path, float x, float y, float width, float height, float startAngle, float sweepAngle);
+    [DllImport("gdiplus.dll")] public static extern int GdipAddPathLine(nint path, float x1, float y1, float x2, float y2);
     [DllImport("gdiplus.dll")] public static extern int GdipAddPathRectangle(nint path, float x, float y, float width, float height);
     [DllImport("gdiplus.dll")] public static extern int GdipClosePathFigure(nint path);
     [DllImport("gdiplus.dll")] public static extern int GdipCreateSolidFill(uint color, out nint brush);
+    [DllImport("gdiplus.dll")] public static extern int GdipCreateLineBrushFromRect(ref RectF rect, uint color1, uint color2, int mode, int wrapMode, out nint brush);
     [DllImport("gdiplus.dll")] public static extern int GdipDeleteBrush(nint brush);
     [DllImport("gdiplus.dll")] public static extern int GdipCreatePen1(uint color, float width, int unit, out nint pen);
     [DllImport("gdiplus.dll")] public static extern int GdipDeletePen(nint pen);

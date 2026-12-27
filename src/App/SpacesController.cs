@@ -60,7 +60,7 @@ public sealed partial class SpacesController
     [
         TimerReconcile, TimerPendingRetry, TimerDisplay, TimerLayoutSave, TimerPostJournal, TimerPreFocus,
         TimerDelayedFocus, TimerParkCheck, TimerFollowForeground, TimerMcRefocus, TimerMcThumbRefresh,
-        TimerUpdateStartup, TimerUpdatePeriodic, TimerUpdateResume, TimerUpdateApply,
+        TimerUpdateStartup, TimerUpdatePeriodic, TimerUpdateResume, TimerUpdateApply, TimerTutorialNext,
     ];
 
     private static readonly Dictionary<HotkeyAction, int> HotkeyIds = new()
@@ -99,6 +99,10 @@ public sealed partial class SpacesController
     private readonly Func<DateTimeOffset> _utcNow;
 
     private AppSettings _settings;
+
+    /// <summary>ほかのアプリに取られていて使えないショートカット。変わるたびに作り直すので、参照を比べれば変化が分かる。</summary>
+    private IReadOnlySet<HotkeyAction> _unavailableHotkeys = new HashSet<HotkeyAction>();
+
     private readonly Dictionary<(long Hwnd, string MonitorId), PixelRect> _savedWindowRects = [];
     private readonly TopologyLayoutMemory _topologyMemory = new();
     private readonly Dictionary<long, WindowPlacement> _windowPlacements = [];
@@ -241,11 +245,11 @@ public sealed partial class SpacesController
     private List<string> RegisterAllHotkeys()
     {
         var failed = new List<string>();
-        foreach (var (action, id) in HotkeyIds)
+        foreach (var action in HotkeyIds.Keys)
         {
             if (_settings.Hotkeys.TryGetValue(action, out var hk))
             {
-                var err = _platform.RegisterHotkey(id, hk);
+                var err = RegisterHotkey(action, hk);
                 if (err != 0)
                 {
                     failed.Add($"{action} ({hk.DisplayText}, err={err})");
@@ -254,6 +258,17 @@ public sealed partial class SpacesController
             }
         }
         return failed;
+    }
+
+    /// <summary>ショートカットを登録し、ほかのアプリに取られているものを覚えておく。</summary>
+    private int RegisterHotkey(HotkeyAction action, Hotkey hotkey)
+    {
+        var err = _platform.RegisterHotkey(HotkeyIds[action], hotkey);
+        if (_unavailableHotkeys.Contains(action) == (err == 0))
+        {
+            _unavailableHotkeys = (err == 0 ? _unavailableHotkeys.Where(a => a != action) : _unavailableHotkeys.Append(action)).ToHashSet();
+        }
+        return err;
     }
 
     // --- 更新（確認・準備・適用）---
@@ -967,6 +982,8 @@ public sealed partial class SpacesController
         {
             _platform.CloseOverview(animate: false);
         }
+        // 練習用のスペースを記憶に残さないよう、配置を記憶する前に片付ける
+        EndTutorial();
 
         try
         {
@@ -1070,6 +1087,7 @@ public sealed partial class SpacesController
     public void HandleDisplayChange()
     {
         if (_shuttingDown) return;
+        PauseTutorial();
         if (!_displaySettling && _currentTopologyKey is { } key && _currentTopologyMonitors is { } before)
         {
             // 定期整合を待たずに、直前のスペース操作まで含めた変更前の状態を記憶しておく
@@ -1096,6 +1114,7 @@ public sealed partial class SpacesController
         Reconcile(showNotice: true);
         RefreshOverviewIfVisible();
         SyncPreCoverArmed();
+        ResumeTutorial();
     }
 
     /// <summary>
@@ -1105,6 +1124,7 @@ public sealed partial class SpacesController
     public void PrepareForAppUpdateEndSession()
     {
         if (_shuttingDown || !_settings.RestoreLayoutOnRestart || _sessionLayout is null) return;
+        EndTutorial();
         try
         {
             var monitors = _platform.GetAllMonitors();
@@ -1152,6 +1172,7 @@ public sealed partial class SpacesController
         // 前面化への追従を待つ間は取り込まない（新しいダイアログが今のスペースに入ると、追従の切替で隠れてしまう）
         if (_followCandidates.Count > 0) return;
         Reconcile(showNotice: true);
+        AdvanceTutorial();
     }
 
     private void RetryPendingShowAndParkCheck()
@@ -2318,7 +2339,10 @@ public sealed partial class SpacesController
         }
     }
 
-    public void MoveForegroundWindow(int delta)
+    public void MoveForegroundWindow(int delta) => MoveWindow(null, delta);
+
+    /// <param name="hwnd">移すウィンドウ。null なら前面のウィンドウ。</param>
+    private void MoveWindow(long? hwnd, int delta)
     {
         if (_shuttingDown) return;
         CancelPendingFollow();
@@ -2329,7 +2353,7 @@ public sealed partial class SpacesController
             _platform.CancelSpaceTransition();
         }
         Reconcile(showNotice: false);
-        var fg = _platform.GetForegroundWindow();
+        var fg = hwnd ?? _platform.GetForegroundWindow();
         if (fg <= 0) return;
 
         var monId = _manager.MonitorOfWindow(fg);
@@ -2373,6 +2397,7 @@ public sealed partial class SpacesController
         {
             _platform.CloseOverview(animate: false);
         }
+        EndTutorial();
 
         var plan = _manager.RestoreAll();
         var toRestore = plan.Show.Concat(_pendingShow).Distinct().ToList();
@@ -2423,12 +2448,14 @@ public sealed partial class SpacesController
         var activeMon = ResolveTargetMonitor()?.Id ?? states[0].Monitor.Id;
         _platform.OpenOverview(states, activeMon);
         SyncPreCoverArmed();
+        QueueTutorialAdvance();
     }
 
     public void OnOverviewHidden()
     {
         if (_shuttingDown) return;
         SyncPreCoverArmed();
+        QueueTutorialAdvance();
     }
 
     public void CloseOverview(
@@ -2934,10 +2961,11 @@ public sealed partial class SpacesController
 
         _settings.Hotkeys.TryGetValue(action, out var prevHotkey);
         _platform.UnregisterHotkey(id);
-        var err = _platform.RegisterHotkey(id, newHotkey);
+        var err = RegisterHotkey(action, newHotkey);
         if (err != 0)
         {
-            if (prevHotkey is not null) _platform.RegisterHotkey(id, prevHotkey);
+            if (prevHotkey is not null) RegisterHotkey(action, prevHotkey);
+            ShowTutorialCard();
             return (false, $"{newHotkey.DisplayText} は他のアプリと競合しているため登録できません (err={err})");
         }
 
@@ -2948,6 +2976,7 @@ public sealed partial class SpacesController
         _settings = _settings with { Hotkeys = nextMap };
         var saved = SettingsStore.SaveAll(_settingsPath, _settings);
         UpdateTrayHotkeyLabels();
+        ShowTutorialCard();
         _platform.UpdateSettingsWindow(
             _settings,
             _isStartupEnabledQuery?.Invoke() ?? false,
@@ -2970,12 +2999,13 @@ public sealed partial class SpacesController
             _platform.UnregisterHotkey(id);
             if (defaults.TryGetValue(action, out var hk))
             {
-                if (_platform.RegisterHotkey(id, hk) != 0) failedCount++;
+                if (RegisterHotkey(action, hk) != 0) failedCount++;
             }
         }
         _settings = _settings with { Hotkeys = defaults };
         var saved = SettingsStore.SaveAll(_settingsPath, _settings);
         UpdateTrayHotkeyLabels();
+        ShowTutorialCard();
         string status;
         var isErr = false;
         if (!saved)
@@ -3206,6 +3236,7 @@ public sealed partial class SpacesController
             FlushJournal();
         }
         SyncPreCoverArmed();
+        QueueTutorialAdvance();
         return true;
     }
 
